@@ -2129,6 +2129,8 @@ namespace video {
       BOOST_LOG(info) << "Color coding: " << color_coding;
       BOOST_LOG(info) << "Color depth: " << colorspace.bit_depth << "-bit";
       BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
+      // Log the negotiated chroma positively; previously only a failure was logged.
+      BOOST_LOG(info) << "Chroma sampling: " << (config.chromaSamplingType == 1 ? "4:4:4" : "4:2:0");
     }
 
     if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
