@@ -1943,6 +1943,63 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+### hdr_dynamic_backend
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Selects how HDR metadata reaches the stream. <code>static</code> keeps the existing
+            mastering-display and content-light HDR10 metadata. <code>hdr10plus</code> adds HDR10+
+            (SMPTE ST 2094-40) units for PQ 10-bit HEVC and AV1. <code>nvidia_rtx</code> selects
+            the RTX HDR peak backend (#559) when available; on this snapshot it is not implemented
+            and falls back to <code>static</code>. <code>auto</code> chooses <code>hdr10plus</code>
+            when <code>hdr_dynamic_metadata</code> is enabled, otherwise <code>static</code>.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            auto
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Values</td>
+        <td colspan="2">auto, static, hdr10plus, nvidia_rtx</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            hdr_dynamic_backend = hdr10plus
+            @endcode</td>
+    </tr>
+</table>
+
+### hdr_dynamic_metadata
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Enable HDR10+ (SMPTE ST 2094-40) units for PQ 10-bit HEVC and AV1 streams. In this
+            stage the units are derived from the static HDR10 levels; a per-frame statistics
+            provider can feed the same writer later without changing the backend.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            hdr_dynamic_metadata = true
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>

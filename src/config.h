@@ -149,6 +149,12 @@ namespace config {
     std::string fallback_mode;
     bool isolated_virtual_display_option;
     bool ignore_encoder_probe_failure;
+
+    /// Add HDR10+ (ST 2094-40) units to PQ 10-bit HEVC and AV1 streams.
+    bool hdr_dynamic_metadata;
+
+    /// auto | static | hdr10plus | nvidia_rtx. Selects the HDR metadata backend.
+    std::string hdr_dynamic_backend;
   };
 
   struct audio_t {

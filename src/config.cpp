@@ -516,6 +516,9 @@ namespace config {
     "1920x1080x60",  // fallback_mode
     false, // isolated Display
     false, // ignore_encoder_probe_failure
+
+    false, // hdr_dynamic_metadata
+    "auto", // hdr_dynamic_backend
   };
 
   audio_t audio {
@@ -1114,6 +1117,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     int_f(vars, "min_threads", video.min_threads);
+    bool_f(vars, "hdr_dynamic_metadata", video.hdr_dynamic_metadata);
+    string_f(vars, "hdr_dynamic_backend", video.hdr_dynamic_backend);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
       video.sw.svtav1_preset = sw::svtav1_preset_from_view(video.sw.sw_preset);
