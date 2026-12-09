@@ -22,6 +22,7 @@
 #include "graphics.h"
 #include "src/config.h"
 #include "src/logging.h"
+#include "kms_pacing.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
 #include "src/utility.h"
@@ -33,6 +34,20 @@ using namespace std::literals;
 namespace fs = std::filesystem;
 
 namespace platf {
+  /// Log the age of each captured frame at delivery, averaged over 300 frames.
+  static void log_capture_age(const platf::img_t *img) {
+    if (!img || !img->frame_timestamp) {
+      return;
+    }
+    static thread_local std::uint64_t samples = 0;
+    static thread_local std::uint64_t total_us = 0;
+    const auto age_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - *img->frame_timestamp).count();
+    total_us += static_cast<std::uint64_t>(std::max<std::int64_t>(age_us, 0));
+    if (++samples % 300 == 0) {
+      BOOST_LOG(info) << "KMS capture age: "sv << (total_us / samples) << " us average over "sv << samples << " frames"sv;
+    }
+  }
 
   namespace kms {
 
@@ -588,6 +603,9 @@ namespace platf {
 
       int init(const std::string &display_name, const ::video::config_t &config) {
         delay = std::chrono::nanoseconds {1s} / config.framerate;
+        if (config::video.vrr_low_latency) {
+          BOOST_LOG(info) << "KMS capture: present-paced polling at 1 ms (vrr_low_latency)"sv;
+        }
 
         int monitor_index = util::from_view(display_name);
         int monitor = 0;
@@ -1159,6 +1177,7 @@ namespace platf {
 
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
         auto next_frame = std::chrono::steady_clock::now();
+        const auto step = kms::pacing_step(delay, config::video.vrr_low_latency);
 
         sleep_overshoot_logger.reset();
 
@@ -1171,9 +1190,9 @@ namespace platf {
             sleep_overshoot_logger.second_point_now_and_log();
           }
 
-          next_frame += delay;
+          next_frame += step;
           if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
-            next_frame = now + delay;
+            next_frame = now + step;
           }
 
           std::shared_ptr<platf::img_t> img_out;
@@ -1189,6 +1208,7 @@ namespace platf {
               }
               break;
             case platf::capture_e::ok:
+              log_capture_age(img_out.get());
               if (!push_captured_image_cb(std::move(img_out), true)) {
                 return platf::capture_e::ok;
               }
@@ -1373,6 +1393,7 @@ namespace platf {
 
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
         auto next_frame = std::chrono::steady_clock::now();
+        const auto step = kms::pacing_step(delay, config::video.vrr_low_latency);
 
         sleep_overshoot_logger.reset();
 
@@ -1385,9 +1406,9 @@ namespace platf {
             sleep_overshoot_logger.second_point_now_and_log();
           }
 
-          next_frame += delay;
+          next_frame += step;
           if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
-            next_frame = now + delay;
+            next_frame = now + step;
           }
 
           std::shared_ptr<platf::img_t> img_out;
@@ -1403,6 +1424,7 @@ namespace platf {
               }
               break;
             case platf::capture_e::ok:
+              log_capture_age(img_out.get());
               if (!push_captured_image_cb(std::move(img_out), true)) {
                 return platf::capture_e::ok;
               }

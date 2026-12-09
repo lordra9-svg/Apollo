@@ -155,6 +155,9 @@ namespace config {
 
     /// auto | static | hdr10plus | nvidia_rtx. Selects the HDR metadata backend.
     std::string hdr_dynamic_backend;
+
+    /// Poll KMS capture at 1 ms and deliver new frames promptly (present-paced capture).
+    bool vrr_low_latency;
   };
 
   struct audio_t {

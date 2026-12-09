@@ -2000,6 +2000,33 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+### vrr_low_latency
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Linux KMS only. Poll capture at 1 ms and deliver a new frame as soon as it appears, instead
+            of sleeping for the whole stream frame period. This lowers capture age (the time between a
+            game frame reaching the KMS framebuffer and the host taking it) towards the poll interval.
+            The host logs an average `KMS capture age` every 300 frames at info level. Default off;
+            this is the present-paced polling stage (frame dedupe and flip timestamps follow).
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vrr_low_latency = true
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>
