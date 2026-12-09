@@ -38,6 +38,7 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
+#include "video_packet.h"
 #include "zwpad.h"
 
 #ifdef _WIN32
@@ -1001,6 +1002,11 @@ namespace nvhttp {
       }
     }
     tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+    // Jumbo video packets: the largest packet this host accepts; each stream's
+    // DESCRIBE offer is further limited by its route's MTU.
+    if (const auto max_video_packet = video_packet::configured(config::stream.max_video_packet)) {
+      tree.put("root.MaxVideoPacket", max_video_packet);
+    }
 
     tree.put("root.PairStatus", pair_status);
 

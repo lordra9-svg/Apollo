@@ -534,6 +534,9 @@ namespace config {
 
     20,  // fecPercentage
 
+    0,  // max_video_packet (0 = off)
+    1024,  // video_send_buffer_kb
+
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
   };
@@ -1245,6 +1248,8 @@ namespace config {
 
     path_f(vars, "file_apps", stream.file_apps);
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "max_video_packet", stream.max_video_packet, {0, 8192});
+    int_between_f(vars, "video_send_buffer_kb", stream.video_send_buffer_kb, {256, 65536});
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 
