@@ -15,9 +15,9 @@ jobs:
       - name: Build
         run: |
           chmod +x scripts/linux_build.sh
-          ./scripts/linux_build.sh --step deps --skip-cuda --ubuntu-test-repo --skip-cleanup
-          ./scripts/linux_build.sh --step cmake --skip-cuda --skip-cleanup
-          ./scripts/linux_build.sh --step build --skip-cuda --skip-cleanup
+          ./scripts/linux_build.sh --step=deps --skip-cuda --ubuntu-test-repo --skip-cleanup
+          ./scripts/linux_build.sh --step=cmake --skip-cuda --skip-cleanup
+          ./scripts/linux_build.sh --step=build --skip-cuda --skip-cleanup
 
   windows:
     runs-on: windows-2022
@@ -47,7 +47,7 @@ jobs:
             mingw-w64-ucrt-x86_64-toolchain
       - uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version: '22'
       - name: Node path
         shell: pwsh
         run: echo "NODEJS_PATH=$(Split-Path (Get-Command node).Source -Parent)" >> $env:GITHUB_ENV
