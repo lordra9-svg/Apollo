@@ -15,7 +15,9 @@ jobs:
       - name: Build
         run: |
           chmod +x scripts/linux_build.sh
-          ./scripts/linux_build.sh --skip-cleanup --skip-package --skip-cuda --ubuntu-test-repo
+          ./scripts/linux_build.sh --step deps --skip-cuda --ubuntu-test-repo --skip-cleanup
+          ./scripts/linux_build.sh --step cmake --skip-cuda --skip-cleanup
+          ./scripts/linux_build.sh --step build --skip-cuda --skip-cleanup
 
   windows:
     runs-on: windows-2022
@@ -49,9 +51,17 @@ jobs:
       - name: Node path
         shell: pwsh
         run: echo "NODEJS_PATH=$(Split-Path (Get-Command node).Source -Parent)" >> $env:GITHUB_ENV
+      - name: CMake 3.31
+        shell: pwsh
+        run: |
+          $url = "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile cmake.zip
+          Expand-Archive cmake.zip -DestinationPath C:\cmake
+          echo "CMAKE_PATH=C:\cmake\cmake-3.31.6-windows-x86_64\bin" >> $env:GITHUB_ENV
       - name: Build
         run: |
-          export PATH="$PATH:$(cygpath -u "$NODEJS_PATH")"
+          export PATH="$(cygpath -u "$CMAKE_PATH"):$PATH:$(cygpath -u "$NODEJS_PATH")"
+          cmake --version
           cmake -B build -G Ninja -S . \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSUNSHINE_ASSETS_DIR=assets \
