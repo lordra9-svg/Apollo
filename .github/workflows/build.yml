@@ -1,0 +1,60 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          chmod +x scripts/linux_build.sh
+          ./scripts/linux_build.sh --skip-cleanup --skip-package --skip-cuda --ubuntu-test-repo
+
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nlohmann_json
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+      - name: Node path
+        shell: pwsh
+        run: echo "NODEJS_PATH=$(Split-Path (Get-Command node).Source -Parent)" >> $env:GITHUB_ENV
+      - name: Build
+        run: |
+          export PATH="$PATH:$(cygpath -u "$NODEJS_PATH")"
+          cmake -B build -G Ninja -S . \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_ENABLE_CUDA=OFF
+          ninja -C build sunshine
