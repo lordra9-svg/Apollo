@@ -827,9 +827,8 @@ namespace video {
       },
       {
         // SDR-specific options
-        {"profile"s, [](const config_t &cfg) {
-           if (cfg.profile == 66) return "baseline"s;
-           if (cfg.profile == 77) return "main"s;
+        {"profile"s, [](const config_t &) {
+           // config_t has no client profile selector; AMF H.264 uses High.
            return "high"s;
          }},
       },
