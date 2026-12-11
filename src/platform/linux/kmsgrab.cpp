@@ -873,12 +873,18 @@ namespace platf {
         return true;
       }
 
-      void update_cursor() {
+      /// @return False when the cursor could not be acquired this time; the caller must not
+      ///         treat the rendered cursor state as captured, so the next poll retries.
+      bool update_cursor() {
         if (cursor_plane_id < 0) {
-          return;
+          return true;
         }
 
         plane_t plane = drmModeGetPlane(card.fd.el, cursor_plane_id);
+        if (!plane) {
+          BOOST_LOG(warning) << "Couldn't get cursor plane ["sv << cursor_plane_id << "]: "sv << strerror(errno);
+          return false;
+        }
 
         std::optional<std::int32_t> prop_crtc_x;
         std::optional<std::int32_t> prop_crtc_y;
@@ -916,14 +922,14 @@ namespace platf {
           BOOST_LOG(error) << "Atomic mode-setting must be enabled to capture the cursor!"sv;
           cursor_plane_id = -1;
           captured_cursor.visible = false;
-          return;
+          return true;
         }
         if (!prop_src_x || !prop_src_y || !prop_src_w || !prop_src_h) {
           BOOST_LOG(error) << "Cursor plane is missing required plane SRC properties!"sv;
           BOOST_LOG(error) << "Atomic mode-setting must be enabled to capture the cursor!"sv;
           cursor_plane_id = -1;
           captured_cursor.visible = false;
-          return;
+          return true;
         }
 
         // Update the cursor position and size unconditionally
@@ -955,9 +961,9 @@ namespace platf {
         if (cursor_dirty) {
           auto fb = card.fb(plane.get());
           if (!fb || !fb->handles[0]) {
-            // This means the cursor is not currently visible
+            // Reported as not visible, but a later poll can retry the acquisition.
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           // All known cursor planes in the wild are ARGB8888
@@ -965,7 +971,7 @@ namespace platf {
             BOOST_LOG(error) << "Unsupported non-ARGB8888 cursor format: "sv << fb->pixel_format;
             captured_cursor.visible = false;
             cursor_plane_id = -1;
-            return;
+            return true;
           }
 
           // All known cursor planes in the wild require linear buffers
@@ -973,7 +979,7 @@ namespace platf {
             BOOST_LOG(error) << "Unsupported non-linear cursor modifier: "sv << fb->modifier;
             captured_cursor.visible = false;
             cursor_plane_id = -1;
-            return;
+            return true;
           }
 
           // The SRC_* properties are in Q16.16 fixed point, so convert to integers
@@ -986,13 +992,13 @@ namespace platf {
           if (src_x + src_w > fb->width || src_y + src_h > fb->height) {
             BOOST_LOG(error) << "Illegal source size: ["sv << src_x + src_w << ',' << src_y + src_h << "] > ["sv << fb->width << ',' << fb->height << ']';
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           file_t plane_fd = card.handleFD(fb->handles[0]);
           if (plane_fd.el < 0) {
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           // We will map the entire region, but only copy what the source rectangle specifies
@@ -1006,7 +1012,7 @@ namespace platf {
             if (drmIoctl(card.fd.el, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) {
               BOOST_LOG(error) << "Failed to map cursor FB as dumb buffer: "sv << strerror(errno);
               captured_cursor.visible = false;
-              return;
+              return false;
             }
 
             mapped_data = mmap(nullptr, mapped_size, PROT_READ, MAP_SHARED, card.fd.el, map.offset);
@@ -1015,7 +1021,7 @@ namespace platf {
           if (mapped_data == MAP_FAILED) {
             BOOST_LOG(error) << "Failed to mmap cursor FB: "sv << strerror(errno);
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           captured_cursor.pixels.resize(src_w * src_h * 4);
@@ -1052,6 +1058,7 @@ namespace platf {
           captured_cursor.fb_id = plane->fb_id;
           ++captured_cursor.serial;
         }
+        return true;
       }
 
       inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
@@ -1139,11 +1146,12 @@ namespace platf {
           return capture_e::reinit;
         }
 
-        update_cursor();
+        const bool cursor_ready = update_cursor();
 
-        if (config::video.vrr_frame_dedupe) {
-          // Commit only after acquisition: a failed refresh stays retryable next poll.
-          dedupe.commit(plane->fb_id, dedupe_cursor_fb_id, dedupe_cursor_x, dedupe_cursor_y, std::chrono::steady_clock::now());
+        if (config::video.vrr_frame_dedupe && cursor_ready) {
+          // Commit the cursor observation the image actually rendered, and only after a
+          // successful acquisition: a failed refresh stays retryable next poll.
+          dedupe.commit(plane->fb_id, captured_cursor.fb_id, captured_cursor.x, captured_cursor.y, std::chrono::steady_clock::now());
         }
 
         return capture_e::ok;

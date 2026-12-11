@@ -2033,8 +2033,10 @@ editing the `conf` file in a text editor. Use the examples as reference.
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Linux KMS only. Hold an unchanged primary framebuffer for up to 50 ms instead of capturing
-            and encoding it again; a new framebuffer or a cursor move captures immediately. Off by
+            Linux KMS only. Reduce duplicate capture work by holding an unchanged primary framebuffer
+            for up to 50 ms; a new framebuffer or a cursor move captures immediately. The encoder can
+            still repeat its previous image when the minimum_fps_target wait expires, so this does not
+            guarantee that no duplicate frame is encoded. Off by
             default: a frontbuffer-rendered plane can update pixels in place without changing its
             framebuffer id, so identity alone does not prove the content is unchanged. Enable it only
             when the content is composited with page flips, which is the usual Wayland and X11 case.
