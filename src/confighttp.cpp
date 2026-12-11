@@ -907,14 +907,29 @@ namespace confighttp {
       nlohmann::json input_tree = nlohmann::json::parse(ss.str());
       nlohmann::json output_tree;
       std::string uuid = input_tree.value("uuid", "");
-      std::string name = input_tree.value("name", "");
-      std::string display_mode = input_tree.value("display_mode", "");
-      bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-      bool allow_client_commands = input_tree.value("allow_client_commands", true);
-      bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
-      auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-      auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-      auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
+
+      // Only uuid is required. A field the caller leaves out keeps its stored value;
+      // otherwise a request carrying just one setting would reset the client's name,
+      // permissions and commands.
+      nlohmann::json stored = nlohmann::json::object();
+      for (const auto &client : nvhttp::get_all_clients()) {
+        if (client.value("uuid", "") == uuid) {
+          stored = client;
+          break;
+        }
+      }
+      const auto source = [&](const char *key) -> const nlohmann::json & {
+        return input_tree.contains(key) ? input_tree : stored;
+      };
+
+      std::string name = source("name").value("name", "");
+      std::string display_mode = source("display_mode").value("display_mode", "");
+      bool enable_legacy_ordering = source("enable_legacy_ordering").value("enable_legacy_ordering", true);
+      bool allow_client_commands = source("allow_client_commands").value("allow_client_commands", true);
+      bool always_use_virtual_display = source("always_use_virtual_display").value("always_use_virtual_display", false);
+      auto do_cmds = nvhttp::extract_command_entries(source("do"), "do");
+      auto undo_cmds = nvhttp::extract_command_entries(source("undo"), "undo");
+      auto perm = static_cast<crypto::PERM>(source("perm").value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
       output_tree["status"] = nvhttp::update_device_info(
         uuid,
         name,

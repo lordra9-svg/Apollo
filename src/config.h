@@ -149,6 +149,18 @@ namespace config {
     std::string fallback_mode;
     bool isolated_virtual_display_option;
     bool ignore_encoder_probe_failure;
+
+    /// Add HDR10+ (ST 2094-40) units to PQ 10-bit HEVC and AV1 streams.
+    bool hdr_dynamic_metadata;
+
+    /// auto | static | hdr10plus | nvidia_rtx. Selects the HDR metadata backend.
+    std::string hdr_dynamic_backend;
+
+    /// Poll KMS capture at 1 ms and deliver new frames promptly (present-paced capture).
+    bool vrr_low_latency;
+
+    /// Hold an unchanged primary framebuffer for up to 50 ms (KMS, opt-in).
+    bool vrr_frame_dedupe;
   };
 
   struct audio_t {
@@ -170,6 +182,14 @@ namespace config {
     std::string file_apps;
 
     int fec_percentage;
+
+    // Largest video packet offered to clients that support jumbo video packets
+    // (serverinfo MaxVideoPacket, DESCRIBE x-rl-max-packet-size), capped by the
+    // route's MTU per stream. 0 = off (stock 1400-byte limit).
+    int max_video_packet;
+
+    // SO_SNDBUF of the video socket, in KiB.
+    int video_send_buffer_kb;
 
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;
