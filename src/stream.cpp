@@ -6,7 +6,9 @@
 // standard includes
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <queue>
+#include <span>
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
@@ -24,6 +26,7 @@ extern "C" {
 #include "crypto.h"
 #include "display_device.h"
 #include "globals.h"
+#include "hdr_dynamic_backend.h"
 #include "input.h"
 #include "logging.h"
 #include "network.h"
@@ -349,6 +352,10 @@ namespace stream {
 
   struct session_t {
     config_t config;
+
+    /// HDR10+ units for this stream, when the selected backend carries them.
+    std::optional<video::hdr_dynamic::writer_t> hdr_writer;
+    std::mutex hdr_writer_mutex;
 
     safe::mail_t mail;
 
@@ -912,6 +919,30 @@ namespace stream {
     plaintext.enabled = hdr_info->enabled;
     plaintext.metadata = hdr_info->metadata;
 
+    {
+      std::lock_guard lock {session->hdr_writer_mutex};
+      if (hdr_info->enabled) {
+        const auto selection = hdr_dynamic_backend::select(
+          hdr_dynamic_backend::kind_from_string(config::video.hdr_dynamic_backend),
+          config::video.hdr_dynamic_metadata
+        );
+        if (selection.dynamic) {
+          if (auto writer = hdr_dynamic_backend::make_writer(session->config.monitor.videoFormat, hdr_info->metadata)) {
+            session->hdr_writer = std::move(*writer);
+            BOOST_LOG(info) << "HDR metadata backend: " << selection.name << "; HDR10+ units on (static-derived)";
+          } else {
+            session->hdr_writer.reset();
+            BOOST_LOG(warning) << "HDR metadata backend: " << selection.name << " cannot carry HDR10+ for this codec";
+          }
+        } else {
+          session->hdr_writer.reset();
+          BOOST_LOG(info) << "HDR metadata backend: " << selection.name;
+        }
+      } else {
+        session->hdr_writer.reset();
+      }
+    }
+
     std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
       encrypted_payload;
 
@@ -1358,6 +1389,24 @@ namespace stream {
       auto session = (session_t *) packet->channel_data;
       auto lowseq = session->video.lowseq;
 
+      // HDR10+: splice the selected backend's units into the encoded frame before
+      // packetization. The writer is created when the HDR control message arrives.
+      {
+        std::lock_guard lock {session->hdr_writer_mutex};
+        if (session->hdr_writer) {
+          const auto units = session->hdr_writer->units();
+          if (!units.empty()) {
+            if (const auto offset = video::hdr_dynamic::insert_offset(
+                  session->hdr_writer->codec(),
+                  {packet->data(), packet->data_size()})) {
+              if (!packet->insert_data(*offset, units)) {
+                BOOST_LOG(warning) << "HDR10+ metadata: this frame could not take it";
+              }
+            }
+          }
+        }
+      }
+
       std::string_view payload {(char *) packet->data(), packet->data_size()};
       std::vector<uint8_t> payload_with_replacements;
 
@@ -1773,9 +1822,9 @@ namespace stream {
       return -1;
     }
 
-    // Set video socket send buffer size (SO_SENDBUF) to 1MB
+    // Set video socket send buffer size (SO_SNDBUF); video_send_buffer_kb, 1 MiB by default
     try {
-      ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(1024 * 1024));
+      ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(config::stream.video_send_buffer_kb * 1024));
     } catch (...) {
       BOOST_LOG(error) << "Failed to set video socket send buffer size (SO_SENDBUF)";
     }

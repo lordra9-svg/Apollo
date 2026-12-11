@@ -273,7 +273,17 @@ namespace va {
           ctx->codec_id == AV_CODEC_ID_AV1) {
         ctx->rc_buffer_size = ctx->bit_rate * ctx->framerate.den / ctx->framerate.num;
 
-        if (rc_attr.value & VA_RC_VBR) {
+        // AMD (radeonsi) maps VA VBR to peak-constrained VBR, which does not hold a
+        // single-frame VBV: keyframes can exceed the per-frame budget by 20x. With the
+        // strict buffer option, use CBR instead (measured 21-22x -> ~3x).
+        const bool amd_strict_cbr = config::video.vaapi.strict_rc_buffer &&
+                                    vendor && (strstr(vendor, "AMD") || strstr(vendor, "Radeon")) &&
+                                    (ctx->codec_id == AV_CODEC_ID_H264 || ctx->codec_id == AV_CODEC_ID_HEVC);
+
+        if (amd_strict_cbr && (rc_attr.value & VA_RC_CBR)) {
+          BOOST_LOG(info) << "Using CBR with single frame VBV size"sv;
+          av_dict_set(options, "rc_mode", "CBR", 0);
+        } else if (rc_attr.value & VA_RC_VBR) {
           BOOST_LOG(info) << "Using VBR with single frame VBV size"sv;
           av_dict_set(options, "rc_mode", "VBR", 0);
         } else if (rc_attr.value & VA_RC_CBR) {

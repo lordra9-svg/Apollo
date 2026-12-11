@@ -29,6 +29,7 @@ extern "C" {
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
 #include "sync.h"
+#include "vendor_matrix.h"
 #include "video.h"
 
 #ifdef _WIN32
@@ -826,9 +827,8 @@ namespace video {
       },
       {
         // SDR-specific options
-        {"profile"s, [](const config_t &cfg) {
-           if (cfg.profile == 66) return "baseline"s;
-           if (cfg.profile == 77) return "main"s;
+        {"profile"s, [](const config_t &) {
+           // config_t has no client profile selector; AMF H.264 uses High.
            return "high"s;
          }},
       },
@@ -2129,6 +2129,8 @@ namespace video {
       BOOST_LOG(info) << "Color coding: " << color_coding;
       BOOST_LOG(info) << "Color depth: " << colorspace.bit_depth << "-bit";
       BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
+      // Log the negotiated chroma positively; previously only a failure was logged.
+      BOOST_LOG(info) << "Chroma sampling: " << (config.chromaSamplingType == 1 ? "4:4:4" : "4:2:0");
     }
 
     if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
@@ -2721,6 +2723,23 @@ namespace video {
     }
 
     auto encoder_list = encoders;
+
+    // Try the active GPU vendor's native encoder first; keep every candidate so
+    // hybrid systems and explicit encoder overrides still work.
+    if (const auto vendor = platf::gpu_info().vendor; vendor != platf::gpu_vendor_e::unknown) {
+      const auto preferred = encoder_candidates(vendor);
+      std::stable_sort(encoder_list.begin(), encoder_list.end(), [&](const encoder_t *a, const encoder_t *b) {
+        const auto rank = [&](const encoder_t *encoder) {
+          for (std::size_t i = 0; i < preferred.size(); ++i) {
+            if (std::string_view(preferred[i]) == encoder->name) {
+              return i;
+            }
+          }
+          return preferred.size();
+        };
+        return rank(a) < rank(b);
+      });
+    }
 
     // If we already have a good encoder, check to see if another probe is required
     if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {

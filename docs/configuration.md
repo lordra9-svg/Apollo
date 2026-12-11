@@ -1880,6 +1880,182 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+### max_video_packet
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Largest video packet, in bytes, offered to clients that support jumbo video packets. The host lists it as
+            <code>MaxVideoPacket</code> in serverinfo. For each stream it offers the smaller of this value and what the
+            stream's route carries (route MTU minus 64 bytes, rounded down to 16) as
+            <code>a=x-rl-max-packet-size</code> in the RTSP DESCRIBE, and accepts a client's
+            <code>x-nv-video[0].packetSize</code> up to that offer. A stream over a 1500-byte route gets no offer, so
+            clients keep stock 1400-byte packets. Values up to 1400 turn the offer off.
+            <br><br>
+            Use it only when every hop between the host and the client carries jumbo frames (MTU 9000 on the host NIC,
+            the switches and the client). Supported on Linux hosts; other platforms send no offer.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            0
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-8192</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            max_video_packet = 8192
+            @endcode</td>
+    </tr>
+</table>
+
+### video_send_buffer_kb
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Send buffer size (SO_SNDBUF) of the video socket, in KiB. The default of 1024 matches the previous fixed size.
+            A larger buffer absorbs more of a large frame's burst when streaming above 1 Gbps.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            1024
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">256-65536</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            video_send_buffer_kb = 8192
+            @endcode</td>
+    </tr>
+</table>
+
+### hdr_dynamic_backend
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Selects how HDR metadata reaches the stream. <code>static</code> keeps the existing
+            mastering-display and content-light HDR10 metadata. <code>hdr10plus</code> adds HDR10+
+            (SMPTE ST 2094-40) units for PQ 10-bit HEVC and AV1. <code>nvidia_rtx</code> selects
+            the RTX HDR peak backend (#559) when available; on this snapshot it is not implemented
+            and falls back to <code>static</code>. <code>auto</code> chooses <code>hdr10plus</code>
+            when <code>hdr_dynamic_metadata</code> is enabled, otherwise <code>static</code>.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            auto
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Values</td>
+        <td colspan="2">auto, static, hdr10plus, nvidia_rtx</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            hdr_dynamic_backend = hdr10plus
+            @endcode</td>
+    </tr>
+</table>
+
+### hdr_dynamic_metadata
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Enable HDR10+ (SMPTE ST 2094-40) units for PQ 10-bit HEVC and AV1 streams. In this
+            stage the units are derived from the static HDR10 levels; a per-frame statistics
+            provider can feed the same writer later without changing the backend.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            hdr_dynamic_metadata = true
+            @endcode</td>
+    </tr>
+</table>
+
+### vrr_low_latency
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Linux KMS only. Poll capture at 1 ms and deliver a new frame as soon as it appears, instead
+            of sleeping for the whole stream frame period. The host logs the average
+            `KMS capture acquisition time` every 300 frames at info level: the time from starting the
+            capture call to delivery, which excludes the wait before polling and does not measure the
+            source frame's age. Default off.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vrr_low_latency = true
+            @endcode</td>
+    </tr>
+</table>
+
+### vrr_frame_dedupe
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Linux KMS only. Reduce duplicate capture work by holding an unchanged primary framebuffer
+            for up to 50 ms; a new framebuffer or a cursor move captures immediately. The encoder can
+            still repeat its previous image when the minimum_fps_target wait expires, so this does not
+            guarantee that no duplicate frame is encoded. Off by
+            default: a frontbuffer-rendered plane can update pixels in place without changing its
+            framebuffer id, so identity alone does not prove the content is unchanged. Enable it only
+            when the content is composited with page flips, which is the usual Wayland and X11 case.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vrr_frame_dedupe = true
+            @endcode</td>
+    </tr>
+</table>
+
 ### qp
 
 <table>

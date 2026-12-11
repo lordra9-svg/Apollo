@@ -1074,4 +1074,81 @@ std::string get_local_ip_for_gateway() {
     // Placeholder
     return false;
   }
+
+  gpu_info_t gpu_info() {
+    gpu_info_t first;
+    bool have_first = false;
+
+    for (int card = 0; card < 16; ++card) {
+      const auto base = "/sys/class/drm/card" + std::to_string(card);
+      std::ifstream vendor_file(base + "/device/vendor");
+      if (!vendor_file) {
+        continue;
+      }
+
+      std::string vendor_hex;
+      std::getline(vendor_file, vendor_hex);
+      unsigned long vendor_id = 0;
+      try {
+        vendor_id = std::stoul(vendor_hex, nullptr, 16);
+      } catch (...) {
+        continue;
+      }
+
+      gpu_info_t info;
+      switch (vendor_id) {
+        case 0x10DE: info.vendor = gpu_vendor_e::nvidia; break;
+        case 0x1002: info.vendor = gpu_vendor_e::amd; break;
+        case 0x8086: info.vendor = gpu_vendor_e::intel; break;
+        case 0x106B: info.vendor = gpu_vendor_e::apple; break;
+        default: info.vendor = gpu_vendor_e::unknown; break;
+      }
+
+      std::string pci_id;
+      std::ifstream uevent(base + "/device/uevent");
+      for (std::string line; std::getline(uevent, line);) {
+        if (line.rfind("DRIVER=", 0) == 0) {
+          info.driver = line.substr(7);
+        } else if (line.rfind("PCI_ID=", 0) == 0) {
+          pci_id = line.substr(7);
+        }
+      }
+
+      std::ifstream product(base + "/device/product_name");
+      if (product) {
+        std::getline(product, info.name);
+      }
+      if (info.name.empty()) {
+        info.name = std::string(to_string(info.vendor)) + " GPU";
+        if (!pci_id.empty()) {
+          info.name += " " + pci_id;
+        }
+      }
+
+      // Prefer a card with a connected output; otherwise keep the first card.
+      bool connected = false;
+      std::error_code ec;
+      const auto prefix = "card" + std::to_string(card) + "-";
+      for (const auto &entry : fs::directory_iterator("/sys/class/drm", ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) {
+          continue;
+        }
+        std::ifstream status(entry.path() / "status");
+        std::string state;
+        if (std::getline(status, state) && state == "connected") {
+          connected = true;
+          break;
+        }
+      }
+      if (connected) {
+        return info;
+      }
+      if (!have_first) {
+        first = info;
+        have_first = true;
+      }
+    }
+    return first;
+  }
 }  // namespace platf

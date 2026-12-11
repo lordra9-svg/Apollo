@@ -1867,6 +1867,12 @@ namespace platf {
     std::wstring cpContent = from_utf8(ensureCrLf(content));
     return !setClipboardData(cpContent);
   }
+  gpu_info_t gpu_info() {
+    // TODO: enumerate DXGI adapters and map VendorId (0x10DE/0x1002/0x8086).
+    // Unknown keeps every encoder/capture candidate in the matrix; it does not
+    // accidentally hide NVENC on a hybrid system.
+    return {};
+  }
 }  // namespace platf
 
 static std::string ensureCrLf(const std::string& utf8Str) {

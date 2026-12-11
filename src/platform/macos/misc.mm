@@ -547,6 +547,9 @@ namespace platf {
     // Placeholder
     return false;
   }
+  gpu_info_t gpu_info() {
+    return {gpu_vendor_e::apple, "Apple GPU", ""};
+  }
 }  // namespace platf
 
 namespace dyn {

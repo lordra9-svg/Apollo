@@ -516,6 +516,11 @@ namespace config {
     "1920x1080x60",  // fallback_mode
     false, // isolated Display
     false, // ignore_encoder_probe_failure
+
+    false, // hdr_dynamic_metadata
+    "auto", // hdr_dynamic_backend
+    false, // vrr_low_latency
+    false, // vrr_frame_dedupe
   };
 
   audio_t audio {
@@ -533,6 +538,9 @@ namespace config {
     APPS_JSON_PATH,
 
     20,  // fecPercentage
+
+    0,  // max_video_packet (0 = off)
+    1024,  // video_send_buffer_kb
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
@@ -1111,6 +1119,10 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     int_f(vars, "min_threads", video.min_threads);
+    bool_f(vars, "hdr_dynamic_metadata", video.hdr_dynamic_metadata);
+    string_f(vars, "hdr_dynamic_backend", video.hdr_dynamic_backend);
+    bool_f(vars, "vrr_low_latency", video.vrr_low_latency);
+    bool_f(vars, "vrr_frame_dedupe", video.vrr_frame_dedupe);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
       video.sw.svtav1_preset = sw::svtav1_preset_from_view(video.sw.sw_preset);
@@ -1245,6 +1257,8 @@ namespace config {
 
     path_f(vars, "file_apps", stream.file_apps);
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "max_video_packet", stream.max_video_packet, {0, 8192});
+    int_between_f(vars, "video_send_buffer_kb", stream.video_send_buffer_kb, {256, 65536});
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 
