@@ -20,17 +20,18 @@ struct vendor_matrix_t {
 
 inline std::vector<std::string> encoder_candidates(platf::gpu_vendor_e vendor) {
 #if defined(_WIN32)
+  // Hybrid systems: keep every hardware encoder ahead of software.
   switch (vendor) {
-    case platf::gpu_vendor_e::nvidia: return {"nvenc", "software"};
-    case platf::gpu_vendor_e::amd: return {"amdvce", "software"};
-    case platf::gpu_vendor_e::intel: return {"quicksync", "software"};
+    case platf::gpu_vendor_e::nvidia: return {"nvenc", "amdvce", "quicksync", "software"};
+    case platf::gpu_vendor_e::amd: return {"amdvce", "nvenc", "quicksync", "software"};
+    case platf::gpu_vendor_e::intel: return {"quicksync", "nvenc", "amdvce", "software"};
     default: return {"nvenc", "amdvce", "quicksync", "software"};
   }
 #elif defined(__linux__)
   switch (vendor) {
-    case platf::gpu_vendor_e::nvidia: return {"nvenc", "software"};
+    case platf::gpu_vendor_e::nvidia: return {"nvenc", "vaapi", "software"};
     case platf::gpu_vendor_e::amd:
-    case platf::gpu_vendor_e::intel: return {"vaapi", "software"};
+    case platf::gpu_vendor_e::intel: return {"vaapi", "nvenc", "software"};
     default: return {"nvenc", "vaapi", "software"};
   }
 #elif defined(__APPLE__)

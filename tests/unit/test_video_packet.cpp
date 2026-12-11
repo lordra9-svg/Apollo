@@ -21,7 +21,7 @@ TEST(VideoPacket, MtuThresholds) {
   EXPECT_EQ(for_mtu(0), 0);
   EXPECT_EQ(for_mtu(1500), 0);
   EXPECT_EQ(for_mtu(9000), MAX);
-  EXPECT_EQ(for_mtu(2000), 1936);
+  EXPECT_EQ(for_mtu(2000), 1904);
 }
 
 TEST(VideoPacket, OfferIsMinOfConfiguredAndRoute) {

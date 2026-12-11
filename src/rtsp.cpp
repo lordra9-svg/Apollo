@@ -1039,12 +1039,13 @@ namespace rtsp_stream {
       config.controlProtocolType = util::from_view(args.at("x-nv-general.useReliableUdp"sv));
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));
 
-      // A video packet above stock needs this stream's DESCRIBE offer.
+      // A video packet above stock needs this stream's DESCRIBE offer. Clamping would
+      // desynchronize the client's FEC math, so reject an oversized request instead.
       if (config.packetsize > video_packet::STOCK_MAX && config.packetsize > session.max_video_packet_offer) {
-        const int allowed = session.max_video_packet_offer ? session.max_video_packet_offer : video_packet::STOCK_PACKET;
-        BOOST_LOG(warning) << "Client asked for "sv << config.packetsize << "-byte video packets; offered "sv
-                           << session.max_video_packet_offer << ", using "sv << allowed;
-        config.packetsize = allowed;
+        BOOST_LOG(warning) << "Client asked for "sv << config.packetsize << "-byte video packets; this stream offered "sv
+                           << session.max_video_packet_offer << "; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
       } else if (config.packetsize > video_packet::STOCK_MAX) {
         BOOST_LOG(info) << "Jumbo video packets: "sv << config.packetsize << " bytes"sv;
       }

@@ -19,8 +19,10 @@ namespace video_packet {
   constexpr int STOCK_PACKET = 1392;
   /// The largest video packet the extension defines (a multiple of 16).
   constexpr int MAX = 8192;
-  /// Bytes a path's MTU must carry beyond the packet size: RTP 16 + UDP 8 + IPv6 40.
-  constexpr int DATAGRAM_OVERHEAD = 64;
+  /// Interactive-encryption prefix: 12-byte IV + 4-byte frame number + 16-byte GCM tag.
+  constexpr int ENCRYPTION_OVERHEAD = 32;
+  /// Bytes a path's MTU must carry beyond the packet size: RTP 16 + UDP 8 + IPv6 40 + encryption.
+  constexpr int DATAGRAM_OVERHEAD = 64 + ENCRYPTION_OVERHEAD;
 
   /// The configured host maximum rounded down to 16 and capped at MAX; 0 when not above stock.
   inline int configured(int max_video_packet) {

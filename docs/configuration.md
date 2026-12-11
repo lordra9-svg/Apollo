@@ -2007,10 +2007,11 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>Description</td>
         <td colspan="2">
             Linux KMS only. Poll capture at 1 ms and deliver a new frame as soon as it appears, instead
-            of sleeping for the whole stream frame period. This lowers capture age (the time between a
-            game frame reaching the KMS framebuffer and the host taking it) towards the poll interval.
-            The host logs an average `KMS capture age` every 300 frames at info level. Default off;
-            this is the present-paced polling stage (frame dedupe and flip timestamps follow).
+            of sleeping for the whole stream frame period. An unchanged primary framebuffer with the
+            cursor in the same place is not captured or delivered again until it changes or 50 ms pass.
+            The host logs the average `KMS capture acquisition time` every 300 frames at info level: the
+            time from starting the capture call to delivery, which excludes the wait before polling and
+            does not measure the source frame's age. Default off.
         </td>
     </tr>
     <tr>

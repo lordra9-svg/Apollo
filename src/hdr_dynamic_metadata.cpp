@@ -120,7 +120,8 @@ namespace video::hdr_dynamic {
     std::optional<std::size_t> hevc_insert_offset(std::span<const std::uint8_t> frame) {
       std::size_t from = 0;
       while (const auto code = find_start_code(frame, from)) {
-        if (*code + 3 >= frame.size()) {
+        // Both NAL header bytes must be present before the type is trusted.
+        if (*code + 4 >= frame.size()) {
           return std::nullopt;
         }
         const auto header = frame[*code + 3];
@@ -135,7 +136,7 @@ namespace video::hdr_dynamic {
           }
           return at;
         }
-        from = *code + 4;
+        from = *code + 5;
       }
       return std::nullopt;
     }
@@ -148,16 +149,21 @@ namespace video::hdr_dynamic {
           return std::nullopt;  // obu_forbidden_bit
         }
         const auto type = static_cast<std::uint8_t>((header >> 3) & 0x0F);
-        if (type == obu_frame_header || type == obu_tile_group || type == obu_frame || type == obu_redundant_frame_header) {
-          return at;
-        }
         if (!(header & 0x02)) {
           return std::nullopt;  // no obu_has_size_field: the sizes live in a container
         }
+        // The size field, any extension header and the declared payload must all be there
+        // before an offset is returned: a truncated frame OBU is not a frame to splice into.
         auto next = at + 1 + ((header & 0x04) ? 1 : 0);
-        const auto size = read_leb128(frame, next);
-        if (!size || *size > frame.size() - std::min(next, frame.size())) {
+        if (next > frame.size()) {
           return std::nullopt;
+        }
+        const auto size = read_leb128(frame, next);
+        if (!size || *size > frame.size() - next) {
+          return std::nullopt;
+        }
+        if (type == obu_frame_header || type == obu_tile_group || type == obu_frame || type == obu_redundant_frame_header) {
+          return at;
         }
         at = next + static_cast<std::size_t>(*size);
       }
@@ -462,9 +468,9 @@ namespace video::hdr_dynamic {
     return {std::clamp(width, 1u, max_grid_width), std::clamp(height, 1u, max_grid_height)};
   }
 
-  std::expected<frame_stats_t, std::string> parse_readout(std::span<const std::uint32_t> words, std::uint64_t samples) {
+  readout_result_t parse_readout(std::span<const std::uint32_t> words, std::uint64_t samples) {
     if (words.size() != readout_words) {
-      return std::unexpected("HDR statistics readout has " + std::to_string(words.size()) + " words, not " + std::to_string(readout_words));
+      return {{}, "HDR statistics readout has " + std::to_string(words.size()) + " words, not " + std::to_string(readout_words)};
     }
     const float min_pq = std::bit_cast<float>(~words[0]);
     const float max_pq = std::bit_cast<float>(words[1]);
@@ -483,6 +489,7 @@ namespace video::hdr_dynamic {
     const bool consistent = counted == samples &&
                             unit_range(min_pq) &&
                             max_pq >= min_pq && max_pq <= 1.0f &&
+                            (counted != 1 || min_pq == max_pq) &&
                             first != histogram.end() &&
                             static_cast<std::size_t>(first - histogram.begin()) == bin_of(min_pq) &&
                             static_cast<std::size_t>(histogram.rend() - last - 1) == bin_of(max_pq);
@@ -490,13 +497,13 @@ namespace video::hdr_dynamic {
       std::ostringstream error;
       error << "HDR statistics readout is inconsistent: " << counted << " of " << samples
             << " samples, PQ " << min_pq << ".." << max_pq;
-      return std::unexpected(error.str());
+      return {{}, error.str()};
     }
     auto stats = frame_stats_t::from_histogram(histogram, min_pq, max_pq);
     if (!stats) {
-      return std::unexpected("HDR statistics readout makes no statistics");
+      return {{}, "HDR statistics readout makes no statistics"};
     }
-    return *stats;
+    return {*stats, {}};
   }
 
   std::optional<stats_smoother_t::smoothed_t> stats_smoother_t::update(const frame_stats_t &raw) {
@@ -587,12 +594,14 @@ namespace video::hdr_dynamic {
     while (!pending.empty() && pending.front().first <= frame_index) {
       if (writer.sample(pending.front().second)) {
         ++counts.samples;
+        units_index = pending.front().first;
       } else {
         ++counts.invalid_samples;
       }
       pending.pop_front();
     }
-    if (!offset || writer.units().empty()) {
+    // A packet older than the sample behind the current units must not take them.
+    if (!offset || writer.units().empty() || (units_index && frame_index < *units_index)) {
       ++counts.no_insert_point;
       return splice_e::no_insert_point;
     }

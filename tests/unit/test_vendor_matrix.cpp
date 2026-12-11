@@ -8,13 +8,26 @@
 #include <algorithm>
 
 TEST(VendorMatrix, NativeEncoderIsFirst) {
+#if defined(__APPLE__)
+  EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::nvidia).front(), "videotoolbox");
+#else
   EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::nvidia).front(), "nvenc");
+#endif
 #if defined(_WIN32)
   EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::amd).front(), "amdvce");
   EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::intel).front(), "quicksync");
 #elif defined(__linux__)
   EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::amd).front(), "vaapi");
   EXPECT_EQ(encoder_candidates(platf::gpu_vendor_e::intel).front(), "vaapi");
+#endif
+}
+
+TEST(VendorMatrix, HybridKeepsOtherHardwareBeforeSoftware) {
+#if defined(__linux__) || defined(_WIN32)
+  const auto amd = encoder_candidates(platf::gpu_vendor_e::amd);
+  ASSERT_GE(amd.size(), 3u);
+  EXPECT_EQ(amd.back(), "software");
+  EXPECT_NE(std::find(amd.begin(), amd.end(), "nvenc"), amd.end());
 #endif
 }
 
@@ -41,5 +54,7 @@ TEST(VendorMatrix, UnknownKeepsEveryCandidate) {
   EXPECT_GE(candidates.size(), 4u);
 #elif defined(__linux__)
   EXPECT_GE(candidates.size(), 3u);
+#elif defined(__APPLE__)
+  EXPECT_GE(candidates.size(), 2u);
 #endif
 }

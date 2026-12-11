@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <expected>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -229,7 +228,23 @@ namespace video::hdr_dynamic {
    *          then histogram_bins counts. A readout that disagrees with itself is an error,
    *          not a frame without statistics.
    */
-  std::expected<frame_stats_t, std::string> parse_readout(std::span<const std::uint32_t> words, std::uint64_t samples);
+  /**
+   * @brief The result of parse_readout(): the statistics, or why the readout is unusable.
+   * @details Deliberately not std::expected: with Clang 17 and GCC 13's libstdc++, Clang
+   *          reports __cpp_concepts as 201907L and that library defines std::expected only
+   *          from 202002L, so including <expected> in C++23 mode fails to compile there.
+   *          This header is compiled even when HDR10+ is disabled.
+   */
+  struct readout_result_t {
+    std::optional<frame_stats_t> stats;  ///< Set when the readout agrees with itself.
+    std::string error;  ///< Why it does not, when `stats` is empty.
+
+    explicit operator bool() const {
+      return stats.has_value();
+    }
+  };
+
+  readout_result_t parse_readout(std::span<const std::uint32_t> words, std::uint64_t samples);
 
   /**
    * @brief Smooths the statistics over time so the metadata does not step at every sample
@@ -355,6 +370,8 @@ namespace video::hdr_dynamic {
      * @brief splice() without the copy: the units for frame `frame_index` and the offset in
      *        `frame` they go at, for a caller that builds the packet itself. The frame is
      *        never copied, and only its headers are read.
+     * @details Packets may arrive out of order. A packet older than the sample its units
+     *          came from returns no_insert_point, so a newer measurement never reaches it.
      */
     splice_e prepare(std::int64_t frame_index, std::span<const std::uint8_t> frame, insertion_t &out);
 
@@ -379,6 +396,8 @@ namespace video::hdr_dynamic {
     writer_t writer;
     std::deque<std::pair<std::int64_t, frame_stats_t>> pending;
     std::optional<std::int64_t> last_pushed;
+    /// Frame index of the newest sample taken into `writer`; unset for the static stand-in.
+    std::optional<std::int64_t> units_index;
     bool stopped_ = false;
     counters_t counts;
   };

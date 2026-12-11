@@ -45,7 +45,7 @@ namespace platf {
                           std::chrono::steady_clock::now() - *img->frame_timestamp).count();
     total_us += static_cast<std::uint64_t>(std::max<std::int64_t>(age_us, 0));
     if (++samples % 300 == 0) {
-      BOOST_LOG(info) << "KMS capture age: "sv << (total_us / samples) << " us average over "sv << samples << " frames"sv;
+      BOOST_LOG(info) << "KMS capture acquisition age: "sv << (total_us / samples) << " us average over "sv << samples << " frames"sv;
     }
   }
 
