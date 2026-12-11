@@ -1067,6 +1067,26 @@ namespace platf {
         plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
         frame_timestamp = std::chrono::steady_clock::now();
 
+        if (!plane) {
+          return capture_e::timeout;
+        }
+
+        if (config::video.vrr_low_latency) {
+          std::uint32_t cursor_fb_id = 0;
+          std::int32_t cursor_x = 0, cursor_y = 0;
+          if (cursor_plane_id >= 0) {
+            plane_t cursor_plane { drmModeGetPlane(card.fd.el, cursor_plane_id) };
+            if (cursor_plane) {
+              cursor_fb_id = cursor_plane->fb_id;
+              cursor_x = cursor_plane->crtc_x;
+              cursor_y = cursor_plane->crtc_y;
+            }
+          }
+          if (dedupe.observe(plane->fb_id, cursor_fb_id, cursor_x, cursor_y, *frame_timestamp) == kms::dedupe_t::decision_e::hold) {
+            return capture_e::timeout;
+          }
+        }
+
         auto fb = card.fb(plane.get());
         if (!fb) {
           // This can happen if the display is being reconfigured while streaming
@@ -1121,6 +1141,7 @@ namespace platf {
       mem_type_e mem_type;
 
       std::chrono::nanoseconds delay;
+      kms::dedupe_t dedupe;
 
       int img_width, img_height;
       int img_offset_x, img_offset_y;

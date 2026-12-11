@@ -52,3 +52,26 @@ TEST(KmsPacing, PresentPacedPollingReducesCaptureAge) {
   EXPECT_LT(paced.mean_age_ms, 2.0);
   EXPECT_GT(legacy.mean_age_ms, 5.0);
 }
+
+TEST(KmsPacing, DedupeHoldsStaticFrames) {
+  platf::kms::dedupe_t dedupe;
+  const auto t0 = std::chrono::steady_clock::time_point {};
+  using decision = platf::kms::dedupe_t::decision_e;
+  EXPECT_EQ(dedupe.observe(1, 0, 0, 0, t0), decision::capture);
+  EXPECT_EQ(dedupe.observe(1, 0, 0, 0, t0 + std::chrono::milliseconds {10}), decision::hold);
+  EXPECT_EQ(dedupe.observe(1, 0, 0, 0, t0 + std::chrono::milliseconds {49}), decision::hold);
+  EXPECT_EQ(dedupe.observe(1, 0, 0, 0, t0 + std::chrono::milliseconds {50}), decision::capture);
+  EXPECT_EQ(dedupe.observe(2, 0, 0, 0, t0 + std::chrono::milliseconds {51}), decision::capture);
+  EXPECT_EQ(dedupe.observe(2, 1, 5, 5, t0 + std::chrono::milliseconds {52}), decision::capture);
+  EXPECT_EQ(dedupe.captures(), 4u);
+}
+
+TEST(KmsPacing, DedupeCutsStaticDuplicateCaptures) {
+  platf::kms::dedupe_t dedupe;
+  const auto t0 = std::chrono::steady_clock::time_point {};
+  for (int i = 0; i < 1000; ++i) {
+    dedupe.observe(1, 0, 0, 0, t0 + std::chrono::milliseconds {i});
+  }
+  EXPECT_LT(dedupe.captures(), 25u);
+  EXPECT_GT(dedupe.holds(), 950u);
+}
