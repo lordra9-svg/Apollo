@@ -1,0 +1,5 @@
+# Domain terms and system header names the spell checker does not know.
+[default.extend-words]
+cll = "cll"             # HDR10+ MaxCLL / max_cll (ST 2086 content light level)
+CLL = "CLL"
+controllen = "controllen"  # struct msghdr's msg_controllen

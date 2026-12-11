@@ -422,7 +422,7 @@ namespace nvhttp {
       BOOST_LOG(info) << "Display mode for client ["sv << named_cert_p->name <<"] requested to ["sv << mode_str << ']';
     } else {
       mode = std::stringstream(named_cert_p->display_mode);
-      BOOST_LOG(info) << "Display mode for client ["sv << named_cert_p->name <<"] overriden to ["sv << named_cert_p->display_mode << ']';
+      BOOST_LOG(info) << "Display mode for client ["sv << named_cert_p->name <<"] overridden to ["sv << named_cert_p->display_mode << ']';
     }
 
     // Split mode by the char "x", to populate width/height/fps
@@ -1833,7 +1833,7 @@ namespace nvhttp {
     stream::session::update_device_info(session, name, newPerm);
   }
 
-  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm) {
+  bool find_and_update_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm) {
     auto session = rtsp_stream::find_session(uuid);
     if (session) {
       update_session_info(*session, name, newPerm);
@@ -1853,7 +1853,7 @@ namespace nvhttp {
     const bool allow_client_commands,
     const bool always_use_virtual_display
   ) {
-    find_and_udpate_session_info(uuid, name, newPerm);
+    find_and_update_session_info(uuid, name, newPerm);
 
     client_t &client = client_root;
     auto it = client.named_devices.begin();

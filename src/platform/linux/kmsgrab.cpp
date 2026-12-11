@@ -309,7 +309,7 @@ namespace platf {
 
     class card_t {
     public:
-      using connector_interal_t = util::safe_ptr<drmModeConnector, drmModeFreeConnector>;
+      using connector_internal_t = util::safe_ptr<drmModeConnector, drmModeFreeConnector>;
 
       int init(const char *path) {
         cap_sys_admin admin;
@@ -444,7 +444,7 @@ namespace platf {
         return -1;
       }
 
-      connector_interal_t connector(std::uint32_t id) {
+      connector_internal_t connector(std::uint32_t id) {
         return drmModeGetConnector(fd.el, id);
       }
 

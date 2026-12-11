@@ -1198,7 +1198,7 @@ namespace video {
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
 
     std::vector<std::optional<std::chrono::steady_clock::time_point>> imgs_used_timestamps;
-    const std::chrono::seconds trim_timeot = 3s;
+    const std::chrono::seconds trim_timeout = 3s;
     auto trim_imgs = [&]() {
       // count allocated and used within current pool
       size_t allocated_count = 0;
@@ -1223,7 +1223,7 @@ namespace video {
       // based on last used timestamp and universal timeout
       size_t trim_target = used_count;
       for (size_t i = used_count; i < imgs_used_timestamps.size(); i++) {
-        if (imgs_used_timestamps[i] && now - *imgs_used_timestamps[i] < trim_timeot) {
+        if (imgs_used_timestamps[i] && now - *imgs_used_timestamps[i] < trim_timeout) {
           trim_target = i;
         }
       }

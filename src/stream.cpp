@@ -1036,7 +1036,7 @@ namespace stream {
       BOOST_LOG(debug) << "type [IDX_EXEC_SERVER_CMD]"sv;
 
       if (!(session->permission & crypto::PERM::server_cmd)) {
-        BOOST_LOG(debug) << "Permission Exec Server Cmd deined for [" << session->device_name << "]";
+        BOOST_LOG(debug) << "Permission Exec Server Cmd denied for [" << session->device_name << "]";
         return;
       }
 
@@ -1069,7 +1069,7 @@ namespace stream {
       BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
 
       if (!(session->permission & crypto::PERM::clipboard_set)) {
-        BOOST_LOG(debug) << "Permission Clipboard Set deined for [" << session->device_name << "]";
+        BOOST_LOG(debug) << "Permission Clipboard Set denied for [" << session->device_name << "]";
         return;
       }
     });
@@ -1078,7 +1078,7 @@ namespace stream {
       BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
 
       if (!(session->permission & crypto::PERM::file_upload)) {
-        BOOST_LOG(debug) << "Permission File Upload deined for [" << session->device_name << "]";
+        BOOST_LOG(debug) << "Permission File Upload denied for [" << session->device_name << "]";
         return;
       }
     });
