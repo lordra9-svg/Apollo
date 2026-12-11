@@ -520,6 +520,7 @@ namespace config {
     false, // hdr_dynamic_metadata
     "auto", // hdr_dynamic_backend
     false, // vrr_low_latency
+    false, // vrr_frame_dedupe
   };
 
   audio_t audio {
@@ -1121,6 +1122,7 @@ namespace config {
     bool_f(vars, "hdr_dynamic_metadata", video.hdr_dynamic_metadata);
     string_f(vars, "hdr_dynamic_backend", video.hdr_dynamic_backend);
     bool_f(vars, "vrr_low_latency", video.vrr_low_latency);
+    bool_f(vars, "vrr_frame_dedupe", video.vrr_frame_dedupe);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
       video.sw.svtav1_preset = sw::svtav1_preset_from_view(video.sw.sw_preset);

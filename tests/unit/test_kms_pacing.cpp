@@ -75,3 +75,16 @@ TEST(KmsPacing, DedupeCutsStaticDuplicateCaptures) {
   EXPECT_LT(dedupe.captures(), 25u);
   EXPECT_GT(dedupe.holds(), 950u);
 }
+
+TEST(KmsPacing, CheckDoesNotCommitState) {
+  platf::kms::dedupe_t dedupe;
+  const auto t0 = std::chrono::steady_clock::time_point {};
+  using decision = platf::kms::dedupe_t::decision_e;
+  // A check must not consume the key: a failed acquisition has to stay retryable.
+  EXPECT_EQ(dedupe.check(1, 0, 0, 0, t0), decision::capture);
+  EXPECT_EQ(dedupe.check(1, 0, 0, 0, t0 + std::chrono::milliseconds {10}), decision::capture);
+  dedupe.commit(1, 0, 0, 0, t0);
+  EXPECT_EQ(dedupe.check(1, 0, 0, 0, t0 + std::chrono::milliseconds {10}), decision::hold);
+  EXPECT_EQ(dedupe.captures(), 1u);
+}
+

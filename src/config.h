@@ -158,6 +158,9 @@ namespace config {
 
     /// Poll KMS capture at 1 ms and deliver new frames promptly (present-paced capture).
     bool vrr_low_latency;
+
+    /// Hold an unchanged primary framebuffer for up to 50 ms (KMS, opt-in).
+    bool vrr_frame_dedupe;
   };
 
   struct audio_t {

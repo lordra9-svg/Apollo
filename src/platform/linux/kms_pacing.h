@@ -20,24 +20,42 @@ namespace platf::kms {
 
   /// Cursor-aware frame dedupe: hold an unchanged primary framebuffer for up to
   /// max_hold, but capture immediately when the framebuffer or cursor changes.
+  /// @details Only an opt-in heuristic. A frontbuffer-rendered plane updates pixels in
+  ///          place without changing fb_id, so identity is not proof of unchanged content;
+  ///          vrr_frame_dedupe is therefore off by default until a damage or flip signal
+  ///          is available.
   class dedupe_t {
   public:
     enum class decision_e { capture, hold };
     static constexpr auto max_hold = std::chrono::milliseconds {50};
 
-    decision_e observe(std::uint32_t fb_id, std::uint32_t cursor_fb_id, std::int32_t cursor_x, std::int32_t cursor_y, std::chrono::steady_clock::time_point now) {
+    /// Whether a capture at this key would duplicate the last one. Leaves the state alone,
+    /// so a caller commits only after the frame was actually acquired.
+    decision_e check(std::uint32_t fb_id, std::uint32_t cursor_fb_id, std::int32_t cursor_x, std::int32_t cursor_y, std::chrono::steady_clock::time_point now) const {
       const bool changed = fb_id != last_fb_id_ || cursor_fb_id != last_cursor_fb_id_ ||
                            cursor_x != last_cursor_x_ || cursor_y != last_cursor_y_;
       if (!changed && now - last_change_ < max_hold) {
-        ++holds_;
         return decision_e::hold;
       }
+      return decision_e::capture;
+    }
+
+    /// Record that the frame at this key was acquired.
+    void commit(std::uint32_t fb_id, std::uint32_t cursor_fb_id, std::int32_t cursor_x, std::int32_t cursor_y, std::chrono::steady_clock::time_point now) {
       last_fb_id_ = fb_id;
       last_cursor_fb_id_ = cursor_fb_id;
       last_cursor_x_ = cursor_x;
       last_cursor_y_ = cursor_y;
       last_change_ = now;
       ++captures_;
+    }
+
+    decision_e observe(std::uint32_t fb_id, std::uint32_t cursor_fb_id, std::int32_t cursor_x, std::int32_t cursor_y, std::chrono::steady_clock::time_point now) {
+      if (check(fb_id, cursor_fb_id, cursor_x, cursor_y, now) == decision_e::hold) {
+        ++holds_;
+        return decision_e::hold;
+      }
+      commit(fb_id, cursor_fb_id, cursor_x, cursor_y, now);
       return decision_e::capture;
     }
 

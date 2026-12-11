@@ -1071,18 +1071,24 @@ namespace platf {
           return capture_e::timeout;
         }
 
-        if (config::video.vrr_low_latency) {
-          std::uint32_t cursor_fb_id = 0;
-          std::int32_t cursor_x = 0, cursor_y = 0;
+        std::uint32_t dedupe_cursor_fb_id = 0;
+        std::int32_t dedupe_cursor_x = 0, dedupe_cursor_y = 0;
+        if (config::video.vrr_frame_dedupe) {
           if (cursor_plane_id >= 0) {
             plane_t cursor_plane { drmModeGetPlane(card.fd.el, cursor_plane_id) };
             if (cursor_plane) {
-              cursor_fb_id = cursor_plane->fb_id;
-              cursor_x = cursor_plane->crtc_x;
-              cursor_y = cursor_plane->crtc_y;
+              dedupe_cursor_fb_id = cursor_plane->fb_id;
+            }
+            // drmModeGetPlane leaves crtc_x/crtc_y zero; the atomic properties hold the position.
+            auto cursor_props = card.plane_props(cursor_plane_id);
+            if (const auto value = card.prop_value_by_name(cursor_props, "CRTC_X"sv)) {
+              dedupe_cursor_x = static_cast<std::int32_t>(*value);
+            }
+            if (const auto value = card.prop_value_by_name(cursor_props, "CRTC_Y"sv)) {
+              dedupe_cursor_y = static_cast<std::int32_t>(*value);
             }
           }
-          if (dedupe.observe(plane->fb_id, cursor_fb_id, cursor_x, cursor_y, *frame_timestamp) == kms::dedupe_t::decision_e::hold) {
+          if (dedupe.check(plane->fb_id, dedupe_cursor_fb_id, dedupe_cursor_x, dedupe_cursor_y, *frame_timestamp) == kms::dedupe_t::decision_e::hold) {
             return capture_e::timeout;
           }
         }
@@ -1134,6 +1140,11 @@ namespace platf {
         }
 
         update_cursor();
+
+        if (config::video.vrr_frame_dedupe) {
+          // Commit only after acquisition: a failed refresh stays retryable next poll.
+          dedupe.commit(plane->fb_id, dedupe_cursor_fb_id, dedupe_cursor_x, dedupe_cursor_y, std::chrono::steady_clock::now());
+        }
 
         return capture_e::ok;
       }

@@ -2007,11 +2007,10 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>Description</td>
         <td colspan="2">
             Linux KMS only. Poll capture at 1 ms and deliver a new frame as soon as it appears, instead
-            of sleeping for the whole stream frame period. An unchanged primary framebuffer with the
-            cursor in the same place is not captured or delivered again until it changes or 50 ms pass.
-            The host logs the average `KMS capture acquisition time` every 300 frames at info level: the
-            time from starting the capture call to delivery, which excludes the wait before polling and
-            does not measure the source frame's age. Default off.
+            of sleeping for the whole stream frame period. The host logs the average
+            `KMS capture acquisition time` every 300 frames at info level: the time from starting the
+            capture call to delivery, which excludes the wait before polling and does not measure the
+            source frame's age. Default off.
         </td>
     </tr>
     <tr>
@@ -2024,6 +2023,33 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>Example</td>
         <td colspan="2">@code{}
             vrr_low_latency = true
+            @endcode</td>
+    </tr>
+</table>
+
+### vrr_frame_dedupe
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Linux KMS only. Hold an unchanged primary framebuffer for up to 50 ms instead of capturing
+            and encoding it again; a new framebuffer or a cursor move captures immediately. Off by
+            default: a frontbuffer-rendered plane can update pixels in place without changing its
+            framebuffer id, so identity alone does not prove the content is unchanged. Enable it only
+            when the content is composited with page flips, which is the usual Wayland and X11 case.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            false
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vrr_frame_dedupe = true
             @endcode</td>
     </tr>
 </table>
