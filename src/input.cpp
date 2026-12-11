@@ -100,9 +100,9 @@ namespace input {
   /**
    * @brief Convert a little-endian netfloat to a native endianness float and clamps it.
    * @param f Netfloat value.
-   * @param min The minimium value for clamping.
+   * @param min The minimum value for clamping.
    * @param max The maximum value for clamping.
-   * @return Clamped native endianess float value.
+   * @return Clamped native endianness float value.
    */
   float from_clamped_netfloat(netfloat f, float min, float max) {
     return std::clamp(from_netfloat(f), min, max);

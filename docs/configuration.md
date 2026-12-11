@@ -127,7 +127,7 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
     <tr>
         <td>uk</td>
-        <td>Ukranian</td>
+        <td>Ukrainian</td>
     </tr>
     <tr>
         <td>zh</td>
