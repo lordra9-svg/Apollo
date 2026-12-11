@@ -17,6 +17,11 @@ extern "C" {
 #include <unordered_map>
 #include <utility>
 
+#ifdef __linux__
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 // lib includes
 #include <boost/asio.hpp>
 #include <boost/bind.hpp>
@@ -31,6 +36,7 @@ extern "C" {
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
+#include "video_packet.h"
 
 namespace asio = boost::asio;
 
@@ -40,6 +46,24 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace rtsp_stream {
+  namespace {
+    /// Path MTU of a connected socket. Linux exposes IP_MTU; other platforms send no offer.
+    std::uint32_t path_mtu(tcp::socket &sock) {
+#ifdef __linux__
+      int mtu = 0;
+      socklen_t length = sizeof(mtu);
+      if (::getsockopt(sock.native_handle(), IPPROTO_IP, IP_MTU, &mtu, &length) == 0 && mtu > 0) {
+        return static_cast<std::uint32_t>(mtu);
+      }
+      length = sizeof(mtu);
+      if (::getsockopt(sock.native_handle(), IPPROTO_IPV6, IPV6_MTU, &mtu, &length) == 0 && mtu > 0) {
+        return static_cast<std::uint32_t>(mtu);
+      }
+#endif
+      return 0;
+    }
+  }  // namespace
+
   void free_msg(PRTSP_MESSAGE msg) {
     freeMessage(msg);
 
@@ -811,6 +835,20 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
+    // Jumbo video packets: offer up to the configured size, limited by this route's MTU.
+    session.max_video_packet_offer = 0;
+    if (video_packet::configured(config::stream.max_video_packet)) {
+      const auto mtu = path_mtu(sock);
+      session.max_video_packet_offer = video_packet::offer(config::stream.max_video_packet, mtu);
+      if (session.max_video_packet_offer) {
+        BOOST_LOG(info) << "Jumbo video packets: route MTU "sv << mtu << ", offering "sv
+                        << session.max_video_packet_offer << " bytes"sv;
+      }
+    }
+    if (session.max_video_packet_offer) {
+      ss << "a=x-rl-max-packet-size:"sv << session.max_video_packet_offer << std::endl;
+    }
+
     if (video::last_encoder_probe_supported_ref_frames_invalidation) {
       ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
     }
@@ -1000,6 +1038,17 @@ namespace rtsp_stream {
 
       config.controlProtocolType = util::from_view(args.at("x-nv-general.useReliableUdp"sv));
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));
+
+      // A video packet above stock needs this stream's DESCRIBE offer. Clamping would
+      // desynchronize the client's FEC math, so reject an oversized request instead.
+      if (config.packetsize > video_packet::STOCK_MAX && config.packetsize > session.max_video_packet_offer) {
+        BOOST_LOG(warning) << "Client asked for "sv << config.packetsize << "-byte video packets; this stream offered "sv
+                           << session.max_video_packet_offer << "; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      } else if (config.packetsize > video_packet::STOCK_MAX) {
+        BOOST_LOG(info) << "Jumbo video packets: "sv << config.packetsize << " bytes"sv;
+      }
       config.minRequiredFecPackets = util::from_view(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
       config.mlFeatureFlags = util::from_view(args.at("x-ml-general.featureFlags"sv));
       config.audioQosType = util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));

@@ -72,6 +72,37 @@ namespace nvenc {
 }
 
 namespace platf {
+  enum class gpu_vendor_e {
+    nvidia,
+    amd,
+    intel,
+    apple,
+    unknown,
+  };
+
+  inline const char *to_string(gpu_vendor_e vendor) {
+    switch (vendor) {
+      case gpu_vendor_e::nvidia: return "nvidia";
+      case gpu_vendor_e::amd: return "amd";
+      case gpu_vendor_e::intel: return "intel";
+      case gpu_vendor_e::apple: return "apple";
+      case gpu_vendor_e::unknown: break;
+    }
+    return "unknown";
+  }
+
+  struct gpu_info_t {
+    gpu_vendor_e vendor {gpu_vendor_e::unknown};
+    std::string name;
+    std::string driver;
+  };
+
+  /**
+   * @brief The GPU that owns the active display/adapter, or unknown when it cannot be read.
+   * @details Used to order encoder and capture candidates; it never removes a candidate.
+   */
+  gpu_info_t gpu_info();
+
   // Limited by bits in activeGamepadMask
   constexpr auto MAX_GAMEPADS = 16;
 

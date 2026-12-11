@@ -22,6 +22,7 @@
 #include "graphics.h"
 #include "src/config.h"
 #include "src/logging.h"
+#include "kms_pacing.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
 #include "src/utility.h"
@@ -33,6 +34,20 @@ using namespace std::literals;
 namespace fs = std::filesystem;
 
 namespace platf {
+  /// Log the age of each captured frame at delivery, averaged over 300 frames.
+  static void log_capture_age(const platf::img_t *img) {
+    if (!img || !img->frame_timestamp) {
+      return;
+    }
+    static thread_local std::uint64_t samples = 0;
+    static thread_local std::uint64_t total_us = 0;
+    const auto age_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - *img->frame_timestamp).count();
+    total_us += static_cast<std::uint64_t>(std::max<std::int64_t>(age_us, 0));
+    if (++samples % 300 == 0) {
+      BOOST_LOG(info) << "KMS capture acquisition age: "sv << (total_us / samples) << " us average over "sv << samples << " frames"sv;
+    }
+  }
 
   namespace kms {
 
@@ -588,6 +603,9 @@ namespace platf {
 
       int init(const std::string &display_name, const ::video::config_t &config) {
         delay = std::chrono::nanoseconds {1s} / config.framerate;
+        if (config::video.vrr_low_latency) {
+          BOOST_LOG(info) << "KMS capture: present-paced polling at 1 ms (vrr_low_latency)"sv;
+        }
 
         int monitor_index = util::from_view(display_name);
         int monitor = 0;
@@ -855,12 +873,18 @@ namespace platf {
         return true;
       }
 
-      void update_cursor() {
+      /// @return False when the cursor could not be acquired this time; the caller must not
+      ///         treat the rendered cursor state as captured, so the next poll retries.
+      bool update_cursor() {
         if (cursor_plane_id < 0) {
-          return;
+          return true;
         }
 
         plane_t plane = drmModeGetPlane(card.fd.el, cursor_plane_id);
+        if (!plane) {
+          BOOST_LOG(warning) << "Couldn't get cursor plane ["sv << cursor_plane_id << "]: "sv << strerror(errno);
+          return false;
+        }
 
         std::optional<std::int32_t> prop_crtc_x;
         std::optional<std::int32_t> prop_crtc_y;
@@ -898,14 +922,14 @@ namespace platf {
           BOOST_LOG(error) << "Atomic mode-setting must be enabled to capture the cursor!"sv;
           cursor_plane_id = -1;
           captured_cursor.visible = false;
-          return;
+          return true;
         }
         if (!prop_src_x || !prop_src_y || !prop_src_w || !prop_src_h) {
           BOOST_LOG(error) << "Cursor plane is missing required plane SRC properties!"sv;
           BOOST_LOG(error) << "Atomic mode-setting must be enabled to capture the cursor!"sv;
           cursor_plane_id = -1;
           captured_cursor.visible = false;
-          return;
+          return true;
         }
 
         // Update the cursor position and size unconditionally
@@ -937,9 +961,9 @@ namespace platf {
         if (cursor_dirty) {
           auto fb = card.fb(plane.get());
           if (!fb || !fb->handles[0]) {
-            // This means the cursor is not currently visible
+            // Reported as not visible, but a later poll can retry the acquisition.
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           // All known cursor planes in the wild are ARGB8888
@@ -947,7 +971,7 @@ namespace platf {
             BOOST_LOG(error) << "Unsupported non-ARGB8888 cursor format: "sv << fb->pixel_format;
             captured_cursor.visible = false;
             cursor_plane_id = -1;
-            return;
+            return true;
           }
 
           // All known cursor planes in the wild require linear buffers
@@ -955,7 +979,7 @@ namespace platf {
             BOOST_LOG(error) << "Unsupported non-linear cursor modifier: "sv << fb->modifier;
             captured_cursor.visible = false;
             cursor_plane_id = -1;
-            return;
+            return true;
           }
 
           // The SRC_* properties are in Q16.16 fixed point, so convert to integers
@@ -968,13 +992,13 @@ namespace platf {
           if (src_x + src_w > fb->width || src_y + src_h > fb->height) {
             BOOST_LOG(error) << "Illegal source size: ["sv << src_x + src_w << ',' << src_y + src_h << "] > ["sv << fb->width << ',' << fb->height << ']';
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           file_t plane_fd = card.handleFD(fb->handles[0]);
           if (plane_fd.el < 0) {
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           // We will map the entire region, but only copy what the source rectangle specifies
@@ -988,7 +1012,7 @@ namespace platf {
             if (drmIoctl(card.fd.el, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) {
               BOOST_LOG(error) << "Failed to map cursor FB as dumb buffer: "sv << strerror(errno);
               captured_cursor.visible = false;
-              return;
+              return false;
             }
 
             mapped_data = mmap(nullptr, mapped_size, PROT_READ, MAP_SHARED, card.fd.el, map.offset);
@@ -997,7 +1021,7 @@ namespace platf {
           if (mapped_data == MAP_FAILED) {
             BOOST_LOG(error) << "Failed to mmap cursor FB: "sv << strerror(errno);
             captured_cursor.visible = false;
-            return;
+            return false;
           }
 
           captured_cursor.pixels.resize(src_w * src_h * 4);
@@ -1034,6 +1058,7 @@ namespace platf {
           captured_cursor.fb_id = plane->fb_id;
           ++captured_cursor.serial;
         }
+        return true;
       }
 
       inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
@@ -1048,6 +1073,32 @@ namespace platf {
 
         plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
         frame_timestamp = std::chrono::steady_clock::now();
+
+        if (!plane) {
+          return capture_e::timeout;
+        }
+
+        std::uint32_t dedupe_cursor_fb_id = 0;
+        std::int32_t dedupe_cursor_x = 0, dedupe_cursor_y = 0;
+        if (config::video.vrr_frame_dedupe) {
+          if (cursor_plane_id >= 0) {
+            plane_t cursor_plane { drmModeGetPlane(card.fd.el, cursor_plane_id) };
+            if (cursor_plane) {
+              dedupe_cursor_fb_id = cursor_plane->fb_id;
+            }
+            // drmModeGetPlane leaves crtc_x/crtc_y zero; the atomic properties hold the position.
+            auto cursor_props = card.plane_props(cursor_plane_id);
+            if (const auto value = card.prop_value_by_name(cursor_props, "CRTC_X"sv)) {
+              dedupe_cursor_x = static_cast<std::int32_t>(*value);
+            }
+            if (const auto value = card.prop_value_by_name(cursor_props, "CRTC_Y"sv)) {
+              dedupe_cursor_y = static_cast<std::int32_t>(*value);
+            }
+          }
+          if (dedupe.check(plane->fb_id, dedupe_cursor_fb_id, dedupe_cursor_x, dedupe_cursor_y, *frame_timestamp) == kms::dedupe_t::decision_e::hold) {
+            return capture_e::timeout;
+          }
+        }
 
         auto fb = card.fb(plane.get());
         if (!fb) {
@@ -1095,7 +1146,13 @@ namespace platf {
           return capture_e::reinit;
         }
 
-        update_cursor();
+        const bool cursor_ready = update_cursor();
+
+        if (config::video.vrr_frame_dedupe && cursor_ready) {
+          // Commit the cursor observation the image actually rendered, and only after a
+          // successful acquisition: a failed refresh stays retryable next poll.
+          dedupe.commit(plane->fb_id, captured_cursor.fb_id, captured_cursor.x, captured_cursor.y, std::chrono::steady_clock::now());
+        }
 
         return capture_e::ok;
       }
@@ -1103,6 +1160,7 @@ namespace platf {
       mem_type_e mem_type;
 
       std::chrono::nanoseconds delay;
+      kms::dedupe_t dedupe;
 
       int img_width, img_height;
       int img_offset_x, img_offset_y;
@@ -1159,6 +1217,7 @@ namespace platf {
 
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
         auto next_frame = std::chrono::steady_clock::now();
+        const auto step = kms::pacing_step(delay, config::video.vrr_low_latency);
 
         sleep_overshoot_logger.reset();
 
@@ -1171,9 +1230,9 @@ namespace platf {
             sleep_overshoot_logger.second_point_now_and_log();
           }
 
-          next_frame += delay;
+          next_frame += step;
           if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
-            next_frame = now + delay;
+            next_frame = now + step;
           }
 
           std::shared_ptr<platf::img_t> img_out;
@@ -1189,6 +1248,7 @@ namespace platf {
               }
               break;
             case platf::capture_e::ok:
+              log_capture_age(img_out.get());
               if (!push_captured_image_cb(std::move(img_out), true)) {
                 return platf::capture_e::ok;
               }
@@ -1373,6 +1433,7 @@ namespace platf {
 
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
         auto next_frame = std::chrono::steady_clock::now();
+        const auto step = kms::pacing_step(delay, config::video.vrr_low_latency);
 
         sleep_overshoot_logger.reset();
 
@@ -1385,9 +1446,9 @@ namespace platf {
             sleep_overshoot_logger.second_point_now_and_log();
           }
 
-          next_frame += delay;
+          next_frame += step;
           if (next_frame < now) {  // some major slowdown happened; we couldn't keep up
-            next_frame = now + delay;
+            next_frame = now + step;
           }
 
           std::shared_ptr<platf::img_t> img_out;
@@ -1403,6 +1464,7 @@ namespace platf {
               }
               break;
             case platf::capture_e::ok:
+              log_capture_age(img_out.get());
               if (!push_captured_image_cb(std::move(img_out), true)) {
                 return platf::capture_e::ok;
               }

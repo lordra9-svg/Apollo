@@ -13,6 +13,7 @@
 #include <string>
 
 // lib includes
+#include <boost/asio/ip/network_v4.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -37,6 +38,7 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
+#include "video_packet.h"
 #include "zwpad.h"
 
 #ifdef _WIN32
@@ -879,6 +881,18 @@ namespace nvhttp {
     return true;
   }
 
+  /**
+   * @brief Whether the address is in 100.64.0.0/10 (RFC 6598 shared address space).
+   * @details Tailscale uses this range, as does carrier-grade NAT. Such an address
+   *          identifies the path to this host, not its home LAN, so it must not
+   *          overwrite the client's stored LAN address.
+   */
+  static bool is_shared_address_space(const boost::asio::ip::address &address) {
+    static const auto shared_space = boost::asio::ip::make_network_v4("100.64.0.0/10");
+    const auto normalized = net::normalize_address(address);
+    return normalized.is_v4() && shared_space.hosts().find(normalized.to_v4()) != shared_space.hosts().end();
+  }
+
   template<class T>
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
     print_req<T>(request);
@@ -952,7 +966,8 @@ namespace nvhttp {
     // have that implemented. For now, we will emulate the behavior of GFE+GS-IPv6-Forwarder,
     // which returns 127.0.0.1 as LocalIP for IPv6 connections. Moonlight clients with IPv6
     // support know to ignore this bogus address.
-    if (local_endpoint.address().is_v6() && !local_endpoint.address().to_v6().is_v4_mapped()) {
+    if ((local_endpoint.address().is_v6() && !local_endpoint.address().to_v6().is_v4_mapped()) ||
+        is_shared_address_space(local_endpoint.address())) {
       tree.put("root.LocalIP", "127.0.0.1");
     } else {
       tree.put("root.LocalIP", net::addr_to_normalized_string(local_endpoint.address()));
@@ -987,6 +1002,11 @@ namespace nvhttp {
       }
     }
     tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+    // Jumbo video packets: the largest packet this host accepts; each stream's
+    // DESCRIBE offer is further limited by its route's MTU.
+    if (const auto max_video_packet = video_packet::configured(config::stream.max_video_packet)) {
+      tree.put("root.MaxVideoPacket", max_video_packet);
+    }
 
     tree.put("root.PairStatus", pair_status);
 

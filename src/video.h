@@ -4,6 +4,11 @@
  */
 #pragma once
 
+// standard includes
+#include <cstring>
+#include <limits>
+#include <span>
+
 // local includes
 #include "input.h"
 #include "platform/common.h"
@@ -246,6 +251,16 @@ namespace video {
 
     virtual size_t data_size() = 0;
 
+    /**
+     * @brief Insert bytes into the encoded frame at offset, keeping the rest of the packet.
+     * @return False when this packet type cannot take them; it is unchanged then.
+     */
+    virtual bool insert_data(size_t offset, std::span<const std::uint8_t> bytes) {
+      (void) offset;
+      (void) bytes;
+      return false;
+    }
+
     struct replace_t {
       std::string_view old;
       std::string_view _new;
@@ -289,6 +304,34 @@ namespace video {
       return av_packet->size;
     }
 
+    bool insert_data(size_t offset, std::span<const std::uint8_t> bytes) override {
+      const auto size = static_cast<size_t>(av_packet->size);
+      constexpr auto max_size = static_cast<size_t>(std::numeric_limits<int>::max() - AV_INPUT_BUFFER_PADDING_SIZE);
+      if (offset > size || bytes.size() > max_size - size) {
+        return false;
+      }
+      const auto new_size = size + bytes.size();
+      auto *buffer = av_buffer_alloc(new_size + AV_INPUT_BUFFER_PADDING_SIZE);
+      if (!buffer) {
+        return false;
+      }
+      if (offset > 0) {
+        std::memcpy(buffer->data, av_packet->data, offset);
+      }
+      if (!bytes.empty()) {
+        std::memcpy(buffer->data + offset, bytes.data(), bytes.size());
+      }
+      if (size > offset) {
+        std::memcpy(buffer->data + offset + bytes.size(), av_packet->data + offset, size - offset);
+      }
+      std::memset(buffer->data + new_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+      av_buffer_unref(&av_packet->buf);
+      av_packet->buf = buffer;
+      av_packet->data = buffer->data;
+      av_packet->size = static_cast<int>(new_size);
+      return true;
+    }
+
     AVPacket *av_packet;
   };
 
@@ -313,6 +356,14 @@ namespace video {
 
     size_t data_size() override {
       return frame_data.size();
+    }
+
+    bool insert_data(size_t offset, std::span<const std::uint8_t> bytes) override {
+      if (offset > frame_data.size()) {
+        return false;
+      }
+      frame_data.insert(frame_data.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin(), bytes.end());
+      return true;
     }
 
     std::vector<uint8_t> frame_data;

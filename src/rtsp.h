@@ -46,6 +46,7 @@ namespace rtsp_stream {
     int gcmap;
     int surround_info;
     std::string surround_params;
+    int max_video_packet_offer = 0;  ///< Jumbo video packet size offered during DESCRIBE (x-rl-max-packet-size), 0 for none.
     bool enable_hdr;
     bool enable_sops;
     bool virtual_display;
