@@ -1195,10 +1195,18 @@ namespace nvhttp {
     BOOST_LOG(verbose) << "Launching app [" << appid_str << "] with UUID [" << appuuid_str << "]";
     // BOOST_LOG(verbose) << "QS: " << request->query_string;
 
+    // A terminate request is an action, not a view-only join. It must not be downgraded
+    // to _allow_view: a client paired with only view permission (the default for every
+    // device after the first) would then reach the terminate branch below and stop an app
+    // another user is running. Detect it independently of appid, which only equals the
+    // terminate id while Input Only Mode is on.
+    const bool is_terminate_request = appuuid_str == TERMINATE_APP_UUID ||
+      (config::input.enable_input_only_mode && appid == proc::terminate_app_id);
+
     // If we have already launched an app, we should allow clients with view permission to join the input only or current app's session.
     if (
       current_appid > 0
-      && (appuuid_str != TERMINATE_APP_UUID || appid != proc::terminate_app_id)
+      && !is_terminate_request
       && (is_input_only || appid == current_appid || (!appuuid_str.empty() && appuuid_str == current_app_uuid))
     ) {
       perm = PERM::_allow_view;
@@ -1228,10 +1236,7 @@ namespace nvhttp {
 
     if (!is_input_only) {
       // Special handling for the "terminate" app
-      if (
-        (config::input.enable_input_only_mode && appid == proc::terminate_app_id)
-        || appuuid_str == TERMINATE_APP_UUID
-      ) {
+      if (is_terminate_request) {
         proc::proc.terminate();
 
         tree.put("root.resume", 0);
