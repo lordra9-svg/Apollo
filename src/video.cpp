@@ -5,6 +5,7 @@
 // standard includes
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <list>
 #include <thread>
 
@@ -1121,10 +1122,29 @@ namespace video {
 
     // If we had a name previously, let's try to find it in the new list
     if (!current_display_name.empty()) {
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == current_display_name) {
-          current_display_index = x;
-          return;
+      // When the user explicitly pinned an output (output_name set), give it a brief
+      // grace period to appear before falling back. An on-demand virtual display can
+      // still be settling in the compositor when the encoder binds; without this the
+      // session latches onto the wrong physical monitor with no recovery.
+      const bool pinned = !output_name.empty() && current_display_name == output_name;
+      const int grace_attempts = pinned ? 10 : 1;  // pinned: up to ~10 * 200ms = 2s
+      for (int attempt = 0; attempt < grace_attempts; ++attempt) {
+        for (int x = 0; x < display_names.size(); ++x) {
+          if (display_names[x] == current_display_name) {
+            current_display_index = x;
+            return;
+          }
+        }
+
+        if (attempt + 1 < grace_attempts) {
+          if (attempt == 0) {
+            BOOST_LOG(info) << "Pinned output ["sv << current_display_name << "] not present yet; waiting for it to settle"sv;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          auto refreshed = platf::display_names(dev_type);
+          if (!refreshed.empty()) {
+            display_names = std::move(refreshed);
+          }
         }
       }
 
