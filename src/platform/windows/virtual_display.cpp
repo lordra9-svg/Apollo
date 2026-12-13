@@ -386,13 +386,13 @@ bool setPrimaryDisplay(const wchar_t* primaryDeviceName) {
 bool findDisplayIds(const wchar_t* displayName, LUID& adapterId, uint32_t& targetId) {
 	UINT32 pathCount;
 	UINT32 modeCount;
-	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount)) {
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, &pathCount, &modeCount)) {
 		return false;
 	}
 
 	std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
 	std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr)) {
+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, &pathCount, paths.data(), &modeCount, modes.data(), nullptr)) {
 		return false;
 	}
 
