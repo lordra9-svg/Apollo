@@ -18,6 +18,9 @@
 using namespace std::literals;
 
 namespace platf::touch {
+  // inputtino's touchscreen advertises 16 multi-touch slots.
+  static constexpr std::size_t MAX_TOUCH_FINGERS = 16;
+
   void update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch) {
     if (raw->touch) {
       switch (touch.eventType) {
@@ -25,6 +28,13 @@ namespace platf::touch {
         case LI_TOUCH_EVENT_DOWN:
         case LI_TOUCH_EVENT_MOVE:
           {
+            // Reject new contacts once every slot is occupied: inputtino's
+            // slot allocator must not retain IDs beyond its advertised slots.
+            if (raw->active_fingers.find(touch.pointerId) == raw->active_fingers.end() &&
+                raw->active_fingers.size() >= MAX_TOUCH_FINGERS) {
+              BOOST_LOG(verbose) << "Ignoring touch pointer "sv << touch.pointerId << ": all "sv << MAX_TOUCH_FINGERS << " slots are in use"sv;
+              break;
+            }
             // Convert our 0..360 range to -90..90 relative to Y axis
             int adjusted_angle = touch.rotation;
 

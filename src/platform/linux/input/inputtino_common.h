@@ -6,6 +6,7 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <set>
 
 // lib includes
@@ -65,6 +66,23 @@ namespace platf {
      * The pointer is shared because that state will be shared with background threads that deal with rumble and LED
      */
     std::vector<std::shared_ptr<joypad_state>> gamepads;
+
+    /// Which inputtino mouse device is currently active: the last real motion
+    /// selected it (false = relative, true = absolute). Mirrors inputtino's
+    /// internal flag so button releases can be routed to the press device.
+    bool mouse_absolute {false};
+    /// Motion mode requested by the last real movement (restored after a
+    /// release temporarily switches devices).
+    bool mouse_requested_absolute {false};
+    /// Last absolute coordinates, replayable to re-select the absolute device
+    /// at the same pointer position without moving it.
+    float mouse_abs_x {0.0f};
+    float mouse_abs_y {0.0f};
+    int mouse_abs_width {1};
+    int mouse_abs_height {1};
+    /// Per Moonlight button id (1..5): whether pressed and on which device.
+    std::array<bool, 6> mouse_button_pressed {};
+    std::array<bool, 6> mouse_button_absolute {};
   };
 
   struct client_input_raw_t: public client_input_t {

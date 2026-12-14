@@ -97,6 +97,22 @@ TEST(TouchMappingTest, PlatformPortContract) {
   EXPECT_EQ(display_port.height, 1080);
 }
 
+TEST(TouchMappingTest, PlatformPortsPreserveVirtualOrigin) {
+  auto p = input::make_touch_port(100, 50, 1280, 720, 1920, 1080, 2120, 1180, -1920, 300);
+
+  auto touch_port = input::platform_touch_port(p);
+  EXPECT_EQ(touch_port.virtual_x, -1920);
+  EXPECT_EQ(touch_port.virtual_y, 300);
+
+  auto display_port = input::platform_display_port(p);
+  EXPECT_EQ(display_port.virtual_x, -1920);
+  EXPECT_EQ(display_port.virtual_y, 300);
+  EXPECT_EQ(display_port.offset_x, 100);
+  EXPECT_EQ(display_port.offset_y, 50);
+  EXPECT_EQ(display_port.width, 1920);
+  EXPECT_EQ(display_port.height, 1080);
+}
+
 TEST(TouchMappingTest, ContactAreaScalesIntoHostPixels) {
   auto p = port(1280, 720, 1920, 1080);
   auto scalar = input::client_contact_area_scalar(p);
