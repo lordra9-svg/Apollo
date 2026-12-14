@@ -788,8 +788,8 @@ namespace platf {
    * @return The pixel location, clamped to the streamed display.
    */
   POINT touchport_to_desktop(const touch_port_t &touchPort, float x, float y) {
-    auto virtual_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    auto virtual_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    // The origin is part of the port snapshot, not a live query: monitor layout changes
+    // must not shift a port that was created against the previous virtual-screen origin.
 
     // Round to the nearest pixel rather than truncating towards zero
     LONG pixel_x = std::lround(x * touchPort.width) + touchPort.offset_x;
@@ -799,7 +799,7 @@ namespace platf {
     pixel_x = std::clamp<LONG>(pixel_x, touchPort.offset_x, touchPort.offset_x + std::max<LONG>(touchPort.width - 1, 0));
     pixel_y = std::clamp<LONG>(pixel_y, touchPort.offset_y, touchPort.offset_y + std::max<LONG>(touchPort.height - 1, 0));
 
-    return {pixel_x + virtual_x, pixel_y + virtual_y};
+    return {pixel_x + touchPort.virtual_x, pixel_y + touchPort.virtual_y};
   }
 
   /**
@@ -1026,8 +1026,8 @@ namespace platf {
         LONG bottom = location.y + std::max<LONG>(std::lround(halfHeight), 1);
 
         // Constrain the contact area to the streamed display
-        LONG display_x = GetSystemMetrics(SM_XVIRTUALSCREEN) + touch_port.offset_x;
-        LONG display_y = GetSystemMetrics(SM_YVIRTUALSCREEN) + touch_port.offset_y;
+        LONG display_x = touch_port.virtual_x + touch_port.offset_x;
+        LONG display_y = touch_port.virtual_y + touch_port.offset_y;
         touchInfo.rcContact.left = std::max<LONG>(left, display_x);
         touchInfo.rcContact.right = std::min<LONG>(right, display_x + touch_port.width);
         touchInfo.rcContact.top = std::max<LONG>(top, display_y);

@@ -477,9 +477,9 @@ namespace input {
     };
   }
 
-  touch_port_t make_touch_port(int offset_x, int offset_y, int stream_width, int stream_height, int display_width, int display_height, int env_width, int env_height) {
+  touch_port_t make_touch_port(int offset_x, int offset_y, int stream_width, int stream_height, int display_width, int display_height, int env_width, int env_height, int virtual_x, int virtual_y) {
     return touch_port_t {
-      {offset_x, offset_y, stream_width, stream_height},
+      {offset_x, offset_y, stream_width, stream_height, virtual_x, virtual_y},
       env_width,
       env_height,
       display_width,

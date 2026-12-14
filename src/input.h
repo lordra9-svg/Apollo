@@ -70,7 +70,7 @@ namespace input {
   /**
    * @brief Build the touch port for a captured display and a client stream size.
    */
-  touch_port_t make_touch_port(int offset_x, int offset_y, int stream_width, int stream_height, int display_width, int display_height, int env_width, int env_height);
+  touch_port_t make_touch_port(int offset_x, int offset_y, int stream_width, int stream_height, int display_width, int display_height, int env_width, int env_height, int virtual_x = 0, int virtual_y = 0);
 
   /**
    * @brief Map normalized client coordinates to display-local host pixels.

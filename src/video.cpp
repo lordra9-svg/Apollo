@@ -2072,7 +2072,9 @@ namespace video {
       display->width,
       display->height,
       display->env_width,
-      display->env_height
+      display->env_height,
+      display->virtual_x,
+      display->virtual_y
     );
   }
 

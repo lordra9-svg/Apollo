@@ -303,6 +303,10 @@ namespace platf {
   struct touch_port_t {
     int offset_x, offset_y;
     int width, height;
+    /// Virtual-screen origin the offset was measured against. Windows coordinates are
+    /// relative to this origin; snapshotting it avoids a stale live GetSystemMetrics()
+    /// lookup when a monitor is added to the left of the primary display.
+    int virtual_x {0}, virtual_y {0};
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!
@@ -515,7 +519,9 @@ namespace platf {
 
     display_t() noexcept:
         offset_x {0},
-        offset_y {0} {
+        offset_y {0},
+        virtual_x {0},
+        virtual_y {0} {
     }
 
     /**
@@ -567,6 +573,8 @@ namespace platf {
 
     // Offsets for when streaming a specific monitor. By default, they are 0.
     int offset_x, offset_y;
+    // Virtual-screen origin offset_x/offset_y are relative to (Windows).
+    int virtual_x, virtual_y;
     int env_width, env_height;
 
     int width, height;

@@ -511,9 +511,12 @@ namespace platf::dxgi {
             }
 
             // left and bottom may be negative, yet absolute mouse coordinates start at 0x0
-            // Ensure offset starts at 0x0
-            offset_x -= GetSystemMetrics(SM_XVIRTUALSCREEN);
-            offset_y -= GetSystemMetrics(SM_YVIRTUALSCREEN);
+            // Ensure offset starts at 0x0. Snapshot the virtual-screen origin with the
+            // offset so touch input does not mix it with a later live value.
+            virtual_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            virtual_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            offset_x -= virtual_x;
+            offset_y -= virtual_y;
 
             break;
           }
