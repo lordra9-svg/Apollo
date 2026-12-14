@@ -1062,6 +1062,19 @@ namespace rtsp_stream {
 
       config.monitor.height = util::from_view(args.at("x-nv-video[0].clientViewportHt"sv));
       config.monitor.width = util::from_view(args.at("x-nv-video[0].clientViewportWd"sv));
+      // 4:2:0 encoding and NV12/EGL imports require even dimensions. An odd client
+      // viewport would otherwise fail to import/encode and loop recreating the encoder.
+      {
+        const auto even_width = video::even_dimension(config.monitor.width);
+        const auto even_height = video::even_dimension(config.monitor.height);
+        if (even_width != config.monitor.width || even_height != config.monitor.height) {
+          BOOST_LOG(warning) << "Client viewport ["sv << config.monitor.width << 'x' << config.monitor.height
+                             << "] has an odd dimension; using ["sv << even_width << 'x' << even_height
+                             << "] for 4:2:0 encoding"sv;
+          config.monitor.width = even_width;
+          config.monitor.height = even_height;
+        }
+      }
       config.monitor.framerate = util::from_view(args.at("x-nv-video[0].maxFPS"sv));
       config.monitor.bitrate = util::from_view(args.at("x-nv-vqos[0].bw.maximumBitrateKbps"sv));
       config.monitor.slicesPerFrame = util::from_view(args.at("x-nv-video[0].videoEncoderSlicesPerFrame"sv));
