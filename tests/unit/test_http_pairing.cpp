@@ -5,9 +5,40 @@
 
 #include "../tests_common.h"
 
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+
+#include <src/config.h>
 #include <src/nvhttp.h>
 
 using namespace nvhttp;
+
+namespace {
+  // Keep the real authorization path isolated to a disposable state file so
+  // tests never overwrite a caller-owned sunshine_state.json.
+  class scoped_pairing_state_file {
+  public:
+    scoped_pairing_state_file():
+        original_state_file(config::nvhttp.file_state) {
+      static std::atomic<unsigned> sequence {0};
+      const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+      file = std::filesystem::temp_directory_path() /
+             ("sunshine_pairing_test_" + std::to_string(ticks) + "_" + std::to_string(sequence.fetch_add(1)) + ".json");
+      config::nvhttp.file_state = file.string();
+    }
+
+    ~scoped_pairing_state_file() {
+      config::nvhttp.file_state = original_state_file;
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+    }
+
+  private:
+    std::string original_state_file;
+    std::filesystem::path file;
+  };
+}  // namespace
 
 struct pairing_input {
   std::shared_ptr<pair_session_t> session;
@@ -81,6 +112,7 @@ struct PairingTest: testing::TestWithParam<std::tuple<pairing_input, pairing_out
 TEST_P(PairingTest, Run) {
   auto [input, expected] = GetParam();
 
+  scoped_pairing_state_file state_file;
   boost::property_tree::ptree tree;
 
   setup(PRIVATE_KEY, PUBLIC_CERT);
@@ -224,6 +256,7 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 TEST(PairingTest, OutOfOrderCalls) {
+  scoped_pairing_state_file state_file;
   boost::property_tree::ptree tree;
 
   setup(PRIVATE_KEY, PUBLIC_CERT);
