@@ -1090,12 +1090,33 @@ namespace video {
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
    */
+  bool is_pinned_selection(bool has_configured_output, const std::string &mapped_output, const std::string &selected_display_name) {
+    return has_configured_output && !mapped_output.empty() && selected_display_name == mapped_output;
+  }
+
+  bool pinned_refresh_applies(
+    bool has_configured_output,
+    const std::string &mapped_output,
+    const std::string &current_display_name,
+    bool previous_display_pinned
+  ) {
+    if (!has_configured_output) {
+      return false;
+    }
+    if (mapped_output.empty()) {
+      // Configured output is temporarily inactive: rely on tracked state rather
+      // than treating any current display as pinned.
+      return previous_display_pinned;
+    }
+    return current_display_name == mapped_output;
+  }
+
   bool is_pinned_display(const std::string &display_name) {
     if (display_name.empty() || config::video.output_name.empty()) {
       return false;
     }
     const auto mapped = display_device::map_output_name(config::video.output_name);
-    return !mapped.empty() && display_name == mapped;
+    return is_pinned_selection(true, mapped, display_name);
   }
 
   void refresh_displays(
@@ -1114,22 +1135,14 @@ namespace video {
     // on the live mapping when the configured output is temporarily inactive.
     bool previous_is_pinned = false;
     if (!current_display_name.empty()) {
-      if (output_name.empty()) {
-        previous_is_pinned = has_pinned_output && current_display_pinned;
-      } else {
-        previous_is_pinned = has_pinned_output && current_display_name == output_name;
-      }
+      previous_is_pinned = pinned_refresh_applies(has_pinned_output, output_name, current_display_name, current_display_pinned);
     }
 
     // If we have a current display index, let's start with that
     if (current_display_name.empty() && current_display_index >= 0 && current_display_index < display_names.size()) {
       current_display_name = display_names.at(current_display_index);
       if (!current_display_name.empty()) {
-        if (output_name.empty()) {
-          previous_is_pinned = has_pinned_output && current_display_pinned;
-        } else {
-          previous_is_pinned = has_pinned_output && current_display_name == output_name;
-        }
+        previous_is_pinned = pinned_refresh_applies(has_pinned_output, output_name, current_display_name, current_display_pinned);
       }
     }
 
@@ -1160,7 +1173,7 @@ namespace video {
       // still be settling in the compositor when the encoder binds; without this the
       // session latches onto the wrong physical monitor with no recovery.
       // Keep the grace window when a previously-pinned display's live mapping is empty.
-      const bool pinned = previous_is_pinned || (has_pinned_output && !output_name.empty() && current_display_name == output_name);
+      const bool pinned = pinned_refresh_applies(has_pinned_output, output_name, current_display_name, previous_is_pinned);
       const int grace_attempts = pinned ? 10 : 1;  // pinned: up to ~10 * 200ms = 2s
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         for (int x = 0; x < display_names.size(); ++x) {

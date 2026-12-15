@@ -48,3 +48,23 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(EncoderTest, ValidateEncoder) {
   // todo:: test something besides fixture setup
 }
+
+TEST(VideoPinnedDisplay, PinnedGraceAppliesOnlyToTrackedPinnedDisplay) {
+  // Inactive configured output P while P is the current pinned display.
+  EXPECT_TRUE(video::pinned_refresh_applies(true, "", "P", true));
+  // User switched to Q, P inactive: Q must not receive the pinned grace window.
+  EXPECT_FALSE(video::pinned_refresh_applies(true, "", "Q", false));
+  // Configured output active and matching the current display.
+  EXPECT_TRUE(video::pinned_refresh_applies(true, "P", "P", false));
+  // Switched away while the configured output is active.
+  EXPECT_FALSE(video::pinned_refresh_applies(true, "P", "Q", true));
+  // No configured output: never pinned.
+  EXPECT_FALSE(video::pinned_refresh_applies(false, "P", "P", true));
+}
+
+TEST(VideoPinnedDisplay, DirectOpenClassification) {
+  EXPECT_TRUE(video::is_pinned_selection(true, "P", "P"));
+  EXPECT_FALSE(video::is_pinned_selection(true, "P", "Q"));
+  EXPECT_FALSE(video::is_pinned_selection(true, "", "P"));
+  EXPECT_FALSE(video::is_pinned_selection(false, "P", "P"));
+}

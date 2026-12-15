@@ -5,6 +5,7 @@
 #pragma once
 
 // lib includes
+#include <algorithm>
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
 #include <libevdev/libevdev.h>
@@ -98,5 +99,12 @@ namespace platf {
 
   inline float deg2rad(float degree) {
     return degree * (M_PI / 180.f);
+  }
+
+  /// Convert a fraction of the local streamed display to a fraction of the
+  /// logical desktop, applying the display offset within the desktop span.
+  inline float to_desktop(float value, int offset, int span) {
+    const float base = span > 0 ? static_cast<float>(offset) / static_cast<float>(span) : 0.0f;
+    return std::clamp(value + base, 0.0f, 1.0f);
   }
 }  // namespace platf
