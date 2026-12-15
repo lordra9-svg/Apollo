@@ -419,4 +419,14 @@ namespace video {
    * @warning This is only safe to call when there is no client actively streaming.
    */
   int probe_encoders();
+
+  /**
+   * @brief Round a dimension down to an even number.
+   * @details 4:2:0 chroma and NV12/EGL imports need even dimensions; an odd
+   *          client viewport (for example 2190x1179 from a phone safe area)
+   *          otherwise fails with EGL_BAD_ALLOC / vaapi encode errors.
+   */
+  inline int even_dimension(int value) {
+    return value > 1 ? (value & ~1) : value;
+  }
 }  // namespace video
