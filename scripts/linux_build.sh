@@ -10,6 +10,7 @@ doxygen_max="1.12.0"
 
 # Default value for arguments
 appimage_build=0
+build_tests=0
 cuda_patches=0
 num_processors=$(nproc)
 publisher_name="Third Party Publisher"
@@ -85,6 +86,7 @@ Options:
   -h, --help               Display this help message.
   -s, --sudo-off           Disable sudo command.
   --appimage-build         Compile for AppImage, this will not create the AppImage, just the executable.
+  --build-tests            Build the unit test executable as well (BUILD_TESTS=ON).
   --cuda-patches           Apply cuda patches.
   --num-processors         The number of processors to use for compilation. Default is the value of 'nproc'.
   --publisher-name         The name of the publisher (not developer) of the application.
@@ -122,6 +124,9 @@ while getopts ":hs-:" opt; do
         appimage-build)
           appimage_build=1
           skip_libva=1
+          ;;
+        build-tests)
+          build_tests=1
           ;;
         cuda-patches)
           cuda_patches=1
@@ -549,6 +554,10 @@ function run_step_cmake() {
 
   if [ "$appimage_build" == 1 ]; then
     cmake_args+=("-DSUNSHINE_BUILD_APPIMAGE=ON")
+  fi
+
+  if [ "$build_tests" == 1 ]; then
+    cmake_args+=("-DBUILD_TESTS=ON")
   fi
 
   # Publisher metadata
