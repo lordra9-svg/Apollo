@@ -62,8 +62,6 @@ namespace platf::pen {
       }
 
       bool is_touching = pen.eventType == LI_TOUCH_EVENT_DOWN || pen.eventType == LI_TOUCH_EVENT_MOVE;
-      const float desktop_x = to_desktop(pen.x, touch_port.offset_x, touch_port.width);
-      const float desktop_y = to_desktop(pen.y, touch_port.offset_y, touch_port.height);
 
       auto x = to_display(pen.x);
       auto y = to_display(pen.y);
