@@ -18,6 +18,9 @@
 using namespace std::literals;
 
 namespace platf::touch {
+  // inputtino's touchscreen advertises 16 multi-touch slots.
+  static constexpr std::size_t MAX_TOUCH_FINGERS = 16;
+
   void update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch) {
     if (raw->touch) {
       switch (touch.eventType) {
@@ -25,6 +28,13 @@ namespace platf::touch {
         case LI_TOUCH_EVENT_DOWN:
         case LI_TOUCH_EVENT_MOVE:
           {
+            // Reject new contacts once every slot is occupied: inputtino's
+            // slot allocator must not retain IDs beyond its advertised slots.
+            if (raw->active_fingers.find(touch.pointerId) == raw->active_fingers.end() &&
+                raw->active_fingers.size() >= MAX_TOUCH_FINGERS) {
+              BOOST_LOG(verbose) << "Ignoring touch pointer "sv << touch.pointerId << ": all "sv << MAX_TOUCH_FINGERS << " slots are in use"sv;
+              break;
+            }
             // Convert our 0..360 range to -90..90 relative to Y axis
             int adjusted_angle = touch.rotation;
 
@@ -39,9 +49,10 @@ namespace platf::touch {
             } else if (adjusted_angle < -90) {
               adjusted_angle += 360;
             }
-            const float desktop_x = to_desktop(touch.x, touch_port.offset_x, touch_port.width);
-            const float desktop_y = to_desktop(touch.y, touch_port.offset_y, touch_port.height);
-            (*raw->touch).place_finger(touch.pointerId, desktop_x, desktop_y, touch.pressureOrDistance, adjusted_angle);
+            auto x = to_display(touch.x);
+            auto y = to_display(touch.y);
+            (*raw->touch).place_finger(touch.pointerId, x, y, touch.pressureOrDistance, adjusted_angle);
+            raw->active_fingers.insert(touch.pointerId);
             break;
           }
         case LI_TOUCH_EVENT_CANCEL:
@@ -49,9 +60,17 @@ namespace platf::touch {
         case LI_TOUCH_EVENT_HOVER_LEAVE:
           {
             (*raw->touch).release_finger(touch.pointerId);
+            raw->active_fingers.erase(touch.pointerId);
             break;
           }
-          // TODO: LI_TOUCH_EVENT_CANCEL_ALL
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          {
+            for (auto pointer_id : raw->active_fingers) {
+              (*raw->touch).release_finger(pointer_id);
+            }
+            raw->active_fingers.clear();
+            break;
+          }
       }
     }
   }

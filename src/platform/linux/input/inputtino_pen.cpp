@@ -65,7 +65,9 @@ namespace platf::pen {
       const float desktop_x = to_desktop(pen.x, touch_port.offset_x, touch_port.width);
       const float desktop_y = to_desktop(pen.y, touch_port.offset_y, touch_port.height);
 
-      (*raw->pen).place_tool(tool, desktop_x, desktop_y, is_touching ? pen.pressureOrDistance : -1, is_touching ? -1 : pen.pressureOrDistance, tilt_x, tilt_y);
+      auto x = to_display(pen.x);
+      auto y = to_display(pen.y);
+      (*raw->pen).place_tool(tool, x, y, is_touching ? pen.pressureOrDistance : -1, is_touching ? -1 : pen.pressureOrDistance, tilt_x, tilt_y);
     }
   }
 }  // namespace platf::pen

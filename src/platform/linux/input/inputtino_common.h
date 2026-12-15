@@ -4,6 +4,11 @@
  */
 #pragma once
 
+// standard includes
+#include <algorithm>
+#include <array>
+#include <set>
+
 // lib includes
 #include <algorithm>
 #include <boost/locale.hpp>
@@ -62,6 +67,23 @@ namespace platf {
      * The pointer is shared because that state will be shared with background threads that deal with rumble and LED
      */
     std::vector<std::shared_ptr<joypad_state>> gamepads;
+
+    /// Which inputtino mouse device is currently active: the last real motion
+    /// selected it (false = relative, true = absolute). Mirrors inputtino's
+    /// internal flag so button releases can be routed to the press device.
+    bool mouse_absolute {false};
+    /// Motion mode requested by the last real movement (restored after a
+    /// release temporarily switches devices).
+    bool mouse_requested_absolute {false};
+    /// Last absolute coordinates, replayable to re-select the absolute device
+    /// at the same pointer position without moving it.
+    float mouse_abs_x {0.0f};
+    float mouse_abs_y {0.0f};
+    int mouse_abs_width {1};
+    int mouse_abs_height {1};
+    /// Per Moonlight button id (1..5): whether pressed and on which device.
+    std::array<bool, 6> mouse_button_pressed {};
+    std::array<bool, 6> mouse_button_absolute {};
   };
 
   struct client_input_raw_t: public client_input_t {
@@ -95,16 +117,22 @@ namespace platf {
     // for each client.
     inputtino::Result<inputtino::TouchScreen> touch;
     inputtino::Result<inputtino::PenTablet> pen;
+
+    // Pointer IDs of the fingers currently placed on the touch screen, so they can all be
+    // released on LI_TOUCH_EVENT_CANCEL_ALL.
+    std::set<std::uint32_t> active_fingers;
   };
+
+  /**
+   * @brief Clamp a coordinate normalized against the streamed display.
+   * @details The compositor binds the absolute touch/pen device to a single output, so the
+   *          coordinate is relative to that output and must not include the display offset.
+   */
+  inline float to_display(float value) {
+    return std::clamp(value, 0.0f, 1.0f);
+  }
 
   inline float deg2rad(float degree) {
     return degree * (M_PI / 180.f);
-  }
-
-  /// Convert a fraction of the local streamed display to a fraction of the
-  /// logical desktop, applying the display offset within the desktop span.
-  inline float to_desktop(float value, int offset, int span) {
-    const float base = span > 0 ? static_cast<float>(offset) / static_cast<float>(span) : 0.0f;
-    return std::clamp(value + base, 0.0f, 1.0f);
   }
 }  // namespace platf
