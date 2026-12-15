@@ -1256,6 +1256,10 @@ namespace video {
     std::shared_ptr<platf::display_t> disp;
     if (!proc::proc.display_name.empty()) {
       disp = platf::display(encoder.platform_formats->dev_type, proc::proc.display_name, capture_ctxs.front().config);
+      if (disp) {
+        display_pinned = is_pinned_display(proc::proc.display_name);
+        proc::proc.display_pinned = display_pinned;
+      }
     }
     if (!disp) {
       // Get all the monitor names now, rather than at boot, to

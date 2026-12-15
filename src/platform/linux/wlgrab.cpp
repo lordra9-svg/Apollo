@@ -28,6 +28,47 @@ namespace wl {
     }
   };
 
+  struct desktop_bounds_t {
+    int offset_x {0};
+    int offset_y {0};
+    int width {0};
+    int height {0};
+  };
+
+  desktop_bounds_t compute_desktop_bounds(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    desktop_bounds_t bounds;
+    bool have_bounds = false;
+    int min_x = 0;
+    int min_y = 0;
+    int max_x = 0;
+    int max_y = 0;
+    for (const auto &monitor : monitors) {
+      const int logical_width {monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width};
+      const int logical_height {monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height};
+      const int origin_x = monitor->viewport.offset_x;
+      const int origin_y = monitor->viewport.offset_y;
+      if (!have_bounds) {
+        min_x = origin_x;
+        min_y = origin_y;
+        max_x = origin_x + logical_width;
+        max_y = origin_y + logical_height;
+        have_bounds = true;
+      } else {
+        min_x = std::min(min_x, origin_x);
+        min_y = std::min(min_y, origin_y);
+        max_x = std::max(max_x, origin_x + logical_width);
+        max_y = std::max(max_y, origin_y + logical_height);
+      }
+    }
+    if (have_bounds) {
+      bounds.offset_x = min_x;
+      bounds.offset_y = min_y;
+      bounds.width = max_x - min_x;
+      bounds.height = max_y - min_y;
+    }
+    return bounds;
+  }
+
   class wlr_t: public platf::display_t {
   public:
     int init(platf::mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
@@ -62,24 +103,27 @@ namespace wl {
         }
       }
 
-      monitor->listen(interface.output_manager);
+      for (auto &other : interface.monitors) {
+        other->listen(interface.output_manager);
+      }
 
       display.roundtrip();
 
       output = monitor->output;
 
-      offset_x = monitor->viewport.offset_x - ::wl::env_offset_x;
-      offset_y = monitor->viewport.offset_y - ::wl::env_offset_y;
+      const auto bounds = compute_desktop_bounds(interface.monitors);
+      offset_x = monitor->viewport.offset_x - bounds.offset_x;
+      offset_y = monitor->viewport.offset_y - bounds.offset_y;
       width = monitor->viewport.width;
       height = monitor->viewport.height;
 
-      const int logical_width { monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width };
-      const int logical_height { monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height };
+      const int logical_width {monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width};
+      const int logical_height {monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height};
       input_scale_x = width > 0 ? static_cast<float>(logical_width) / static_cast<float>(width) : 1.0f;
       input_scale_y = height > 0 ? static_cast<float>(logical_height) / static_cast<float>(height) : 1.0f;
 
-      this->env_width = ::wl::env_width;
-      this->env_height = ::wl::env_height;
+      this->env_width = bounds.width;
+      this->env_height = bounds.height;
 
       BOOST_LOG(info) << "Selected monitor ["sv << monitor->description << "] for streaming"sv;
       BOOST_LOG(debug) << "Offset: "sv << offset_x << 'x' << offset_y;
@@ -442,45 +486,22 @@ namespace platf {
 
     BOOST_LOG(info) << "-------- Start of Wayland monitor list --------"sv;
 
-    // Wayland reports logical output offsets, so compute the desktop bounds and
-    // span from the logical origin/size; the absolute pointer device spans this
-    // whole span (including outputs left of or above 0,0).
-    bool have_bounds = false;
-    int min_x = 0;
-    int min_y = 0;
-    int max_x = 0;
-    int max_y = 0;
     for (int x = 0; x < interface.monitors.size(); ++x) {
       auto monitor = interface.monitors[x].get();
-
-      const int logical_width { monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width };
-      const int logical_height { monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height };
-      const int origin_x = monitor->viewport.offset_x;
-      const int origin_y = monitor->viewport.offset_y;
-      if (!have_bounds) {
-        min_x = origin_x;
-        min_y = origin_y;
-        max_x = origin_x + logical_width;
-        max_y = origin_y + logical_height;
-        have_bounds = true;
-      } else {
-        min_x = std::min(min_x, origin_x);
-        min_y = std::min(min_y, origin_y);
-        max_x = std::max(max_x, origin_x + logical_width);
-        max_y = std::max(max_y, origin_y + logical_height);
-      }
 
       BOOST_LOG(info) << "Monitor " << x << " is "sv << monitor->name << ": "sv << monitor->description;
 
       display_names.emplace_back(std::to_string(x));
     }
 
-    if (have_bounds) {
-      wl::env_offset_x = min_x;
-      wl::env_offset_y = min_y;
-      wl::env_width = max_x - min_x;
-      wl::env_height = max_y - min_y;
-    }
+    // Wayland reports logical output offsets, so compute the desktop bounds and
+    // span from the logical origin/size; the absolute pointer device spans this
+    // whole span (including outputs left of or above 0,0).
+    const auto bounds = compute_desktop_bounds(interface.monitors);
+    wl::env_offset_x = bounds.offset_x;
+    wl::env_offset_y = bounds.offset_y;
+    wl::env_width = bounds.width;
+    wl::env_height = bounds.height;
 
     BOOST_LOG(info) << "--------- End of Wayland monitor list ---------"sv;
 
