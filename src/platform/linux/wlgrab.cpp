@@ -18,6 +18,8 @@ using namespace std::literals;
 namespace wl {
   static int env_width;
   static int env_height;
+  static int env_offset_x;
+  static int env_offset_y;
 
   struct img_t: public platf::img_t {
     ~img_t() override {
@@ -66,10 +68,15 @@ namespace wl {
 
       output = monitor->output;
 
-      offset_x = monitor->viewport.offset_x;
-      offset_y = monitor->viewport.offset_y;
+      offset_x = monitor->viewport.offset_x - ::wl::env_offset_x;
+      offset_y = monitor->viewport.offset_y - ::wl::env_offset_y;
       width = monitor->viewport.width;
       height = monitor->viewport.height;
+
+      const int logical_width { monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width };
+      const int logical_height { monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height };
+      input_scale_x = width > 0 ? static_cast<float>(logical_width) / static_cast<float>(width) : 1.0f;
+      input_scale_y = height > 0 ? static_cast<float>(logical_height) / static_cast<float>(height) : 1.0f;
 
       this->env_width = ::wl::env_width;
       this->env_height = ::wl::env_height;
@@ -424,6 +431,8 @@ namespace platf {
 
     wl::env_width = 0;
     wl::env_height = 0;
+    wl::env_offset_x = 0;
+    wl::env_offset_y = 0;
 
     for (auto &monitor : interface.monitors) {
       monitor->listen(interface.output_manager);
@@ -433,15 +442,44 @@ namespace platf {
 
     BOOST_LOG(info) << "-------- Start of Wayland monitor list --------"sv;
 
+    // Wayland reports logical output offsets, so compute the desktop bounds and
+    // span from the logical origin/size; the absolute pointer device spans this
+    // whole span (including outputs left of or above 0,0).
+    bool have_bounds = false;
+    int min_x = 0;
+    int min_y = 0;
+    int max_x = 0;
+    int max_y = 0;
     for (int x = 0; x < interface.monitors.size(); ++x) {
       auto monitor = interface.monitors[x].get();
 
-      wl::env_width = std::max(wl::env_width, (int) (monitor->viewport.offset_x + monitor->viewport.width));
-      wl::env_height = std::max(wl::env_height, (int) (monitor->viewport.offset_y + monitor->viewport.height));
+      const int logical_width { monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width };
+      const int logical_height { monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height };
+      const int origin_x = monitor->viewport.offset_x;
+      const int origin_y = monitor->viewport.offset_y;
+      if (!have_bounds) {
+        min_x = origin_x;
+        min_y = origin_y;
+        max_x = origin_x + logical_width;
+        max_y = origin_y + logical_height;
+        have_bounds = true;
+      } else {
+        min_x = std::min(min_x, origin_x);
+        min_y = std::min(min_y, origin_y);
+        max_x = std::max(max_x, origin_x + logical_width);
+        max_y = std::max(max_y, origin_y + logical_height);
+      }
 
       BOOST_LOG(info) << "Monitor " << x << " is "sv << monitor->name << ": "sv << monitor->description;
 
       display_names.emplace_back(std::to_string(x));
+    }
+
+    if (have_bounds) {
+      wl::env_offset_x = min_x;
+      wl::env_offset_y = min_y;
+      wl::env_width = max_x - min_x;
+      wl::env_height = max_y - min_y;
     }
 
     BOOST_LOG(info) << "--------- End of Wayland monitor list ---------"sv;

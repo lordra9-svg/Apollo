@@ -1093,6 +1093,7 @@ namespace video {
   void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, std::string &preferred_display_name) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const auto output_name { display_device::map_output_name(config::video.output_name) };
+    const bool has_pinned_output { !config::video.output_name.empty() };
     std::string current_display_name = preferred_display_name;
 
     // If we have a current display index, let's start with that
@@ -1117,7 +1118,7 @@ namespace video {
     current_display_index = 0;
 
     if (current_display_name.empty()) {
-      current_display_name = display_device::map_output_name(config::video.output_name);
+      current_display_name = output_name;
     }
 
     // If we had a name previously, let's try to find it in the new list
@@ -1126,7 +1127,9 @@ namespace video {
       // grace period to appear before falling back. An on-demand virtual display can
       // still be settling in the compositor when the encoder binds; without this the
       // session latches onto the wrong physical monitor with no recovery.
-      const bool pinned = !output_name.empty() && current_display_name == output_name;
+      // If the pinned output is configured but currently inactive, map_output_name()
+      // returns an empty string; keep the grace window for that case too.
+      const bool pinned = has_pinned_output && (output_name.empty() || current_display_name == output_name);
       const int grace_attempts = pinned ? 10 : 1;  // pinned: up to ~10 * 200ms = 2s
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         for (int x = 0; x < display_names.size(); ++x) {
@@ -1151,6 +1154,28 @@ namespace video {
       // The old display was removed, so we'll start back at the first display again
       BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
     } else {
+      // No previous display name: if an output is pinned, give it the same brief
+      // grace period while it settles, re-mapping the configured name each attempt.
+      const int grace_attempts = has_pinned_output ? 10 : 1;
+      for (int attempt = 0; attempt < grace_attempts; ++attempt) {
+        const auto mapped = display_device::map_output_name(config::video.output_name);
+        for (int x = 0; x < display_names.size(); ++x) {
+          if (!mapped.empty() && display_names[x] == mapped) {
+            current_display_index = x;
+            return;
+          }
+        }
+        if (attempt + 1 < grace_attempts) {
+          if (attempt == 0 && has_pinned_output) {
+            BOOST_LOG(info) << "Pinned output ["sv << config::video.output_name << "] not present yet; waiting for it to settle"sv;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          auto refreshed = platf::display_names(dev_type);
+          if (!refreshed.empty()) {
+            display_names = std::move(refreshed);
+          }
+        }
+      }
       for (int x = 0; x < display_names.size(); ++x) {
         if (display_names[x] == output_name) {
           current_display_index = x;
@@ -2104,6 +2129,8 @@ namespace video {
         display->offset_y,
         config.width,
         config.height,
+        display->input_scale_x,
+        display->input_scale_y,
       },
       display->env_width,
       display->env_height,

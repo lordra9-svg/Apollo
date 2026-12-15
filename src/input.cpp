@@ -550,7 +550,9 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
     platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
@@ -891,7 +893,9 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
     // Renormalize the coordinates
@@ -947,7 +951,9 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
     // Renormalize the coordinates

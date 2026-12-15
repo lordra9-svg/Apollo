@@ -303,6 +303,10 @@ namespace platf {
   struct touch_port_t {
     int offset_x, offset_y;
     int width, height;
+    /// Multiplier converting display-local pixels to the desktop coordinate
+    /// space used by offset_x/y and width/height. 1.0 unless a backend reports
+    /// logical output coordinates for a scaled display (Wayland).
+    float scale_x {1.0f}, scale_y {1.0f};
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!
@@ -570,6 +574,10 @@ namespace platf {
     int env_width, env_height;
 
     int width, height;
+
+    // Conversion from display-local (capture) pixels to the desktop input
+    // coordinate space used by offset_x/env_width. Defaults to 1.0.
+    float input_scale_x {1.0f}, input_scale_y {1.0f};
 
   protected:
     // collect capture timing data (at loglevel debug)

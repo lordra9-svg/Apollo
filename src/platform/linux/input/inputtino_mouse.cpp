@@ -27,10 +27,12 @@ namespace platf::mouse {
 
   void move_abs(input_raw_t *raw, const touch_port_t &touch_port, float x, float y) {
     if (raw->mouse) {
-      // x/y are local to the streamed display, while the absolute pointer device spans the
-      // whole desktop, so apply the display offset like the Windows/macOS backends. Without
-      // it absolute input always lands on the monitor at 0,0 (upstream issue #711).
-      (*raw->mouse).move_abs(x + touch_port.offset_x, y + touch_port.offset_y, touch_port.width, touch_port.height);
+      // x/y are local to the streamed display in capture pixels. The absolute pointer
+      // device spans the whole desktop in logical coordinates, so scale to the display's
+      // logical space and apply its (rebased) origin before normalizing by the desktop span.
+      const float desktop_x = x * touch_port.scale_x + touch_port.offset_x;
+      const float desktop_y = y * touch_port.scale_y + touch_port.offset_y;
+      (*raw->mouse).move_abs(desktop_x, desktop_y, touch_port.width, touch_port.height);
     }
   }
 

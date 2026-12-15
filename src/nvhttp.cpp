@@ -641,7 +641,14 @@ namespace nvhttp {
       // Do not erase the session here: `sess` is a reference to the map value and
       // add_authorized_client() -> save_state()/load_state() reuses the freed storage,
       // so the remove_session(sess) below would dereference freed memory (0xc0000005).
-      add_authorized_client(named_cert_p);
+      // If authorization throws, still drop the session so a retry starts fresh.
+      auto uniqueid = sess.client.uniqueID;
+      try {
+        add_authorized_client(named_cert_p);
+      } catch (...) {
+        map_id_sess.erase(uniqueid);
+        throw;
+      }
     } else {
       tree.put("root.paired", 0);
       BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
