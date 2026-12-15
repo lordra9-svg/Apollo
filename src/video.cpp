@@ -1090,15 +1090,47 @@ namespace video {
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
    */
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, std::string &preferred_display_name) {
+  bool is_pinned_display(const std::string &display_name) {
+    if (display_name.empty() || config::video.output_name.empty()) {
+      return false;
+    }
+    const auto mapped = display_device::map_output_name(config::video.output_name);
+    return !mapped.empty() && display_name == mapped;
+  }
+
+  void refresh_displays(
+    platf::mem_type_e dev_type,
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    std::string &preferred_display_name,
+    bool &current_display_pinned
+  ) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const auto output_name { display_device::map_output_name(config::video.output_name) };
     const bool has_pinned_output { !config::video.output_name.empty() };
     std::string current_display_name = preferred_display_name;
 
+    // Decide whether the previous display is the pinned one without depending
+    // on the live mapping when the configured output is temporarily inactive.
+    bool previous_is_pinned = false;
+    if (!current_display_name.empty()) {
+      if (output_name.empty()) {
+        previous_is_pinned = has_pinned_output && current_display_pinned;
+      } else {
+        previous_is_pinned = has_pinned_output && current_display_name == output_name;
+      }
+    }
+
     // If we have a current display index, let's start with that
     if (current_display_name.empty() && current_display_index >= 0 && current_display_index < display_names.size()) {
       current_display_name = display_names.at(current_display_index);
+      if (!current_display_name.empty()) {
+        if (output_name.empty()) {
+          previous_is_pinned = has_pinned_output && current_display_pinned;
+        } else {
+          previous_is_pinned = has_pinned_output && current_display_name == output_name;
+        }
+      }
     }
 
     // Refresh the display names
@@ -1127,14 +1159,14 @@ namespace video {
       // grace period to appear before falling back. An on-demand virtual display can
       // still be settling in the compositor when the encoder binds; without this the
       // session latches onto the wrong physical monitor with no recovery.
-      // If the pinned output is configured but currently inactive, map_output_name()
-      // returns an empty string; keep the grace window for that case too.
-      const bool pinned = has_pinned_output && (output_name.empty() || current_display_name == output_name);
+      // Keep the grace window when a previously-pinned display's live mapping is empty.
+      const bool pinned = previous_is_pinned || (has_pinned_output && !output_name.empty() && current_display_name == output_name);
       const int grace_attempts = pinned ? 10 : 1;  // pinned: up to ~10 * 200ms = 2s
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         for (int x = 0; x < display_names.size(); ++x) {
           if (display_names[x] == current_display_name) {
             current_display_index = x;
+            current_display_pinned = pinned;
             return;
           }
         }
@@ -1153,16 +1185,20 @@ namespace video {
 
       // The old display was removed, so we'll start back at the first display again
       BOOST_LOG(warning) << "Previous active display ["sv << current_display_name << "] is no longer present"sv;
+      current_display_pinned = false;
     } else {
       // No previous display name: if an output is pinned, give it the same brief
       // grace period while it settles, re-mapping the configured name each attempt.
       const int grace_attempts = has_pinned_output ? 10 : 1;
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         const auto mapped = display_device::map_output_name(config::video.output_name);
-        for (int x = 0; x < display_names.size(); ++x) {
-          if (!mapped.empty() && display_names[x] == mapped) {
-            current_display_index = x;
-            return;
+        if (!mapped.empty()) {
+          for (int x = 0; x < display_names.size(); ++x) {
+            if (display_names[x] == mapped) {
+              current_display_index = x;
+              current_display_pinned = true;
+              return;
+            }
           }
         }
         if (attempt + 1 < grace_attempts) {
@@ -1176,18 +1212,13 @@ namespace video {
           }
         }
       }
-      for (int x = 0; x < display_names.size(); ++x) {
-        if (display_names[x] == output_name) {
-          current_display_index = x;
-          return;
-        }
-      }
+      current_display_pinned = false;
     }
   }
 
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, bool &current_display_pinned) {
     static std::string empty_str = "";
-    refresh_displays(dev_type, display_names, current_display_index, empty_str);
+    refresh_displays(dev_type, display_names, current_display_index, empty_str, current_display_pinned);
   }
 
   void captureThread(
@@ -1221,6 +1252,7 @@ namespace video {
 
     std::vector<std::string> display_names;
     int display_p = -1;
+    bool display_pinned = !proc::proc.display_name.empty() && proc::proc.display_pinned;
     std::shared_ptr<platf::display_t> disp;
     if (!proc::proc.display_name.empty()) {
       disp = platf::display(encoder.platform_formats->dev_type, proc::proc.display_name, capture_ctxs.front().config);
@@ -1228,10 +1260,11 @@ namespace video {
     if (!disp) {
       // Get all the monitor names now, rather than at boot, to
       // get the most up-to-date list available monitors
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name, display_pinned);
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
       if (disp) {
         proc::proc.display_name = display_names[display_p];
+        proc::proc.display_pinned = display_pinned;
       } else {
         return;
       }
@@ -1421,17 +1454,19 @@ namespace video {
               disp.reset();
 
               // Refresh display names since a display removal might have caused the reinitialization
-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name);
+              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name, display_pinned);
 
               // Process any pending display switch with the new list of displays
               if (switch_display_event->peek()) {
                 display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+                display_pinned = is_pinned_display(display_names[display_p]);
               }
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
                 proc::proc.display_name = display_names[display_p];
+                proc::proc.display_pinned = display_pinned;
                 break;
               }
             }
@@ -2237,7 +2272,8 @@ namespace video {
     std::vector<std::unique_ptr<sync_session_ctx_t>> &synced_session_ctxs,
     encode_session_ctx_queue_t &encode_session_ctx_queue,
     std::vector<std::string> &display_names,
-    int &display_p
+    int &display_p,
+    bool &display_pinned
   ) {
     const auto &encoder = *chosen_encoder;
 
@@ -2256,11 +2292,12 @@ namespace video {
 
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, display_pinned);
 
       // Process any pending display switch with the new list of displays
       if (switch_display_event->peek()) {
         display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+        display_pinned = is_pinned_display(display_names[display_p]);
       }
 
       // reset_display() will sleep between retries
@@ -2409,7 +2446,8 @@ namespace video {
 
     std::vector<std::string> display_names;
     int display_p = -1;
-    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p) == encode_e::reinit) {}
+    bool display_pinned = false;
+    while (encode_run_sync(synced_session_ctxs, ctx, display_names, display_p, display_pinned) == encode_e::reinit) {}
   }
 
   void capture_async(
