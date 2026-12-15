@@ -311,6 +311,9 @@ namespace platf {
     /// space used by offset_x/y and width/height. 1.0 unless a backend reports
     /// logical output coordinates for a scaled display (Wayland).
     float scale_x {1.0f}, scale_y {1.0f};
+    /// Full logical desktop span for platforms whose touch/pen devices are
+    /// unbound across the whole desktop (Linux uinput devices).
+    int desktop_width {0}, desktop_height {0};
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!

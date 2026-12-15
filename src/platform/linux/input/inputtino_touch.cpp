@@ -49,8 +49,8 @@ namespace platf::touch {
             } else if (adjusted_angle < -90) {
               adjusted_angle += 360;
             }
-            auto x = to_display(touch.x);
-            auto y = to_display(touch.y);
+            auto x = to_desktop_fraction(touch.x, touch_port, true);
+            auto y = to_desktop_fraction(touch.y, touch_port, false);
             (*raw->touch).place_finger(touch.pointerId, x, y, touch.pressureOrDistance, adjusted_angle);
             raw->active_fingers.insert(touch.pointerId);
             break;

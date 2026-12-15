@@ -10,6 +10,7 @@
 #include <filesystem>
 
 #include <src/config.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
 
 using namespace nvhttp;
@@ -20,22 +21,32 @@ namespace {
   class scoped_pairing_state_file {
   public:
     scoped_pairing_state_file():
-        original_state_file(config::nvhttp.file_state) {
+        original_state_file(config::nvhttp.file_state),
+        original_unique_id(http::unique_id),
+        original_uuid(http::uuid) {
       static std::atomic<unsigned> sequence {0};
       const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
       file = std::filesystem::temp_directory_path() /
              ("sunshine_pairing_test_" + std::to_string(ticks) + "_" + std::to_string(sequence.fetch_add(1)) + ".json");
       config::nvhttp.file_state = file.string();
+      if (http::unique_id.empty()) {
+        http::uuid = uuid_util::uuid_t::generate();
+        http::unique_id = http::uuid.string();
+      }
     }
 
     ~scoped_pairing_state_file() {
       config::nvhttp.file_state = original_state_file;
+      http::unique_id = original_unique_id;
+      http::uuid = original_uuid;
       std::error_code ec;
       std::filesystem::remove(file, ec);
     }
 
   private:
     std::string original_state_file;
+    std::string original_unique_id;
+    uuid_util::uuid_t original_uuid;
     std::filesystem::path file;
   };
 }  // namespace

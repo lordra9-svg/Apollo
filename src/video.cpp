@@ -1150,6 +1150,8 @@ namespace video {
     auto old_display_names = std::move(display_names);
     display_names = platf::display_names(dev_type);
 
+    bool has_enumerated_displays = !display_names.empty();
+
     // If we now have no displays, let's put the old display array back and fail
     if (display_names.empty() && !old_display_names.empty()) {
       BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
@@ -1176,11 +1178,20 @@ namespace video {
       const bool pinned = pinned_refresh_applies(has_pinned_output, output_name, current_display_name, previous_is_pinned);
       const int grace_attempts = pinned ? 10 : 1;  // pinned: up to ~10 * 200ms = 2s
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
-        for (int x = 0; x < display_names.size(); ++x) {
-          if (display_names[x] == current_display_name) {
-            current_display_index = x;
-            current_display_pinned = pinned;
-            return;
+        if (pinned && has_pinned_output) {
+          // The configured device may return under a different display name.
+          const auto remapped = display_device::map_output_name(config::video.output_name);
+          if (!remapped.empty()) {
+            current_display_name = remapped;
+          }
+        }
+        if (has_enumerated_displays) {
+          for (int x = 0; x < display_names.size(); ++x) {
+            if (display_names[x] == current_display_name) {
+              current_display_index = x;
+              current_display_pinned = pinned;
+              return;
+            }
           }
         }
 
@@ -1192,6 +1203,7 @@ namespace video {
           auto refreshed = platf::display_names(dev_type);
           if (!refreshed.empty()) {
             display_names = std::move(refreshed);
+            has_enumerated_displays = true;
           }
         }
       }
@@ -1205,7 +1217,7 @@ namespace video {
       const int grace_attempts = has_pinned_output ? 10 : 1;
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         const auto mapped = display_device::map_output_name(config::video.output_name);
-        if (!mapped.empty()) {
+        if (!mapped.empty() && has_enumerated_displays) {
           for (int x = 0; x < display_names.size(); ++x) {
             if (display_names[x] == mapped) {
               current_display_index = x;
@@ -1222,6 +1234,7 @@ namespace video {
           auto refreshed = platf::display_names(dev_type);
           if (!refreshed.empty()) {
             display_names = std::move(refreshed);
+            has_enumerated_displays = true;
           }
         }
       }

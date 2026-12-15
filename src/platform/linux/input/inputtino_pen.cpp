@@ -63,8 +63,8 @@ namespace platf::pen {
 
       bool is_touching = pen.eventType == LI_TOUCH_EVENT_DOWN || pen.eventType == LI_TOUCH_EVENT_MOVE;
 
-      auto x = to_display(pen.x);
-      auto y = to_display(pen.y);
+      auto x = to_desktop_fraction(pen.x, touch_port, true);
+      auto y = to_desktop_fraction(pen.y, touch_port, false);
       (*raw->pen).place_tool(tool, x, y, is_touching ? pen.pressureOrDistance : -1, is_touching ? -1 : pen.pressureOrDistance, tilt_x, tilt_y);
     }
   }

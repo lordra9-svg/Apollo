@@ -513,7 +513,7 @@ namespace input {
   }
 
   platf::touch_port_t platform_display_port(const touch_port_t &port) {
-    return {port.offset_x, port.offset_y, port.display_width, port.display_height, port.virtual_x, port.virtual_y};
+    return {port.offset_x, port.offset_y, port.display_width, port.display_height, port.virtual_x, port.virtual_y, port.scale_x, port.scale_y, port.env_width, port.env_height};
   }
 
   /**

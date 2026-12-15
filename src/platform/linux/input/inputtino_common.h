@@ -132,6 +132,21 @@ namespace platf {
     return std::clamp(value, 0.0f, 1.0f);
   }
 
+  /// Convert a display-local fraction into a fraction of the whole logical
+  /// desktop (needed for unbound Linux uinput touch/pen devices).
+  inline float to_desktop_fraction(float value, const touch_port_t &port, bool horizontal) {
+    const int local_span = horizontal ? port.width : port.height;
+    const int offset = horizontal ? port.offset_x : port.offset_y;
+    const float scale = horizontal ? port.scale_x : port.scale_y;
+    const int desktop_span = horizontal ? port.desktop_width : port.desktop_height;
+    if (desktop_span <= 0) {
+      return std::clamp(value, 0.0f, 1.0f);
+    }
+    return std::clamp((value * static_cast<float>(local_span) * scale + static_cast<float>(offset)) /
+                        static_cast<float>(desktop_span),
+                      0.0f, 1.0f);
+  }
+
   inline float deg2rad(float degree) {
     return degree * (M_PI / 180.f);
   }

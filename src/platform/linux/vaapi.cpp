@@ -256,7 +256,7 @@ namespace va {
       }
       if (quality >= 0) {
         BOOST_LOG(info) << "Using VAAPI quality preset: "sv << quality;
-        av_dict_set_int(options, "quality", quality, 0);
+        av_dict_set_int(options, "compression_level", quality, 0);
       }
 
       VAConfigAttrib rc_attr = {VAConfigAttribRateControl};
