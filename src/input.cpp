@@ -550,7 +550,9 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
     platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
@@ -891,12 +893,14 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
-    // Renormalize the coordinates
-    coords->first /= abs_port.width;
-    coords->second /= abs_port.height;
+    // Renormalize the coordinates (capture pixels -> logical desktop fraction)
+    coords->first = coords->first * abs_port.scale_x / abs_port.width;
+    coords->second = coords->second * abs_port.scale_y / abs_port.height;
 
     // Normalize rotation value to 0-359 degree range
     auto rotation = util::endian::little(packet->rotation);
@@ -947,12 +951,14 @@ namespace input {
       touch_port.offset_x,
       touch_port.offset_y,
       touch_port.env_width,
-      touch_port.env_height
+      touch_port.env_height,
+      touch_port.scale_x,
+      touch_port.scale_y,
     };
 
-    // Renormalize the coordinates
-    coords->first /= abs_port.width;
-    coords->second /= abs_port.height;
+    // Renormalize the coordinates (capture pixels -> logical desktop fraction)
+    coords->first = coords->first * abs_port.scale_x / abs_port.width;
+    coords->second = coords->second * abs_port.scale_y / abs_port.height;
 
     // Normalize rotation value to 0-359 degree range
     auto rotation = util::endian::little(packet->rotation);

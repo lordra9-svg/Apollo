@@ -39,7 +39,9 @@ namespace platf::touch {
             } else if (adjusted_angle < -90) {
               adjusted_angle += 360;
             }
-            (*raw->touch).place_finger(touch.pointerId, touch.x, touch.y, touch.pressureOrDistance, adjusted_angle);
+            const float desktop_x = to_desktop(touch.x, touch_port.offset_x, touch_port.width);
+            const float desktop_y = to_desktop(touch.y, touch_port.offset_y, touch_port.height);
+            (*raw->touch).place_finger(touch.pointerId, desktop_x, desktop_y, touch.pressureOrDistance, adjusted_angle);
             break;
           }
         case LI_TOUCH_EVENT_CANCEL:

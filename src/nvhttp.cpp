@@ -638,10 +638,17 @@ namespace nvhttp {
       named_cert_p->allow_client_commands = true;
       named_cert_p->always_use_virtual_display = false;
 
-      auto it = map_id_sess.find(client.uniqueID);
-      map_id_sess.erase(it);
-
-      add_authorized_client(named_cert_p);
+      // Do not erase the session here: `sess` is a reference to the map value and
+      // add_authorized_client() -> save_state()/load_state() reuses the freed storage,
+      // so the remove_session(sess) below would dereference freed memory (0xc0000005).
+      // If authorization throws, still drop the session so a retry starts fresh.
+      auto uniqueid = sess.client.uniqueID;
+      try {
+        add_authorized_client(named_cert_p);
+      } catch (...) {
+        map_id_sess.erase(uniqueid);
+        throw;
+      }
     } else {
       tree.put("root.paired", 0);
       BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
@@ -972,6 +979,9 @@ namespace nvhttp {
     } else {
       tree.put("root.LocalIP", net::addr_to_normalized_string(local_endpoint.address()));
     }
+
+    // Manually configured public address for clients behind NAT/VPN; empty when unset.
+    tree.put("root.ExternalIP", config::nvhttp.external_ip);
 
     uint32_t codec_mode_flags = SCM_H264;
     if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {

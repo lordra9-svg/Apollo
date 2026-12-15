@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <string>
 
 // local includes
 #include "input.h"
@@ -57,6 +58,9 @@ namespace video {
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
   platf::pix_fmt_e map_pix_fmt(AVPixelFormat fmt);
+
+  bool is_pinned_selection(bool has_configured_output, const std::string &mapped_output, const std::string &selected_display_name);
+  bool pinned_refresh_applies(bool has_configured_output, const std::string &mapped_output, const std::string &current_display_name, bool previous_display_pinned);
 
   void free_ctx(AVCodecContext *ctx);
   void free_frame(AVFrame *frame);

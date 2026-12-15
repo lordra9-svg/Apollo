@@ -126,6 +126,8 @@ namespace wl {
     std::string name;
     std::string description;
     platf::touch_port_t viewport;
+    int logical_width {0};
+    int logical_height {0};
     wl_output_listener wl_listener;
     zxdg_output_v1_listener xdg_listener;
   };
