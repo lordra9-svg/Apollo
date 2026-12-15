@@ -92,6 +92,11 @@ namespace platf::mouse {
           (*raw->mouse).release(btn_type);
         }
       } else {
+        if (tracked && raw->mouse_button_pressed[button]) {
+          // The button is still held on its owner device. Do not press it again
+          // (or overwrite its owner) while a delayed release is pending.
+          return;
+        }
         select_device(raw, raw->mouse_requested_absolute);
         (*raw->mouse).press(btn_type);
         if (tracked) {
