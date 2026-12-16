@@ -768,22 +768,29 @@ namespace platf {
             crtc_id = plane->crtc_id;
             crtc_index = card.get_crtc_index_by_id(plane->crtc_id);
 
-            // Find the connector for this CRTC
-            kms::conn_type_count_t conn_type_count;
-            auto connectors = card.monitors(conn_type_count);
+            // Find the connector for this CRTC. Retry a transient lookup failure a
+            // bounded number of times before failing display initialization.
+            std::optional<std::vector<connector_t>> connectors;
+            constexpr int max_connector_attempts = 3;
+            for (int attempt = 0; attempt < max_connector_attempts && !connectors; ++attempt) {
+              if (attempt > 0) {
+                std::this_thread::sleep_for(50ms);
+              }
+              kms::conn_type_count_t conn_type_count;
+              connectors = card.monitors(conn_type_count);
+            }
             if (!connectors) {
-              BOOST_LOG(error) << "Couldn't read connector mapping; failing display initialization to retry"sv;
+              BOOST_LOG(error) << "Couldn't read connector mapping after retries; failing display initialization"sv;
               return -1;
-            } else {
-              for (auto &connector : *connectors) {
-                if (connector.crtc_id == crtc_id) {
-                  BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
+            }
+            for (auto &connector : *connectors) {
+              if (connector.crtc_id == crtc_id) {
+                BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
-                  connector_id = connector.connector_id;
+                connector_id = connector.connector_id;
 
-                  auto connector_props = card.connector_props(*connector_id);
-                  hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
-                }
+                auto connector_props = card.connector_props(*connector_id);
+                hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
               }
             }
 
