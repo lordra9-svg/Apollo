@@ -772,7 +772,8 @@ namespace platf {
             kms::conn_type_count_t conn_type_count;
             auto connectors = card.monitors(conn_type_count);
             if (!connectors) {
-              BOOST_LOG(warning) << "Couldn't read connector mapping; HDR metadata unavailable for this display"sv;
+              BOOST_LOG(error) << "Couldn't read connector mapping; failing display initialization to retry"sv;
+              return -1;
             } else {
               for (auto &connector : *connectors) {
                 if (connector.crtc_id == crtc_id) {
