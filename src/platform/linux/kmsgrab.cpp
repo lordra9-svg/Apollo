@@ -1711,7 +1711,7 @@ namespace platf {
       auto card_conn_type_count = conn_type_count;
       auto connectors = card.monitors(card_conn_type_count);
       if (!connectors) {
-        BOOST_LOG(error) << "Rejecting KMS display enumeration: incomplete connector mapping for ["sv << file << ']'sv;
+        BOOST_LOG(error) << "Rejecting KMS display enumeration: incomplete connector mapping for ["sv << file << ']';
         kms::env_width = old_env_width;
         kms::env_height = old_env_height;
         return {};
