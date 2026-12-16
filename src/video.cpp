@@ -1147,6 +1147,12 @@ namespace video {
       }
     }
 
+    // A tracked pinned output may return under a different mapped display name.
+    if (current_display_pinned && has_pinned_output && !output_name.empty()) {
+      current_display_name = output_name;
+      previous_is_pinned = true;
+    }
+
     // Refresh the display names
     auto old_display_names = std::move(display_names);
     display_names = platf::display_names(dev_type);
@@ -1269,10 +1275,21 @@ namespace video {
     bool listed,
     const std::function<bool()> &keep_waiting
   ) {
-    const auto present = [&]() {
-      return display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == name;
+    const bool original_pinned = display_pinned;
+    const auto target_name = [&]() -> std::string {
+      if (original_pinned && !config::video.output_name.empty()) {
+        const auto mapped = display_device::map_output_name(config::video.output_name);
+        if (!mapped.empty()) {
+          return mapped;
+        }
+      }
+      return name;
     };
-    if (name.empty() || (listed && present())) {
+    const auto present = [&](const std::string &target) {
+      return !target.empty() && display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == target;
+    };
+    const auto initial_target = target_name();
+    if (name.empty() || (listed && (present(name) || present(initial_target)))) {
       return;
     }
 
@@ -1280,11 +1297,19 @@ namespace video {
     const auto deadline = std::chrono::steady_clock::now() + 10s;
     while (keep_waiting() && std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(500ms);
-      std::string preferred = name;
-      if (refresh_displays(dev_type, display_names, display_p, preferred, display_pinned) && present()) {
-        BOOST_LOG(info) << "Display ["sv << name << "] is back."sv;
+      const auto target = target_name();
+      std::string preferred = target.empty() ? name : target;
+      bool poll_pinned = original_pinned;
+      if (refresh_displays(dev_type, display_names, display_p, preferred, poll_pinned) && present(preferred)) {
+        display_pinned = poll_pinned;
+        BOOST_LOG(info) << "Display ["sv << preferred << "] is back."sv;
         return;
       }
+    }
+
+    // Recovery ended without the original display; commit fallback pin state.
+    if (!present(target_name())) {
+      display_pinned = false;
     }
   }
 
@@ -2362,9 +2387,20 @@ namespace video {
       const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
       const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, display_pinned);
       wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, streamed_display, listed, [&]() {
+        for (auto it = synced_session_ctxs.begin(); it != synced_session_ctxs.end();) {
+          if ((*it)->shutdown_event->peek()) {
+            (*it)->join_event->raise(true);
+            it = synced_session_ctxs.erase(it);
+          } else {
+            ++it;
+          }
+        }
         // A display the user switched to ends the wait for the old one.
-        return encode_session_ctx_queue.running() && !switch_display_event->peek();
+        return encode_session_ctx_queue.running() && !switch_display_event->peek() && !synced_session_ctxs.empty();
       });
+      if (synced_session_ctxs.empty()) {
+        return encode_e::ok;
+      }
 
       // Process any pending display switch with the new list of displays
       if (switch_display_event->peek()) {
