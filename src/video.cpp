@@ -1140,16 +1140,26 @@ namespace video {
     return static_cast<int>(std::distance(display_names.begin(), it));
   }
 
-  bool refresh_displays(
-    platf::mem_type_e dev_type,
+  display_recovery_env_t make_display_recovery_env(platf::mem_type_e dev_type) {
+    display_recovery_env_t env;
+    env.has_configured_output = !config::video.output_name.empty();
+    env.mapped_output_name = [] { return display_device::map_output_name(config::video.output_name); };
+    env.display_names = [dev_type] { return platf::display_names(dev_type); };
+    env.sleep_for = [](std::chrono::milliseconds delay) { std::this_thread::sleep_for(delay); };
+    env.now = [] { return std::chrono::steady_clock::now(); };
+    return env;
+  }
+
+  bool refresh_displays_with_env(
     std::vector<std::string> &display_names,
     int &current_display_index,
-    std::string &preferred_display_name,
-    bool &current_display_pinned
+    const std::string &preferred_display_name,
+    bool &current_display_pinned,
+    const display_recovery_env_t &env
   ) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
-    const auto output_name { display_device::map_output_name(config::video.output_name) };
-    const bool has_pinned_output { !config::video.output_name.empty() };
+    const auto output_name { env.mapped_output_name() };
+    const bool has_pinned_output { env.has_configured_output };
     std::string current_display_name = preferred_display_name;
 
     // Decide whether the previous display is the pinned one without depending
@@ -1175,7 +1185,7 @@ namespace video {
 
     // Refresh the display names
     auto old_display_names = std::move(display_names);
-    display_names = platf::display_names(dev_type);
+    display_names = env.display_names();
 
     bool has_enumerated_displays = !display_names.empty();
 
@@ -1207,7 +1217,7 @@ namespace video {
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
         if (pinned && has_pinned_output) {
           // The configured device may return under a different display name.
-          const auto remapped = display_device::map_output_name(config::video.output_name);
+          const auto remapped = env.has_configured_output ? env.mapped_output_name() : std::string {};
           if (!remapped.empty()) {
             current_display_name = remapped;
           }
@@ -1226,8 +1236,8 @@ namespace video {
           if (attempt == 0) {
             BOOST_LOG(info) << "Pinned output ["sv << current_display_name << "] not present yet; waiting for it to settle"sv;
           }
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-          auto refreshed = platf::display_names(dev_type);
+          env.sleep_for(std::chrono::milliseconds(200));
+          auto refreshed = env.display_names();
           if (!refreshed.empty()) {
             display_names = std::move(refreshed);
             has_enumerated_displays = true;
@@ -1243,7 +1253,7 @@ namespace video {
       // grace period while it settles, re-mapping the configured name each attempt.
       const int grace_attempts = has_pinned_output ? 10 : 1;
       for (int attempt = 0; attempt < grace_attempts; ++attempt) {
-        const auto mapped = display_device::map_output_name(config::video.output_name);
+        const auto mapped = env.mapped_output_name();
         if (!mapped.empty() && has_enumerated_displays) {
           for (int x = 0; x < display_names.size(); ++x) {
             if (display_names[x] == mapped) {
@@ -1257,8 +1267,8 @@ namespace video {
           if (attempt == 0 && has_pinned_output) {
             BOOST_LOG(info) << "Pinned output ["sv << config::video.output_name << "] not present yet; waiting for it to settle"sv;
           }
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-          auto refreshed = platf::display_names(dev_type);
+          env.sleep_for(std::chrono::milliseconds(200));
+          auto refreshed = env.display_names();
           if (!refreshed.empty()) {
             display_names = std::move(refreshed);
             has_enumerated_displays = true;
@@ -1270,9 +1280,19 @@ namespace video {
     return true;
   }
 
+  bool refresh_displays(
+    platf::mem_type_e dev_type,
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    std::string &preferred_display_name,
+    bool &current_display_pinned
+  ) {
+    return refresh_displays_with_env(display_names, current_display_index, preferred_display_name, current_display_pinned, make_display_recovery_env(dev_type));
+  }
+
   bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, bool &current_display_pinned) {
     static std::string empty_str = "";
-    return refresh_displays(dev_type, display_names, current_display_index, empty_str, current_display_pinned);
+    return refresh_displays_with_env(display_names, current_display_index, empty_str, current_display_pinned, make_display_recovery_env(dev_type));
   }
 
   /**
@@ -1286,6 +1306,60 @@ namespace video {
    * @param keep_waiting Returns false once nobody needs the display any more,
    * or the user has picked another display.
    */
+  void wait_for_display_with_env(
+    std::vector<std::string> &display_names,
+    int &display_p,
+    bool &display_pinned,
+    bool was_pinned,
+    const std::string &name,
+    bool listed,
+    const std::function<bool()> &keep_waiting,
+    const display_recovery_env_t &env
+  ) {
+    const bool original_pinned = was_pinned;
+    const auto target_name = [&]() -> std::string {
+      const auto mapped = (original_pinned && env.has_configured_output)
+                            ? env.mapped_output_name()
+                            : std::string {};
+      return display_recovery_target(original_pinned, name, mapped);
+    };
+    const auto present = [&](const std::string &target) {
+      return !target.empty() && display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == target;
+    };
+    const auto initial_target = target_name();
+    const auto already_present = original_pinned ? present(initial_target) : present(name);
+    if (name.empty()) {
+      return;
+    }
+    if (listed && already_present) {
+      display_pinned = original_pinned && present(initial_target);
+      return;
+    }
+
+    BOOST_LOG(info) << "Display ["sv << name << "] went away; giving it up to 10 seconds to come back."sv;
+    const auto deadline = env.now() + 10s;
+    while (keep_waiting() && env.now() < deadline) {
+      env.sleep_for(500ms);
+      const auto target = target_name();
+      std::string preferred = target.empty() ? name : target;
+      bool poll_pinned = original_pinned;
+      if (refresh_displays_with_env(display_names, display_p, preferred, poll_pinned, env) && present(preferred)) {
+        display_pinned = poll_pinned;
+        BOOST_LOG(info) << "Display ["sv << preferred << "] is back."sv;
+        return;
+      }
+    }
+
+    // Recovery ended without the original display; commit fallback pin state,
+    // or restore the pin if the recovered target is what remains selected.
+    const auto final_target = target_name();
+    if (present(final_target)) {
+      display_pinned = original_pinned;
+    } else {
+      display_pinned = false;
+    }
+  }
+
   void wait_for_display(
     platf::mem_type_e dev_type,
     std::vector<std::string> &display_names,
@@ -1296,40 +1370,33 @@ namespace video {
     bool listed,
     const std::function<bool()> &keep_waiting
   ) {
-    const bool original_pinned = was_pinned;
-    const auto target_name = [&]() -> std::string {
-      const auto mapped = (original_pinned && !config::video.output_name.empty())
-                            ? display_device::map_output_name(config::video.output_name)
-                            : std::string {};
-      return display_recovery_target(original_pinned, name, mapped);
-    };
-    const auto present = [&](const std::string &target) {
-      return !target.empty() && display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == target;
-    };
-    const auto initial_target = target_name();
-    const auto already_present = original_pinned ? present(initial_target) : present(name);
-    if (name.empty() || (listed && already_present)) {
-      return;
-    }
+    wait_for_display_with_env(display_names, display_p, display_pinned, was_pinned, name, listed, keep_waiting, make_display_recovery_env(dev_type));
+  }
 
-    BOOST_LOG(info) << "Display ["sv << name << "] went away; giving it up to 10 seconds to come back."sv;
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
-    while (keep_waiting() && std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(500ms);
-      const auto target = target_name();
-      std::string preferred = target.empty() ? name : target;
-      bool poll_pinned = original_pinned;
-      if (refresh_displays(dev_type, display_names, display_p, preferred, poll_pinned) && present(preferred)) {
-        display_pinned = poll_pinned;
-        BOOST_LOG(info) << "Display ["sv << preferred << "] is back."sv;
-        return;
-      }
-    }
+  void recover_display_with_env(
+    std::vector<std::string> &display_names,
+    int &display_p,
+    bool &display_pinned,
+    const std::string &preferred_display_name,
+    const std::string &name,
+    const std::function<bool()> &keep_waiting,
+    const display_recovery_env_t &env
+  ) {
+    const bool was_pinned = display_pinned;
+    const bool listed = refresh_displays_with_env(display_names, display_p, preferred_display_name, display_pinned, env);
+    wait_for_display_with_env(display_names, display_p, display_pinned, was_pinned, name, listed, keep_waiting, env);
+  }
 
-    // Recovery ended without the original display; commit fallback pin state.
-    if (!present(target_name())) {
-      display_pinned = false;
-    }
+  void recover_display(
+    platf::mem_type_e dev_type,
+    std::vector<std::string> &display_names,
+    int &display_p,
+    bool &display_pinned,
+    const std::string &preferred_display_name,
+    const std::string &name,
+    const std::function<bool()> &keep_waiting
+  ) {
+    recover_display_with_env(display_names, display_p, display_pinned, preferred_display_name, name, keep_waiting, make_display_recovery_env(dev_type));
   }
 
   void captureThread(
@@ -1576,9 +1643,7 @@ namespace video {
               disp.reset();
 
               // Refresh display names since a display removal might have caused the reinitialization
-              const bool was_pinned = display_pinned;
-              const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name, display_pinned);
-              wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, was_pinned, proc::proc.display_name, listed, [&]() {
+              recover_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, proc::proc.display_name, proc::proc.display_name, [&]() {
                 // A display the user switched to ends the wait for the old one.
                 return capture_ctx_queue->running() && !switch_display_event->peek();
               });
@@ -2405,9 +2470,7 @@ namespace video {
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
       const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
-      const bool was_pinned = display_pinned;
-      const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, display_pinned);
-      wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, was_pinned, streamed_display, listed, [&]() {
+      recover_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, std::string {}, streamed_display, [&]() {
         for (auto it = synced_session_ctxs.begin(); it != synced_session_ctxs.end();) {
           if ((*it)->shutdown_event->peek()) {
             (*it)->join_event->raise(true);

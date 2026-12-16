@@ -6,6 +6,23 @@
 
 #include <src/video.h>
 
+#include <chrono>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace {
+  video::display_recovery_env_t recovery_env(std::function<std::string()> mapped_output, std::function<std::vector<std::string>()> display_names) {
+    video::display_recovery_env_t env;
+    env.has_configured_output = true;
+    env.mapped_output_name = std::move(mapped_output);
+    env.display_names = std::move(display_names);
+    env.sleep_for = [](std::chrono::milliseconds) {};
+    env.now = [] { return std::chrono::steady_clock::time_point {}; };
+    return env;
+  }
+}  // namespace
+
 struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
   void SetUp() override {
     auto &encoder = *GetParam();
@@ -88,4 +105,79 @@ TEST(VideoPinnedDisplay, RecoveryFollowsRenamedPinnedDisplayWithOtherFirst) {
   const auto unpinned_index = video::find_display_recovery_index(false, "P", "R", {"Q", "P", "R"});
   ASSERT_TRUE(unpinned_index.has_value());
   EXPECT_EQ(*unpinned_index, 1);
+}
+
+TEST(VideoPinnedDisplay, RecoveryKeepsPinWhenPinnedDisplayReturnsAfterQOnlyInitialRefresh) {
+  int enumerations = 0;
+  auto env = recovery_env(
+    [] { return std::string {}; },
+    [&enumerations] {
+      ++enumerations;
+      if (enumerations <= 10) {
+        return std::vector<std::string> {"Q"};
+      }
+      return std::vector<std::string> {"Q", "P"};
+    }
+  );
+
+  std::vector<std::string> display_names {"P"};
+  int display_p = 0;
+  bool display_pinned = true;
+  video::recover_display_with_env(display_names, display_p, display_pinned, "P", "P", [] { return true; }, env);
+
+  ASSERT_EQ(display_p, 1);
+  ASSERT_EQ(display_names[display_p], "P");
+  EXPECT_TRUE(display_pinned);
+}
+
+TEST(VideoPinnedDisplay, RecoveryKeepsPinWhenPinnedDisplayReturnsUnderNewNameWithOtherFirst) {
+  int enumerations = 0;
+  auto env = recovery_env(
+    [] { return std::string {"R"}; },
+    [&enumerations] {
+      ++enumerations;
+      if (enumerations <= 10) {
+        return std::vector<std::string> {"Q"};
+      }
+      return std::vector<std::string> {"Q", "R"};
+    }
+  );
+
+  std::vector<std::string> display_names {"P"};
+  int display_p = 0;
+  bool display_pinned = true;
+  video::recover_display_with_env(display_names, display_p, display_pinned, "P", "P", [] { return true; }, env);
+
+  ASSERT_EQ(display_p, 1);
+  ASSERT_EQ(display_names[display_p], "R");
+  EXPECT_TRUE(display_pinned);
+}
+
+TEST(VideoPinnedDisplay, WaitRestoresPinWhenTargetAlreadyPresentOrRemainsSelected) {
+  auto env = recovery_env(
+    [] { return std::string {"R"}; },
+    [] { return std::vector<std::string> {"R", "Q"}; }
+  );
+
+  {
+    std::vector<std::string> names {"R", "Q"};
+    int display_p = 0;
+    bool display_pinned = false;
+    video::wait_for_display_with_env(names, display_p, display_pinned, true, "P", true, [] { return false; }, env);
+    EXPECT_TRUE(display_pinned);
+  }
+  {
+    std::vector<std::string> names {"R"};
+    int display_p = 0;
+    bool display_pinned = false;
+    video::wait_for_display_with_env(names, display_p, display_pinned, true, "P", false, [] { return false; }, env);
+    EXPECT_TRUE(display_pinned);
+  }
+  {
+    std::vector<std::string> names {"Q"};
+    int display_p = 0;
+    bool display_pinned = true;
+    video::wait_for_display_with_env(names, display_p, display_pinned, true, "P", false, [] { return false; }, env);
+    EXPECT_FALSE(display_pinned);
+  }
 }
