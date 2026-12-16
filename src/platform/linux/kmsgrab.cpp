@@ -650,6 +650,16 @@ namespace platf {
             }
           }
 
+          // Keep display selection in sync with the published KMS mapping:
+          // a card omitted from enumeration must not consume a plane index.
+          auto published = std::find_if(std::begin(card_descriptors), std::end(card_descriptors), [&](card_descriptor_t &cd) {
+            return cd.path == filestring;
+          });
+          if (published == std::end(card_descriptors)) {
+            BOOST_LOG(warning) << "Skipping ["sv << file << "] because it is not in the KMS display mapping"sv;
+            continue;
+          }
+
           auto end = std::end(card);
           for (auto plane = std::begin(card); plane != end; ++plane) {
             // Skip unused planes
@@ -1655,6 +1665,8 @@ namespace platf {
   // A list of names of displays accepted as display_name
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type) {
     int count = 0;
+    const auto old_env_width = kms::env_width;
+    const auto old_env_height = kms::env_height;
 
     if (!fs::exists("/dev/dri")) {
       BOOST_LOG(warning) << "Couldn't find /dev/dri, kmsgrab won't be enabled"sv;
@@ -1699,8 +1711,10 @@ namespace platf {
       auto card_conn_type_count = conn_type_count;
       auto connectors = card.monitors(card_conn_type_count);
       if (!connectors) {
-        BOOST_LOG(error) << "Skipping ["sv << file << "] due to incomplete connector mapping"sv;
-        continue;
+        BOOST_LOG(error) << "Rejecting KMS display enumeration: incomplete connector mapping for ["sv << file << ']'sv;
+        kms::env_width = old_env_width;
+        kms::env_height = old_env_height;
+        return {};
       }
       conn_type_count = card_conn_type_count;
       auto crtc_to_monitor = kms::map_crtc_to_monitor(*connectors);
