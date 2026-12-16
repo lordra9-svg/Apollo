@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 
@@ -455,17 +456,20 @@ namespace platf {
         return drmModeGetConnectorCurrent(fd.el, id);
       }
 
-      std::vector<connector_t> monitors(conn_type_count_t &conn_type_count) {
+      std::optional<std::vector<connector_t>> monitors(conn_type_count_t &conn_type_count) {
         auto resources = res();
         if (!resources) {
           BOOST_LOG(error) << "Couldn't get connector resources"sv;
-          return {};
+          return std::nullopt;
         }
 
         std::vector<connector_t> monitors;
-        std::for_each_n(resources->connectors, resources->count_connectors, [this, &conn_type_count, &monitors](std::uint32_t id) {
+        bool complete = true;
+        std::for_each_n(resources->connectors, resources->count_connectors, [this, &conn_type_count, &monitors, &complete](std::uint32_t id) {
           auto conn = connector(id);
           if (!conn) {
+            BOOST_LOG(error) << "Couldn't get connector ["sv << id << "] state; rejecting incomplete monitor mapping"sv;
+            complete = false;
             return;
           }
 
@@ -489,6 +493,9 @@ namespace platf {
           });
         });
 
+        if (!complete) {
+          return std::nullopt;
+        }
         return monitors;
       }
 
@@ -753,14 +760,19 @@ namespace platf {
 
             // Find the connector for this CRTC
             kms::conn_type_count_t conn_type_count;
-            for (auto &connector : card.monitors(conn_type_count)) {
-              if (connector.crtc_id == crtc_id) {
-                BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
+            auto connectors = card.monitors(conn_type_count);
+            if (!connectors) {
+              BOOST_LOG(warning) << "Couldn't read connector mapping; HDR metadata unavailable for this display"sv;
+            } else {
+              for (auto &connector : *connectors) {
+                if (connector.crtc_id == crtc_id) {
+                  BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
-                connector_id = connector.connector_id;
+                  connector_id = connector.connector_id;
 
-                auto connector_props = card.connector_props(*connector_id);
-                hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
+                  auto connector_props = card.connector_props(*connector_id);
+                  hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
+                }
               }
             }
 
@@ -1684,7 +1696,14 @@ namespace platf {
         }
       }
 
-      auto crtc_to_monitor = kms::map_crtc_to_monitor(card.monitors(conn_type_count));
+      auto card_conn_type_count = conn_type_count;
+      auto connectors = card.monitors(card_conn_type_count);
+      if (!connectors) {
+        BOOST_LOG(error) << "Skipping ["sv << file << "] due to incomplete connector mapping"sv;
+        continue;
+      }
+      conn_type_count = card_conn_type_count;
+      auto crtc_to_monitor = kms::map_crtc_to_monitor(*connectors);
 
       auto end = std::end(card);
       for (auto plane = std::begin(card); plane != end; ++plane) {
