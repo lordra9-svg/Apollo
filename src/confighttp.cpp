@@ -441,6 +441,10 @@ namespace confighttp {
   void getWelcomePage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     if (!config::sunshine.username.empty()) {
       send_redirect(response, request, "/");
       return;
@@ -482,6 +486,10 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     std::ifstream in(WEB_DIR "images/apollo.ico", std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/x-icon");
@@ -500,6 +508,10 @@ namespace confighttp {
    */
   void getApolloLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     std::ifstream in(WEB_DIR "images/logo-apollo-45.png", std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
@@ -527,6 +539,10 @@ namespace confighttp {
    */
   void getNodeModules(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     fs::path webDirPath(WEB_DIR);
     fs::path nodeModulesPath(webDirPath / "assets");
@@ -1040,6 +1056,10 @@ namespace confighttp {
   void getLocale(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     nlohmann::json output_tree;
     output_tree["status"] = true;
     output_tree["locale"] = config::sunshine.locale;
@@ -1188,6 +1208,11 @@ namespace confighttp {
    * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
    */
   void savePassword(resp_https_t response, req_https_t request) {
+    // Setting the first credentials skips authenticate(), so check the origin here too:
+    // the HTTPS port can be reachable from the Internet.
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
     if ((!config::sunshine.username.empty() && !authenticate(response, request)) || !validateContentType(response, request, "application/json"))
       return;
     print_req(request);
