@@ -16,8 +16,10 @@ jobs:
         run: |
           chmod +x scripts/linux_build.sh
           ./scripts/linux_build.sh --step=deps --skip-cuda --ubuntu-test-repo --skip-cleanup
-          ./scripts/linux_build.sh --step=cmake --skip-cuda --skip-cleanup
+          ./scripts/linux_build.sh --step=cmake --skip-cuda --skip-cleanup --build-tests
           ./scripts/linux_build.sh --step=build --skip-cuda --skip-cleanup
+      - name: Host unit tests
+        run: ./build/tests/test_sunshine --gtest_filter='VideoPinnedDisplay.*:TouchMappingTest.*:EvenDimension.*:ConfigParserTests.*'
 
   windows:
     runs-on: windows-2022

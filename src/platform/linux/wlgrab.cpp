@@ -18,6 +18,8 @@ using namespace std::literals;
 namespace wl {
   static int env_width;
   static int env_height;
+  static int env_offset_x;
+  static int env_offset_y;
 
   struct img_t: public platf::img_t {
     ~img_t() override {
@@ -25,6 +27,47 @@ namespace wl {
       data = nullptr;
     }
   };
+
+  struct desktop_bounds_t {
+    int offset_x {0};
+    int offset_y {0};
+    int width {0};
+    int height {0};
+  };
+
+  desktop_bounds_t compute_desktop_bounds(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    desktop_bounds_t bounds;
+    bool have_bounds = false;
+    int min_x = 0;
+    int min_y = 0;
+    int max_x = 0;
+    int max_y = 0;
+    for (const auto &monitor : monitors) {
+      const int logical_width {monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width};
+      const int logical_height {monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height};
+      const int origin_x = monitor->viewport.offset_x;
+      const int origin_y = monitor->viewport.offset_y;
+      if (!have_bounds) {
+        min_x = origin_x;
+        min_y = origin_y;
+        max_x = origin_x + logical_width;
+        max_y = origin_y + logical_height;
+        have_bounds = true;
+      } else {
+        min_x = std::min(min_x, origin_x);
+        min_y = std::min(min_y, origin_y);
+        max_x = std::max(max_x, origin_x + logical_width);
+        max_y = std::max(max_y, origin_y + logical_height);
+      }
+    }
+    if (have_bounds) {
+      bounds.offset_x = min_x;
+      bounds.offset_y = min_y;
+      bounds.width = max_x - min_x;
+      bounds.height = max_y - min_y;
+    }
+    return bounds;
+  }
 
   class wlr_t: public platf::display_t {
   public:
@@ -60,19 +103,27 @@ namespace wl {
         }
       }
 
-      monitor->listen(interface.output_manager);
+      for (auto &other : interface.monitors) {
+        other->listen(interface.output_manager);
+      }
 
       display.roundtrip();
 
       output = monitor->output;
 
-      offset_x = monitor->viewport.offset_x;
-      offset_y = monitor->viewport.offset_y;
+      const auto bounds = compute_desktop_bounds(interface.monitors);
+      offset_x = monitor->viewport.offset_x - bounds.offset_x;
+      offset_y = monitor->viewport.offset_y - bounds.offset_y;
       width = monitor->viewport.width;
       height = monitor->viewport.height;
 
-      this->env_width = ::wl::env_width;
-      this->env_height = ::wl::env_height;
+      const int logical_width {monitor->logical_width > 0 ? monitor->logical_width : monitor->viewport.width};
+      const int logical_height {monitor->logical_height > 0 ? monitor->logical_height : monitor->viewport.height};
+      input_scale_x = width > 0 ? static_cast<float>(logical_width) / static_cast<float>(width) : 1.0f;
+      input_scale_y = height > 0 ? static_cast<float>(logical_height) / static_cast<float>(height) : 1.0f;
+
+      this->env_width = bounds.width;
+      this->env_height = bounds.height;
 
       BOOST_LOG(info) << "Selected monitor ["sv << monitor->description << "] for streaming"sv;
       BOOST_LOG(debug) << "Offset: "sv << offset_x << 'x' << offset_y;
@@ -245,7 +296,7 @@ namespace wl {
       img->height = height;
       img->pixel_pitch = 4;
       img->row_pitch = img->pixel_pitch * width;
-      img->data = new std::uint8_t[height * img->row_pitch];
+      img->data = new std::uint8_t[height * img->row_pitch] {};
 
       return img;
     }
@@ -376,7 +427,13 @@ namespace platf {
       return nullptr;
     }
 
-    if (hwdevice_type == platf::mem_type_e::vaapi || hwdevice_type == platf::mem_type_e::cuda) {
+    // GPU-only images require the matching GPU converter. Without the CUDA
+    // converter, NVENC still works through FFmpeg's CPU-frame upload.
+    bool use_vram = hwdevice_type == platf::mem_type_e::vaapi;
+#ifdef SUNSHINE_BUILD_CUDA
+    use_vram = use_vram || hwdevice_type == platf::mem_type_e::cuda;
+#endif
+    if (use_vram) {
       auto wlr = std::make_shared<wl::wlr_vram_t>();
       if (wlr->init(hwdevice_type, display_name, config)) {
         return nullptr;
@@ -418,6 +475,8 @@ namespace platf {
 
     wl::env_width = 0;
     wl::env_height = 0;
+    wl::env_offset_x = 0;
+    wl::env_offset_y = 0;
 
     for (auto &monitor : interface.monitors) {
       monitor->listen(interface.output_manager);
@@ -430,13 +489,19 @@ namespace platf {
     for (int x = 0; x < interface.monitors.size(); ++x) {
       auto monitor = interface.monitors[x].get();
 
-      wl::env_width = std::max(wl::env_width, (int) (monitor->viewport.offset_x + monitor->viewport.width));
-      wl::env_height = std::max(wl::env_height, (int) (monitor->viewport.offset_y + monitor->viewport.height));
-
       BOOST_LOG(info) << "Monitor " << x << " is "sv << monitor->name << ": "sv << monitor->description;
 
       display_names.emplace_back(std::to_string(x));
     }
+
+    // Wayland reports logical output offsets, so compute the desktop bounds and
+    // span from the logical origin/size; the absolute pointer device spans this
+    // whole span (including outputs left of or above 0,0).
+    const auto bounds = compute_desktop_bounds(interface.monitors);
+    wl::env_offset_x = bounds.offset_x;
+    wl::env_offset_y = bounds.offset_y;
+    wl::env_width = bounds.width;
+    wl::env_height = bounds.height;
 
     BOOST_LOG(info) << "--------- End of Wayland monitor list ---------"sv;
 

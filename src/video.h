@@ -5,9 +5,14 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 // local includes
 #include "input.h"
@@ -57,6 +62,46 @@ namespace video {
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
   platf::pix_fmt_e map_pix_fmt(AVPixelFormat fmt);
+
+  bool is_pinned_selection(bool has_configured_output, const std::string &mapped_output, const std::string &selected_display_name);
+  bool pinned_refresh_applies(bool has_configured_output, const std::string &mapped_output, const std::string &current_display_name, bool previous_display_pinned);
+  std::string display_recovery_target(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name);
+  std::optional<int> find_display_recovery_index(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name, const std::vector<std::string> &display_names);
+
+  struct display_recovery_env_t {
+    bool has_configured_output {false};
+    std::function<std::string()> mapped_output_name;
+    std::function<std::vector<std::string>()> display_names;
+    std::function<void(std::chrono::milliseconds)> sleep_for;
+    std::function<std::chrono::steady_clock::time_point()> now;
+  };
+
+  bool refresh_displays_with_env(
+    std::vector<std::string> &display_names,
+    int &current_display_index,
+    const std::string &preferred_display_name,
+    bool &current_display_pinned,
+    const display_recovery_env_t &env
+  );
+  void wait_for_display_with_env(
+    std::vector<std::string> &display_names,
+    int &display_p,
+    bool &display_pinned,
+    bool was_pinned,
+    const std::string &name,
+    bool listed,
+    const std::function<bool()> &keep_waiting,
+    const display_recovery_env_t &env
+  );
+  void recover_display_with_env(
+    std::vector<std::string> &display_names,
+    int &display_p,
+    bool &display_pinned,
+    const std::string &preferred_display_name,
+    const std::string &name,
+    const std::function<bool()> &keep_waiting,
+    const display_recovery_env_t &env
+  );
 
   void free_ctx(AVCodecContext *ctx);
   void free_frame(AVFrame *frame);
@@ -415,4 +460,14 @@ namespace video {
    * @warning This is only safe to call when there is no client actively streaming.
    */
   int probe_encoders();
+
+  /**
+   * @brief Round a dimension down to an even number.
+   * @details 4:2:0 chroma and NV12/EGL imports need even dimensions; an odd
+   *          client viewport (for example 2190x1179 from a phone safe area)
+   *          otherwise fails with EGL_BAD_ALLOC / vaapi encode errors.
+   */
+  inline int even_dimension(int value) {
+    return value > 1 ? (value & ~1) : value;
+  }
 }  // namespace video

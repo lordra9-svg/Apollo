@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 
@@ -444,20 +445,33 @@ namespace platf {
         return -1;
       }
 
+      /**
+       * The connector's state as the kernel last saw it. drmModeGetConnector()
+       * would probe the connector instead: on amdgpu that retrains a
+       * DisplayPort link, which can knock a monitor that is just waking off
+       * the link and back (kernel bug 210429). The compositor probes on
+       * hotplug, so the cached state is current enough to capture from.
+       */
       connector_internal_t connector(std::uint32_t id) {
-        return drmModeGetConnector(fd.el, id);
+        return drmModeGetConnectorCurrent(fd.el, id);
       }
 
-      std::vector<connector_t> monitors(conn_type_count_t &conn_type_count) {
+      std::optional<std::vector<connector_t>> monitors(conn_type_count_t &conn_type_count) {
         auto resources = res();
         if (!resources) {
           BOOST_LOG(error) << "Couldn't get connector resources"sv;
-          return {};
+          return std::nullopt;
         }
 
         std::vector<connector_t> monitors;
-        std::for_each_n(resources->connectors, resources->count_connectors, [this, &conn_type_count, &monitors](std::uint32_t id) {
+        bool complete = true;
+        std::for_each_n(resources->connectors, resources->count_connectors, [this, &conn_type_count, &monitors, &complete](std::uint32_t id) {
           auto conn = connector(id);
+          if (!conn) {
+            BOOST_LOG(error) << "Couldn't get connector ["sv << id << "] state; rejecting incomplete monitor mapping"sv;
+            complete = false;
+            return;
+          }
 
           std::uint32_t crtc_id = 0;
 
@@ -479,6 +493,9 @@ namespace platf {
           });
         });
 
+        if (!complete) {
+          return std::nullopt;
+        }
         return monitors;
       }
 
@@ -633,6 +650,16 @@ namespace platf {
             }
           }
 
+          // Keep display selection in sync with the published KMS mapping:
+          // a card omitted from enumeration must not consume a plane index.
+          auto published = std::find_if(std::begin(card_descriptors), std::end(card_descriptors), [&](card_descriptor_t &cd) {
+            return cd.path == filestring;
+          });
+          if (published == std::end(card_descriptors)) {
+            BOOST_LOG(warning) << "Skipping ["sv << file << "] because it is not in the KMS display mapping"sv;
+            continue;
+          }
+
           auto end = std::end(card);
           for (auto plane = std::begin(card); plane != end; ++plane) {
             // Skip unused planes
@@ -741,9 +768,22 @@ namespace platf {
             crtc_id = plane->crtc_id;
             crtc_index = card.get_crtc_index_by_id(plane->crtc_id);
 
-            // Find the connector for this CRTC
-            kms::conn_type_count_t conn_type_count;
-            for (auto &connector : card.monitors(conn_type_count)) {
+            // Find the connector for this CRTC. Retry a transient lookup failure a
+            // bounded number of times before failing display initialization.
+            std::optional<std::vector<connector_t>> connectors;
+            constexpr int max_connector_attempts = 3;
+            for (int attempt = 0; attempt < max_connector_attempts && !connectors; ++attempt) {
+              if (attempt > 0) {
+                std::this_thread::sleep_for(50ms);
+              }
+              kms::conn_type_count_t conn_type_count;
+              connectors = card.monitors(conn_type_count);
+            }
+            if (!connectors) {
+              BOOST_LOG(error) << "Couldn't read connector mapping after retries; failing display initialization"sv;
+              return -1;
+            }
+            for (auto &connector : *connectors) {
               if (connector.crtc_id == crtc_id) {
                 BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
@@ -1633,6 +1673,8 @@ namespace platf {
   // A list of names of displays accepted as display_name
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type) {
     int count = 0;
+    const auto old_env_width = kms::env_width;
+    const auto old_env_height = kms::env_height;
 
     if (!fs::exists("/dev/dri")) {
       BOOST_LOG(warning) << "Couldn't find /dev/dri, kmsgrab won't be enabled"sv;
@@ -1674,7 +1716,16 @@ namespace platf {
         }
       }
 
-      auto crtc_to_monitor = kms::map_crtc_to_monitor(card.monitors(conn_type_count));
+      auto card_conn_type_count = conn_type_count;
+      auto connectors = card.monitors(card_conn_type_count);
+      if (!connectors) {
+        BOOST_LOG(error) << "Rejecting KMS display enumeration: incomplete connector mapping for ["sv << file << ']';
+        kms::env_width = old_env_width;
+        kms::env_height = old_env_height;
+        return {};
+      }
+      conn_type_count = card_conn_type_count;
+      auto crtc_to_monitor = kms::map_crtc_to_monitor(*connectors);
 
       auto end = std::end(card);
       for (auto plane = std::begin(card); plane != end; ++plane) {

@@ -303,6 +303,17 @@ namespace platf {
   struct touch_port_t {
     int offset_x, offset_y;
     int width, height;
+    /// Virtual-screen origin the offset was measured against. Windows coordinates are
+    /// relative to this origin; snapshotting it avoids a stale live GetSystemMetrics()
+    /// lookup when a monitor is added to the left of the primary display.
+    int virtual_x {0}, virtual_y {0};
+    /// Multiplier converting display-local pixels to the desktop coordinate
+    /// space used by offset_x/y and width/height. 1.0 unless a backend reports
+    /// logical output coordinates for a scaled display (Wayland).
+    float scale_x {1.0f}, scale_y {1.0f};
+    /// Full logical desktop span for platforms whose touch/pen devices are
+    /// unbound across the whole desktop (Linux uinput devices).
+    int desktop_width {0}, desktop_height {0};
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!
@@ -515,7 +526,9 @@ namespace platf {
 
     display_t() noexcept:
         offset_x {0},
-        offset_y {0} {
+        offset_y {0},
+        virtual_x {0},
+        virtual_y {0} {
     }
 
     /**
@@ -567,9 +580,15 @@ namespace platf {
 
     // Offsets for when streaming a specific monitor. By default, they are 0.
     int offset_x, offset_y;
+    // Virtual-screen origin offset_x/offset_y are relative to (Windows).
+    int virtual_x, virtual_y;
     int env_width, env_height;
 
     int width, height;
+
+    // Conversion from display-local (capture) pixels to the desktop input
+    // coordinate space used by offset_x/env_width. Defaults to 1.0.
+    float input_scale_x {1.0f}, input_scale_y {1.0f};
 
   protected:
     // collect capture timing data (at loglevel debug)
