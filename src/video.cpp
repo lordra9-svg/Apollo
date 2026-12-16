@@ -1283,7 +1283,14 @@ namespace video {
     if (!proc::proc.display_name.empty()) {
       disp = platf::display(encoder.platform_formats->dev_type, proc::proc.display_name, capture_ctxs.front().config);
       if (disp) {
-        display_pinned = is_pinned_display(proc::proc.display_name);
+        if (config::video.output_name.empty()) {
+          display_pinned = false;
+        } else {
+          const auto mapped = display_device::map_output_name(config::video.output_name);
+          if (!mapped.empty()) {
+            display_pinned = is_pinned_selection(true, mapped, proc::proc.display_name);
+          }
+        }
         proc::proc.display_pinned = display_pinned;
       }
     }
