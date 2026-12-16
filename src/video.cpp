@@ -3,6 +3,7 @@
  * @brief Definitions for video.
  */
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <chrono>
@@ -1120,6 +1121,25 @@ namespace video {
     return is_pinned_selection(true, mapped, display_name);
   }
 
+  std::string display_recovery_target(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name) {
+    if (was_pinned && !mapped_output_name.empty()) {
+      return mapped_output_name;
+    }
+    return preferred_display_name;
+  }
+
+  std::optional<int> find_display_recovery_index(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name, const std::vector<std::string> &display_names) {
+    const auto target = display_recovery_target(was_pinned, preferred_display_name, mapped_output_name);
+    if (target.empty()) {
+      return std::nullopt;
+    }
+    auto it = std::find(display_names.begin(), display_names.end(), target);
+    if (it == display_names.end()) {
+      return std::nullopt;
+    }
+    return static_cast<int>(std::distance(display_names.begin(), it));
+  }
+
   bool refresh_displays(
     platf::mem_type_e dev_type,
     std::vector<std::string> &display_names,
@@ -1271,25 +1291,24 @@ namespace video {
     std::vector<std::string> &display_names,
     int &display_p,
     bool &display_pinned,
+    bool was_pinned,
     const std::string &name,
     bool listed,
     const std::function<bool()> &keep_waiting
   ) {
-    const bool original_pinned = display_pinned;
+    const bool original_pinned = was_pinned;
     const auto target_name = [&]() -> std::string {
-      if (original_pinned && !config::video.output_name.empty()) {
-        const auto mapped = display_device::map_output_name(config::video.output_name);
-        if (!mapped.empty()) {
-          return mapped;
-        }
-      }
-      return name;
+      const auto mapped = (original_pinned && !config::video.output_name.empty())
+                            ? display_device::map_output_name(config::video.output_name)
+                            : std::string {};
+      return display_recovery_target(original_pinned, name, mapped);
     };
     const auto present = [&](const std::string &target) {
       return !target.empty() && display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == target;
     };
     const auto initial_target = target_name();
-    if (name.empty() || (listed && (present(name) || present(initial_target)))) {
+    const auto already_present = original_pinned ? present(initial_target) : present(name);
+    if (name.empty() || (listed && already_present)) {
       return;
     }
 
@@ -1557,8 +1576,9 @@ namespace video {
               disp.reset();
 
               // Refresh display names since a display removal might have caused the reinitialization
+              const bool was_pinned = display_pinned;
               const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name, display_pinned);
-              wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, proc::proc.display_name, listed, [&]() {
+              wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, was_pinned, proc::proc.display_name, listed, [&]() {
                 // A display the user switched to ends the wait for the old one.
                 return capture_ctx_queue->running() && !switch_display_event->peek();
               });
@@ -2385,8 +2405,9 @@ namespace video {
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
       const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
+      const bool was_pinned = display_pinned;
       const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, display_pinned);
-      wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, streamed_display, listed, [&]() {
+      wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, display_pinned, was_pinned, streamed_display, listed, [&]() {
         for (auto it = synced_session_ctxs.begin(); it != synced_session_ctxs.end();) {
           if ((*it)->shutdown_event->peek()) {
             (*it)->join_event->raise(true);

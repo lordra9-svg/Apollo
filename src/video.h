@@ -7,6 +7,7 @@
 // standard includes
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -61,6 +62,8 @@ namespace video {
 
   bool is_pinned_selection(bool has_configured_output, const std::string &mapped_output, const std::string &selected_display_name);
   bool pinned_refresh_applies(bool has_configured_output, const std::string &mapped_output, const std::string &current_display_name, bool previous_display_pinned);
+  std::string display_recovery_target(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name);
+  std::optional<int> find_display_recovery_index(bool was_pinned, const std::string &preferred_display_name, const std::string &mapped_output_name, const std::vector<std::string> &display_names);
 
   void free_ctx(AVCodecContext *ctx);
   void free_frame(AVFrame *frame);

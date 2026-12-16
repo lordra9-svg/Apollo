@@ -68,3 +68,24 @@ TEST(VideoPinnedDisplay, DirectOpenClassification) {
   EXPECT_FALSE(video::is_pinned_selection(true, "", "P"));
   EXPECT_FALSE(video::is_pinned_selection(false, "P", "P"));
 }
+
+TEST(VideoPinnedDisplay, RecoveryFindsPinnedDisplayAfterQOnlyEnumeration) {
+  // Q-only initial refresh must not lose the pin before P returns.
+  EXPECT_FALSE(video::find_display_recovery_index(true, "P", "", {"Q"}).has_value());
+  const auto index = video::find_display_recovery_index(true, "P", "", {"Q", "P"});
+  ASSERT_TRUE(index.has_value());
+  EXPECT_EQ(*index, 1);
+  EXPECT_EQ(video::display_recovery_target(true, "P", ""), "P");
+}
+
+TEST(VideoPinnedDisplay, RecoveryFollowsRenamedPinnedDisplayWithOtherFirst) {
+  const auto index = video::find_display_recovery_index(true, "P", "R", {"Q", "R"});
+  ASSERT_TRUE(index.has_value());
+  EXPECT_EQ(*index, 1);
+  EXPECT_EQ(video::display_recovery_target(true, "P", "R"), "R");
+  // Unpinned selections still recover by their exact name.
+  EXPECT_EQ(video::display_recovery_target(false, "P", "R"), "P");
+  const auto unpinned_index = video::find_display_recovery_index(false, "P", "R", {"Q", "P", "R"});
+  ASSERT_TRUE(unpinned_index.has_value());
+  EXPECT_EQ(*unpinned_index, 1);
+}
