@@ -911,7 +911,14 @@ namespace rtsp_stream {
     seqn.content = const_cast<char *>(seqn_str.c_str());
 
     std::string_view target {req->message.request.target};
-    auto begin = std::find(std::begin(target), std::end(target), '=') + 1;
+    auto equals = std::find(std::begin(target), std::end(target), '=');
+    if (equals == std::end(target)) {
+      BOOST_LOG(warning) << "RTSP SETUP target is missing '='"sv;
+      respond(sock, session, &seqn, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
+    }
+
+    auto begin = equals + 1;
     auto end = std::find(begin, std::end(target), '/');
     std::string_view type {begin, (size_t) std::distance(begin, end)};
 
@@ -1039,11 +1046,12 @@ namespace rtsp_stream {
       config.controlProtocolType = util::from_view(args.at("x-nv-general.useReliableUdp"sv));
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));
 
-      // A video packet above stock needs this stream's DESCRIBE offer. Clamping would
-      // desynchronize the client's FEC math, so reject an oversized request instead.
-      if (config.packetsize > video_packet::STOCK_MAX && config.packetsize > session.max_video_packet_offer) {
-        BOOST_LOG(warning) << "Client asked for "sv << config.packetsize << "-byte video packets; this stream offered "sv
-                           << session.max_video_packet_offer << "; rejecting the ANNOUNCE"sv;
+      // A video packet must fit the host's headers and stay within this stream's DESCRIBE offer.
+      // Clamping would desynchronize the client's FEC math, so reject an invalid request instead.
+      if (!video_packet::valid_client_size(config.packetsize, session.max_video_packet_offer)) {
+        BOOST_LOG(warning) << "Client asked for "sv << config.packetsize << "-byte video packets; accepted range is ["
+                           << video_packet::MIN << ", "sv << video_packet::max_client_size(session.max_video_packet_offer)
+                           << "] (offered "sv << session.max_video_packet_offer << "); rejecting the ANNOUNCE"sv;
         respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
         return;
       } else if (config.packetsize > video_packet::STOCK_MAX) {
@@ -1062,11 +1070,23 @@ namespace rtsp_stream {
 
       config.monitor.height = util::from_view(args.at("x-nv-video[0].clientViewportHt"sv));
       config.monitor.width = util::from_view(args.at("x-nv-video[0].clientViewportWd"sv));
+      if (config.monitor.width <= 0 || config.monitor.height <= 0) {
+        BOOST_LOG(warning) << "Client viewport ["sv << config.monitor.width << 'x' << config.monitor.height
+                           << "] must have positive dimensions; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
       // 4:2:0 encoding and NV12/EGL imports require even dimensions. An odd client
       // viewport would otherwise fail to import/encode and loop recreating the encoder.
       {
         const auto even_width = video::even_dimension(config.monitor.width);
         const auto even_height = video::even_dimension(config.monitor.height);
+        if (even_width <= 0 || even_height <= 0 || (even_width & 1) || (even_height & 1)) {
+          BOOST_LOG(warning) << "Client viewport ["sv << config.monitor.width << 'x' << config.monitor.height
+                             << "] cannot be rounded to a positive even size; rejecting the ANNOUNCE"sv;
+          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return;
+        }
         if (even_width != config.monitor.width || even_height != config.monitor.height) {
           BOOST_LOG(warning) << "Client viewport ["sv << config.monitor.width << 'x' << config.monitor.height
                              << "] has an odd dimension; using ["sv << even_width << 'x' << even_height
@@ -1076,6 +1096,16 @@ namespace rtsp_stream {
         }
       }
       config.monitor.framerate = util::from_view(args.at("x-nv-video[0].maxFPS"sv));
+      if (config.monitor.framerate <= 0) {
+        BOOST_LOG(warning) << "Client requested invalid framerate ["sv << config.monitor.framerate << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (session.fps <= 0) {
+        BOOST_LOG(warning) << "Launch session has invalid framerate ["sv << session.fps << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
       config.monitor.bitrate = util::from_view(args.at("x-nv-vqos[0].bw.maximumBitrateKbps"sv));
       config.monitor.slicesPerFrame = util::from_view(args.at("x-nv-video[0].videoEncoderSlicesPerFrame"sv));
       config.monitor.numRefFrames = util::from_view(args.at("x-nv-video[0].maxNumReferenceFrames"sv));
@@ -1099,6 +1129,12 @@ namespace rtsp_stream {
       // 4000fps is when Warp2 Mode is enabled on the client, requested framerate can be actual * 4
       if (config.monitor.framerate > 4000) {
         config.monitor.framerate = std::round((float)config.monitor.framerate / 1000);
+      }
+      if (config.monitor.encodingFramerate <= 0 || config.monitor.framerate <= 0) {
+        BOOST_LOG(warning) << "Client requested invalid framerate ["sv << config.monitor.framerate
+                           << ", encoding "sv << config.monitor.encodingFramerate << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
       }
 
       config.monitor.input_only = session.input_only;

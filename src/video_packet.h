@@ -17,6 +17,9 @@ namespace video_packet {
   constexpr int STOCK_MAX = 1400;
   /// Stock Moonlight's packet size, which an unoffered jumbo request falls back to.
   constexpr int STOCK_PACKET = 1392;
+  /// Smallest client packet size the host can packetize: an NV video header (16 bytes) plus the
+  /// 8-byte short frame header and payload, rounded up to the 16-byte FEC unit.
+  constexpr int MIN = 32;
   /// The largest video packet the extension defines (a multiple of 16).
   constexpr int MAX = 8192;
   /// Interactive-encryption prefix: 12-byte IV + 4-byte frame number + 16-byte GCM tag.
@@ -45,5 +48,15 @@ namespace video_packet {
     const int configured_packet = configured(max_video_packet);
     const int path_packet = for_mtu(route_mtu);
     return configured_packet && path_packet ? std::min(configured_packet, path_packet) : 0;
+  }
+
+  /// Largest packet a client may request on a stream whose jumbo offer is `offer` (0 for none).
+  inline int max_client_size(int offer) {
+    return offer > STOCK_MAX ? offer : STOCK_MAX;
+  }
+
+  /// Whether a client's requested packet size is packetizable and within this stream's offer.
+  inline bool valid_client_size(int requested, int offer) {
+    return requested >= MIN && requested <= max_client_size(offer);
   }
 }  // namespace video_packet

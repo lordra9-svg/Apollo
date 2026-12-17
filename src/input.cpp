@@ -13,6 +13,7 @@ extern "C" {
 #include <bitset>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <list>
 #include <thread>
 #include <unordered_map>
@@ -1608,6 +1609,61 @@ namespace input {
   }
 
   /**
+   * @brief Validate an input packet's header, declared length, and type-specific minimum size.
+   * @param input_data Raw input packet bytes.
+   * @return True if the packet is well-formed and safe to cast to its typed struct.
+   */
+  bool valid_packet(const std::vector<std::uint8_t> &input_data) {
+    if (input_data.size() < sizeof(NV_INPUT_HEADER)) {
+      return false;
+    }
+
+    NV_INPUT_HEADER header;
+    std::memcpy(&header, input_data.data(), sizeof(header));
+
+    const auto declared_size = static_cast<std::size_t>(util::endian::big(header.size));
+    if (declared_size != input_data.size() - sizeof(std::uint32_t)) {
+      return false;
+    }
+
+    switch (util::endian::little(header.magic)) {
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+        return input_data.size() >= sizeof(NV_REL_MOUSE_MOVE_PACKET);
+      case MOUSE_MOVE_ABS_MAGIC:
+        return input_data.size() >= sizeof(NV_ABS_MOUSE_MOVE_PACKET);
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+        return input_data.size() >= sizeof(NV_MOUSE_BUTTON_PACKET);
+      case SCROLL_MAGIC_GEN5:
+        return input_data.size() >= sizeof(NV_SCROLL_PACKET);
+      case SS_HSCROLL_MAGIC:
+        return input_data.size() >= sizeof(SS_HSCROLL_PACKET);
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC:
+        return input_data.size() >= sizeof(NV_KEYBOARD_PACKET);
+      case UTF8_TEXT_EVENT_MAGIC:
+        // UTF-8 text packets are variable length; the exact-size check above bounds the text.
+        return true;
+      case MULTI_CONTROLLER_MAGIC_GEN5:
+        return input_data.size() >= sizeof(NV_MULTI_CONTROLLER_PACKET);
+      case SS_TOUCH_MAGIC:
+        return input_data.size() >= sizeof(SS_TOUCH_PACKET);
+      case SS_PEN_MAGIC:
+        return input_data.size() >= sizeof(SS_PEN_PACKET);
+      case SS_CONTROLLER_ARRIVAL_MAGIC:
+        return input_data.size() >= sizeof(SS_CONTROLLER_ARRIVAL_PACKET);
+      case SS_CONTROLLER_TOUCH_MAGIC:
+        return input_data.size() >= sizeof(SS_CONTROLLER_TOUCH_PACKET);
+      case SS_CONTROLLER_MOTION_MAGIC:
+        return input_data.size() >= sizeof(SS_CONTROLLER_MOTION_PACKET);
+      case SS_CONTROLLER_BATTERY_MAGIC:
+        return input_data.size() >= sizeof(SS_CONTROLLER_BATTERY_PACKET);
+      default:
+        return false;
+    }
+  }
+
+  /**
    * @brief Called on the control stream thread to queue an input message.
    * @param input The input context pointer.
    * @param input_data The input message.
@@ -1615,6 +1671,11 @@ namespace input {
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission) {
     // No input permissions at all
     if (!(permission & crypto::PERM::_all_inputs)) {
+      return;
+    }
+
+    if (!valid_packet(input_data)) {
+      BOOST_LOG(warning) << "Dropping invalid input packet ["sv << input_data.size() << " bytes]"sv;
       return;
     }
 

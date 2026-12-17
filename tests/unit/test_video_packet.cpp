@@ -31,3 +31,24 @@ TEST(VideoPacket, OfferIsMinOfConfiguredAndRoute) {
   EXPECT_EQ(offer(8192, 9000), MAX);
   EXPECT_EQ(offer(1500, 9000), 1488);
 }
+
+TEST(VideoPacket, ClientSizeBounds) {
+  using namespace video_packet;
+  EXPECT_EQ(max_client_size(0), STOCK_MAX);
+  EXPECT_EQ(max_client_size(1408), 1408);
+  EXPECT_EQ(max_client_size(8192), MAX);
+
+  EXPECT_FALSE(valid_client_size(-16, 0));
+  EXPECT_FALSE(valid_client_size(0, 0));
+  EXPECT_FALSE(valid_client_size(MIN - 1, 0));
+  EXPECT_TRUE(valid_client_size(MIN, 0));
+  EXPECT_TRUE(valid_client_size(992, 0));
+  EXPECT_TRUE(valid_client_size(STOCK_PACKET, 0));
+  EXPECT_TRUE(valid_client_size(STOCK_MAX, 0));
+  EXPECT_FALSE(valid_client_size(STOCK_MAX + 1, 0));
+  EXPECT_FALSE(valid_client_size(STOCK_MAX + 1, 1400));
+  EXPECT_TRUE(valid_client_size(STOCK_MAX + 1, 1408));
+  EXPECT_FALSE(valid_client_size(1409, 1408));
+  EXPECT_TRUE(valid_client_size(8192, 8192));
+  EXPECT_FALSE(valid_client_size(8193, 8192));
+}
