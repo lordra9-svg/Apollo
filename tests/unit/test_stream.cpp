@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,4 +37,12 @@ TEST(ConcatAndInsertTests, ConcatSmallStrideTest) {
   auto res = stream::concat_and_insert(1, 1, std::string_view {b1, sizeof(b1)}, std::string_view {b2, sizeof(b2)});
   auto expected = std::vector<uint8_t> {0, 'a', 0, 'b', 0, 'c', 0, 'd', 0, 'e'};
   ASSERT_EQ(res, expected);
+}
+
+TEST(ConcatAndInsertTests, ZeroStrideThrowsTest) {
+  char b1[] = {'a', 'b'};
+  ASSERT_THROW(
+    stream::concat_and_insert(1, 0, std::string_view {b1, sizeof(b1)}, std::string_view {}),
+    std::invalid_argument
+  );
 }

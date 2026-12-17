@@ -39,6 +39,7 @@ extern "C" {
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "video_packet.h"
 
 #define IDX_START_A 0
 #define IDX_START_B 1
@@ -748,6 +749,10 @@ namespace stream {
    * @param data2 The second data buffer.
    */
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
+    if (slice_size == 0) {
+      throw std::invalid_argument("slice_size must be greater than zero");
+    }
+
     auto data_size = data1.size() + data2.size();
     auto pad = data_size % slice_size != 0;
     auto elements = data_size / slice_size + (pad ? 1 : 0);
@@ -1477,6 +1482,11 @@ namespace stream {
       auto session = (session_t *) packet->channel_data;
       auto lowseq = session->video.lowseq;
 
+      if (session->config.packetsize < video_packet::MIN) {
+        BOOST_LOG(error) << "Ignoring video frame with invalid packet size ["sv << session->config.packetsize << ']';
+        continue;
+      }
+
       // HDR10+: splice the selected backend's units into the encoded frame before
       // packetization. The writer is created when the HDR control message arrives.
       {
@@ -1540,7 +1550,15 @@ namespace stream {
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
-      auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
+
+      std::vector<uint8_t> payload_new;
+      try {
+        payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Failed to packetize video frame: "sv << e.what();
+        std::this_thread::sleep_for(100ms);
+        continue;
+      }
 
       payload = std::string_view {(char *) payload_new.data(), payload_new.size()};
 
