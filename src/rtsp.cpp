@@ -911,7 +911,14 @@ namespace rtsp_stream {
     seqn.content = const_cast<char *>(seqn_str.c_str());
 
     std::string_view target {req->message.request.target};
-    auto begin = std::find(std::begin(target), std::end(target), '=') + 1;
+    auto equals = std::find(std::begin(target), std::end(target), '=');
+    if (equals == std::end(target)) {
+      BOOST_LOG(warning) << "RTSP SETUP target is missing '='"sv;
+      respond(sock, session, &seqn, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
+    }
+
+    auto begin = equals + 1;
     auto end = std::find(begin, std::end(target), '/');
     std::string_view type {begin, (size_t) std::distance(begin, end)};
 
