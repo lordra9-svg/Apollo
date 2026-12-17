@@ -4,11 +4,13 @@
  */
 
 // standard includes
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <mutex>
 #include <queue>
 #include <span>
+#include <stdexcept>
 
 // lib includes
 #include <boost/endian/arithmetic.hpp>
@@ -600,7 +602,13 @@ namespace stream {
           {
             net::packet_t packet {event.packet};
 
-            auto type = *(std::uint16_t *) packet->data;
+            if (packet->dataLength < sizeof(std::uint16_t)) {
+              BOOST_LOG(warning) << "Received runt control packet ["sv << packet->dataLength << " bytes]"sv;
+              break;
+            }
+
+            std::uint16_t type;
+            std::memcpy(&type, packet->data, sizeof(type));
             std::string_view payload {(char *) packet->data + sizeof(type), packet->dataLength - sizeof(type)};
 
             call(type, session, payload, false);
@@ -972,7 +980,15 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
-      int32_t *stats = (int32_t *) payload.data();
+      constexpr std::size_t stats_count = 4;
+      if (payload.size() < stats_count * sizeof(std::int32_t)) {
+        BOOST_LOG(warning) << "type [IDX_LOSS_STATS] runt payload ["sv << payload.size() << " bytes]"sv;
+        return;
+      }
+
+      std::array<std::int32_t, stats_count> stats;
+      std::memcpy(stats.data(), payload.data(), sizeof(stats));
+
       auto count = stats[0];
       std::chrono::milliseconds t {stats[1]};
 
@@ -994,7 +1010,14 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
-      auto frames = (std::int64_t *) payload.data();
+      if (payload.size() < 2 * sizeof(std::int64_t)) {
+        BOOST_LOG(warning) << "type [IDX_INVALIDATE_REF_FRAMES] runt payload ["sv << payload.size() << " bytes]"sv;
+        return;
+      }
+
+      std::array<std::int64_t, 2> frames;
+      std::memcpy(frames.data(), payload.data(), sizeof(frames));
+
       auto firstFrame = frames[0];
       auto lastFrame = frames[1];
 
@@ -1009,8 +1032,23 @@ namespace stream {
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
-      auto tagged_cipher_length = util::endian::big(*(int32_t *) payload.data());
-      std::string_view tagged_cipher {payload.data() + sizeof(tagged_cipher_length), (size_t) tagged_cipher_length};
+      if (payload.size() < sizeof(std::uint32_t)) {
+        BOOST_LOG(warning) << "type [IDX_INPUT_DATA] runt payload ["sv << payload.size() << " bytes]"sv;
+        return;
+      }
+
+      std::uint32_t tagged_cipher_length;
+      std::memcpy(&tagged_cipher_length, payload.data(), sizeof(tagged_cipher_length));
+      tagged_cipher_length = util::endian::big(tagged_cipher_length);
+
+      const auto available = payload.size() - sizeof(tagged_cipher_length);
+      if (tagged_cipher_length < crypto::cipher::tag_size || tagged_cipher_length > available) {
+        BOOST_LOG(warning) << "type [IDX_INPUT_DATA] invalid cipher length ["sv << tagged_cipher_length
+                           << "] for received payload ["sv << available << " bytes]"sv;
+        return;
+      }
+
+      std::string_view tagged_cipher {payload.data() + sizeof(tagged_cipher_length), static_cast<std::size_t>(tagged_cipher_length)};
 
       std::vector<uint8_t> plaintext;
 
@@ -1025,8 +1063,13 @@ namespace stream {
         return;
       }
 
-      if (tagged_cipher_length >= 16 + iv.size()) {
-        std::copy(payload.end() - 16, payload.end(), std::begin(iv));
+      if (static_cast<std::size_t>(tagged_cipher_length) >= crypto::cipher::tag_size + iv.size()) {
+        std::copy(payload.end() - crypto::cipher::tag_size, payload.end(), std::begin(iv));
+      }
+
+      if (plaintext.size() < sizeof(NV_INPUT_HEADER)) {
+        BOOST_LOG(warning) << "type [IDX_INPUT_DATA] decrypted payload too small ["sv << plaintext.size() << " bytes]"sv;
+        return;
       }
 
       input::passthrough(session->input, std::move(plaintext), session->permission);
@@ -1040,7 +1083,12 @@ namespace stream {
         return;
       }
 
-      uint8_t cmdIndex = *(uint8_t*)payload.data();
+      if (payload.empty()) {
+        BOOST_LOG(warning) << "type [IDX_EXEC_SERVER_CMD] runt payload"sv;
+        return;
+      }
+
+      uint8_t cmdIndex = static_cast<uint8_t>(payload[0]);
 
       if (cmdIndex < config::sunshine.server_cmds.size()) {
         const auto& cmd = config::sunshine.server_cmds[cmdIndex];
@@ -1086,18 +1134,34 @@ namespace stream {
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_ENCRYPTED]"sv;
 
-      auto header = (control_encrypted_p) (payload.data() - 2);
-
-      auto length = util::endian::little(header->length);
-      auto seq = util::endian::little(header->seq);
-
-      if (length < (16 + 4 + 4)) {
+      constexpr auto encrypted_header_size = sizeof(control_encrypted_t) - sizeof(std::uint16_t);
+      if (payload.size() < encrypted_header_size) {
         BOOST_LOG(warning) << "Control: Runt packet"sv;
         return;
       }
 
-      auto tagged_cipher_length = length - 4;
-      std::string_view tagged_cipher {(char *) header->payload(), (size_t) tagged_cipher_length};
+      std::uint16_t raw_length;
+      std::uint32_t raw_seq;
+      std::memcpy(&raw_length, payload.data(), sizeof(raw_length));
+      std::memcpy(&raw_seq, payload.data() + sizeof(raw_length), sizeof(raw_seq));
+
+      auto length = util::endian::little(raw_length);
+      auto seq = util::endian::little(raw_seq);
+
+      constexpr std::size_t min_length = crypto::cipher::tag_size + sizeof(std::uint32_t) + sizeof(control_header_v2);
+      if (length < min_length) {
+        BOOST_LOG(warning) << "Control: Runt packet"sv;
+        return;
+      }
+
+      const auto tagged_cipher_length = static_cast<std::size_t>(length) - sizeof(std::uint32_t);
+      const auto available = payload.size() - encrypted_header_size;
+      if (tagged_cipher_length > available) {
+        BOOST_LOG(warning) << "Control: Invalid packet length ["sv << length << "] for received payload ["sv << payload.size() << " bytes]"sv;
+        return;
+      }
+
+      std::string_view tagged_cipher {payload.data() + encrypted_header_size, tagged_cipher_length};
 
       auto &cipher = session->control.cipher;
       auto &iv = session->control.incoming_iv;
@@ -1131,8 +1195,25 @@ namespace stream {
         return;
       }
 
-      auto type = *(std::uint16_t *) plaintext.data();
-      std::string_view next_payload {(char *) plaintext.data() + 4, plaintext.size() - 4};
+      if (plaintext.size() < sizeof(control_header_v2)) {
+        BOOST_LOG(error) << "Control: Decrypted packet too small ["sv << plaintext.size() << " bytes]"sv;
+        session::stop(*session);
+        return;
+      }
+
+      control_header_v2 inner_header;
+      std::memcpy(&inner_header, plaintext.data(), sizeof(inner_header));
+
+      const auto inner_payload_size = plaintext.size() - sizeof(control_header_v2);
+      if (inner_header.payloadLength > inner_payload_size) {
+        BOOST_LOG(error) << "Control: Invalid inner payload length ["sv << inner_header.payloadLength
+                         << "] for decrypted payload ["sv << inner_payload_size << " bytes]"sv;
+        session::stop(*session);
+        return;
+      }
+
+      auto type = inner_header.type;
+      std::string_view next_payload {(char *) plaintext.data() + sizeof(control_header_v2), inner_header.payloadLength};
 
       if (type == packetTypes[IDX_ENCRYPTED]) {
         BOOST_LOG(error) << "Bad packet type [IDX_ENCRYPTED] found"sv;
@@ -1142,7 +1223,14 @@ namespace stream {
 
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
-        plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
+        if (inner_header.payloadLength < sizeof(NV_INPUT_HEADER)) {
+          BOOST_LOG(error) << "Control: Input data payload too small ["sv << inner_header.payloadLength << " bytes]"sv;
+          session::stop(*session);
+          return;
+        }
+
+        plaintext.erase(std::begin(plaintext), std::begin(plaintext) + sizeof(control_header_v2));
+        plaintext.resize(inner_header.payloadLength);
         input::passthrough(session->input, std::move(plaintext), session->permission);
       } else {
         server->call(type, session, next_payload, true);
