@@ -1,0 +1,97 @@
+/**
+ * @file tests/unit/test_input_validation.cpp
+ * @brief Validation of untrusted input packet headers and declared sizes.
+ */
+#include "../tests_common.h"
+
+#include <moonlight-common-c/src/Input.h>
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include <src/input.h>
+#include <src/utility.h>
+
+namespace {
+  template<typename T>
+  std::vector<std::uint8_t> packet_from(const T &packet) {
+    std::vector<std::uint8_t> data(sizeof(T));
+    std::memcpy(data.data(), &packet, sizeof(T));
+    return data;
+  }
+
+  template<typename T>
+  std::vector<std::uint8_t> fixed_packet(std::uint32_t magic) {
+    T packet {};
+    packet.header.size = util::endian::big(static_cast<std::uint32_t>(sizeof(T) - sizeof(std::uint32_t)));
+    packet.header.magic = util::endian::little(magic);
+    return packet_from(packet);
+  }
+}  // namespace
+
+TEST(InputPacketValidationTest, AcceptsValidTypedPackets) {
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_KEYBOARD_PACKET>(KEY_DOWN_EVENT_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_KEYBOARD_PACKET>(KEY_UP_EVENT_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_REL_MOUSE_MOVE_PACKET>(MOUSE_MOVE_REL_MAGIC_GEN5)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_ABS_MOUSE_MOVE_PACKET>(MOUSE_MOVE_ABS_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_MOUSE_BUTTON_PACKET>(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_MOUSE_BUTTON_PACKET>(MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_SCROLL_PACKET>(SCROLL_MAGIC_GEN5)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_HSCROLL_PACKET>(SS_HSCROLL_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_MULTI_CONTROLLER_PACKET>(MULTI_CONTROLLER_MAGIC_GEN5)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_TOUCH_PACKET>(SS_TOUCH_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_PEN_PACKET>(SS_PEN_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_ARRIVAL_PACKET>(SS_CONTROLLER_ARRIVAL_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_TOUCH_PACKET>(SS_CONTROLLER_TOUCH_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_MOTION_PACKET>(SS_CONTROLLER_MOTION_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_BATTERY_PACKET>(SS_CONTROLLER_BATTERY_MAGIC)));
+}
+
+TEST(InputPacketValidationTest, AcceptsValidUtf8Packets) {
+  // UTF-8 text packets are variable length: declared size is sizeof(magic) + text bytes.
+  NV_INPUT_HEADER header {};
+  header.magic = util::endian::little(static_cast<std::uint32_t>(UTF8_TEXT_EVENT_MAGIC));
+  header.size = util::endian::big(static_cast<std::uint32_t>(sizeof(header.magic) + 1));
+
+  std::vector<std::uint8_t> data(sizeof(header) + 1, 0);
+  std::memcpy(data.data(), &header, sizeof(header));
+  data.back() = 'A';
+  EXPECT_TRUE(input::valid_packet(data));
+
+  // An empty text payload is structurally valid (header + declared magic size).
+  header.size = util::endian::big(static_cast<std::uint32_t>(sizeof(header.magic)));
+  data.resize(sizeof(header));
+  std::memcpy(data.data(), &header, sizeof(header));
+  EXPECT_TRUE(input::valid_packet(data));
+}
+
+TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
+  EXPECT_FALSE(input::valid_packet({}));
+  EXPECT_FALSE(input::valid_packet(std::vector<std::uint8_t>(4, 0)));
+
+  auto keyboard = fixed_packet<NV_KEYBOARD_PACKET>(KEY_DOWN_EVENT_MAGIC);
+  {
+    auto mismatched = keyboard;
+    mismatched.pop_back();  // Declared size now exceeds the buffer.
+    EXPECT_FALSE(input::valid_packet(mismatched));
+  }
+  {
+    auto mismatched = keyboard;
+    mismatched.push_back(0);  // Declared size is smaller than the buffer.
+    EXPECT_FALSE(input::valid_packet(mismatched));
+  }
+  {
+    // Header matches the buffer, but the typed struct is larger than the body.
+    std::vector<std::uint8_t> short_keyboard(sizeof(NV_INPUT_HEADER) + 1, 0);
+    NV_INPUT_HEADER header {};
+    header.size = util::endian::big(static_cast<std::uint32_t>(short_keyboard.size() - sizeof(std::uint32_t)));
+    header.magic = util::endian::little(static_cast<std::uint32_t>(KEY_DOWN_EVENT_MAGIC));
+    std::memcpy(short_keyboard.data(), &header, sizeof(header));
+    EXPECT_FALSE(input::valid_packet(short_keyboard));
+  }
+  {
+    auto unknown = fixed_packet<NV_KEYBOARD_PACKET>(0x12345678);
+    EXPECT_FALSE(input::valid_packet(unknown));
+  }
+}

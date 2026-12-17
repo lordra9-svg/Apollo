@@ -18,6 +18,14 @@ namespace input {
 
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
+
+  /**
+   * @brief Validate an input packet's header, declared length, and type-specific minimum size.
+   * @param input_data Raw input packet bytes.
+   * @return True if the packet is well-formed and safe to cast to its typed struct.
+   */
+  bool valid_packet(const std::vector<std::uint8_t> &input_data);
+
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission);
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
