@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <functional>
 #include <utility>
 
@@ -25,6 +26,13 @@ namespace input {
    * @return True if the packet is well-formed and safe to cast to its typed struct.
    */
   bool valid_packet(const std::vector<std::uint8_t> &input_data);
+
+  /**
+   * @brief Whether a packet magic represents replaceable continuous motion.
+   * @param magic Host-order input magic (little-endian decoded from the packet header).
+   * @return True for packets whose older state may be dropped or coalesced under queue pressure.
+   */
+  bool is_replaceable_motion(std::uint32_t magic);
 
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission);
 

@@ -95,3 +95,24 @@ TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
     EXPECT_FALSE(input::valid_packet(unknown));
   }
 }
+
+TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
+  EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_REL_MAGIC_GEN5));
+  EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_ABS_MAGIC));
+  EXPECT_TRUE(input::is_replaceable_motion(SS_CONTROLLER_MOTION_MAGIC));
+
+  EXPECT_FALSE(input::is_replaceable_motion(KEY_DOWN_EVENT_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(KEY_UP_EVENT_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(UTF8_TEXT_EVENT_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5));
+  EXPECT_FALSE(input::is_replaceable_motion(MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5));
+  EXPECT_FALSE(input::is_replaceable_motion(SCROLL_MAGIC_GEN5));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_HSCROLL_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(MULTI_CONTROLLER_MAGIC_GEN5));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_TOUCH_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_PEN_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_CONTROLLER_ARRIVAL_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_CONTROLLER_TOUCH_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(SS_CONTROLLER_BATTERY_MAGIC));
+  EXPECT_FALSE(input::is_replaceable_motion(0x12345678));
+}

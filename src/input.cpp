@@ -1520,6 +1520,17 @@ namespace input {
     }
   }
 
+  bool is_replaceable_motion(std::uint32_t magic) {
+    switch (magic) {
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+      case MOUSE_MOVE_ABS_MAGIC:
+      case SS_CONTROLLER_MOTION_MAGIC:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   /**
    * @brief Called on a thread pool thread to process an input message.
    * @param input The input context pointer.
@@ -1745,28 +1756,70 @@ namespace input {
       }
     }
 
-    bool dropped = false;
+    const auto incoming_magic = util::endian::little(reinterpret_cast<PNV_INPUT_HEADER>(input_data.data())->magic);
+    const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
+
+    bool schedule = false;
+    bool rejected = false;
+    bool report_drop = false;
     std::size_t dropped_count = 0;
+    auto note_dropped = [&]() {
+      ++input->dropped_input_count;
+      dropped_count = input->dropped_input_count;
+      report_drop = dropped_count == 1 || dropped_count % DROPPED_INPUT_REPORT_INTERVAL == 0;
+    };
+
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (input->input_queue.size() >= MAX_INPUT_QUEUE_DEPTH) {
-        ++input->dropped_input_count;
-        dropped = true;
-        dropped_count = input->dropped_input_count;
-      } else {
+      if (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
         input->input_queue.push_back(std::move(input_data));
+        schedule = true;
+      } else if (incoming_replaceable_motion) {
+        // Coalesce with the newest queued entry when compatible; otherwise drop this
+        // replaceable motion packet instead of evicting a state transition.
+        bool coalesced = false;
+        if (!input->input_queue.empty()) {
+          auto &queued = input->input_queue.back();
+          auto *queued_payload = reinterpret_cast<PNV_INPUT_HEADER>(queued.data());
+          auto *incoming_payload = reinterpret_cast<PNV_INPUT_HEADER>(input_data.data());
+          if (is_replaceable_motion(util::endian::little(queued_payload->magic))) {
+            coalesced = batch(queued_payload, incoming_payload) == batch_result_e::batched;
+          }
+        }
+        if (!coalesced) {
+          note_dropped();
+          rejected = true;
+        }
+      } else {
+        // Make room for a state transition by evicting the oldest replaceable motion
+        // packet, if any. Preserve queued transitions and releases.
+        auto motion_it = std::find_if(input->input_queue.begin(), input->input_queue.end(), [](const auto &queued) {
+          auto *queued_payload = reinterpret_cast<PNV_INPUT_HEADER>(queued.data());
+          return is_replaceable_motion(util::endian::little(queued_payload->magic));
+        });
+        if (motion_it != input->input_queue.end()) {
+          input->input_queue.erase(motion_it);
+          note_dropped();
+          // The evicted entry's pending task drains the replacement entry; scheduling
+          // another task while the queue stays full would let task_pool grow unbounded.
+          input->input_queue.push_back(std::move(input_data));
+        } else {
+          note_dropped();
+          rejected = true;
+        }
       }
     }
 
-    if (dropped) {
-      if (dropped_count == 1 || dropped_count % DROPPED_INPUT_REPORT_INTERVAL == 0) {
-        BOOST_LOG(warning) << "Input queue is full; dropping input packets (total dropped: "sv
-                           << dropped_count << ')';
-      }
+    if (report_drop) {
+      BOOST_LOG(warning) << "Input queue is full; dropping replaceable motion or excess packets (total dropped: "sv
+                         << dropped_count << ')';
+    }
+    if (rejected) {
       return;
     }
-
-    task_pool.push(passthrough_next_message, input);
+    if (schedule) {
+      task_pool.push(passthrough_next_message, input);
+    }
   }
 
   void reset(std::shared_ptr<input_t> &input) {
