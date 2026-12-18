@@ -1794,7 +1794,7 @@ namespace input {
         // Make room for a state transition by evicting the oldest replaceable motion
         // packet, if any. Preserve queued transitions and releases.
         auto motion_it = std::find_if(input->input_queue.begin(), input->input_queue.end(), [](const auto &queued) {
-          auto *queued_payload = reinterpret_cast<PNV_INPUT_HEADER>(queued.data());
+          const auto *queued_payload = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data());
           return is_replaceable_motion(util::endian::little(queued_payload->magic));
         });
         if (motion_it != input->input_queue.end()) {
