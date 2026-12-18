@@ -36,7 +36,6 @@ namespace audio {
    */
   constexpr bool valid_packet_duration(int duration_ms) {
     switch (duration_ms) {
-      case 2:
       case 5:
       case 10:
       case 20:
