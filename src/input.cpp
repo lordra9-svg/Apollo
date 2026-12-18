@@ -43,6 +43,13 @@ namespace input {
 #define DISABLE_LEFT_BUTTON_DELAY ((thread_pool_util::ThreadPool::task_id_t) 0x01)
 #define ENABLE_LEFT_BUTTON_DELAY nullptr
 
+  /// Maximum number of input packets waiting for the input thread pool.
+  constexpr std::size_t MAX_INPUT_QUEUE_DEPTH = 1024;
+  /// Maximum queue entries inspected while batching one input packet.
+  constexpr std::size_t INPUT_BATCH_SCAN_LIMIT = 64;
+  /// Report dropped inputs on the first drop and then periodically.
+  constexpr std::size_t DROPPED_INPUT_REPORT_INTERVAL = 1000;
+
   constexpr auto VKEY_SHIFT = 0x10;
   constexpr auto VKEY_LSHIFT = 0xA0;
   constexpr auto VKEY_RSHIFT = 0xA1;
@@ -172,6 +179,7 @@ namespace input {
         client_context {platf::allocate_client_input_context(platf_input)},
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)},
+        dropped_input_count {},
         mouse_left_button_timeout {},
         touch_port {},
         accumulated_vscroll_delta {},
@@ -189,6 +197,7 @@ namespace input {
 
     std::list<std::vector<uint8_t>> input_queue;
     std::mutex input_queue_lock;
+    std::size_t dropped_input_count;
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
@@ -1532,15 +1541,18 @@ namespace input {
       }
 
       // Pop off the first entry, which we will send
-      entry = input->input_queue.front();
+      entry = std::move(input->input_queue.front());
       payload = (PNV_INPUT_HEADER) entry.data();
       input->input_queue.pop_front();
 
-      // Try to batch with remaining items on the queue
+      // Try to batch with remaining items on the queue, bounding how many entries
+      // are inspected so a large queue cannot make batching quadratic.
+      std::size_t inspected = 0;
       auto i = input->input_queue.begin();
-      while (i != input->input_queue.end()) {
-        auto batchable_entry = *i;
+      while (i != input->input_queue.end() && inspected < INPUT_BATCH_SCAN_LIMIT) {
+        auto &batchable_entry = *i;
         auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data();
+        ++inspected;
 
         auto batch_result = batch(payload, batchable_payload);
         if (batch_result == batch_result_e::terminate_batch) {
@@ -1733,10 +1745,27 @@ namespace input {
       }
     }
 
+    bool dropped = false;
+    std::size_t dropped_count = 0;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      input->input_queue.push_back(std::move(input_data));
+      if (input->input_queue.size() >= MAX_INPUT_QUEUE_DEPTH) {
+        ++input->dropped_input_count;
+        dropped = true;
+        dropped_count = input->dropped_input_count;
+      } else {
+        input->input_queue.push_back(std::move(input_data));
+      }
     }
+
+    if (dropped) {
+      if (dropped_count == 1 || dropped_count % DROPPED_INPUT_REPORT_INTERVAL == 0) {
+        BOOST_LOG(warning) << "Input queue is full; dropping input packets (total dropped: "sv
+                           << dropped_count << ')';
+      }
+      return;
+    }
+
     task_pool.push(passthrough_next_message, input);
   }
 
