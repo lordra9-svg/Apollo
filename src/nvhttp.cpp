@@ -188,8 +188,12 @@ namespace nvhttp {
       }
     }
 
-    key = util::from_hex_vec(rikey, true);
-    return key.size() == 16;
+    auto decoded = util::from_hex_vec(rikey, true);
+    if (decoded.size() != 16) {
+      return false;
+    }
+    key.assign(decoded.begin(), decoded.end());
+    return true;
   }
 
   bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value) {
@@ -1319,8 +1323,8 @@ namespace nvhttp {
       }
     }
 
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
+    const bool requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+    auto launch_session = make_launch_session(requested_host_audio, is_input_only, args, named_cert_p);
     if (!launch_session) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1328,6 +1332,7 @@ namespace nvhttp {
 
       return;
     }
+    host_audio = requested_host_audio;
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1482,10 +1487,11 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    bool requested_host_audio = host_audio;
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    auto launch_session = make_launch_session(requested_host_audio, false, args, named_cert_p);
     if (!launch_session) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -1493,6 +1499,7 @@ namespace nvhttp {
 
       return;
     }
+    host_audio = requested_host_audio;
 
     if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
       launch_session->client_do_cmds.clear();
