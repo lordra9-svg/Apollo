@@ -1151,8 +1151,19 @@ namespace confighttp {
         }
       } else {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
-        std::ofstream imgfile(path);
-        imgfile.write(data.data(), static_cast<int>(data.size()));
+        std::ofstream imgfile(path, std::ios::binary | std::ios::trunc);
+        if (!imgfile) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't open ["sv << path << ']';
+          bad_request(response, request, "Failed to save cover");
+          return;
+        }
+        imgfile.write(data.data(), static_cast<std::streamsize>(data.size()));
+        imgfile.flush();
+        if (!imgfile) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << path << ']';
+          bad_request(response, request, "Failed to save cover");
+          return;
+        }
       }
       output_tree["status"] = true;
       output_tree["path"] = path;

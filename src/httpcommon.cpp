@@ -5,6 +5,8 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <utility>
@@ -31,6 +33,48 @@
 #include "process.h"
 #include "rtsp.h"
 #include "utility.h"
+
+namespace {
+  constexpr long DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 10;
+  constexpr long DOWNLOAD_TIMEOUT_SECONDS = 30;
+  constexpr long DOWNLOAD_MAX_FILE_SIZE = 10L * 1024L * 1024L;
+  constexpr long DOWNLOAD_LOW_SPEED_LIMIT = 1024;
+  constexpr long DOWNLOAD_LOW_SPEED_TIME_SECONDS = 10;
+
+  struct download_write_ctx_t {
+    FILE *file;
+    std::size_t written;
+    bool size_exceeded;
+    bool write_failed;
+  };
+
+  std::size_t download_write_callback(char *ptr, std::size_t size, std::size_t nmemb, void *userdata) {
+    auto *ctx = static_cast<download_write_ctx_t *>(userdata);
+    if (!ctx || !ctx->file) {
+      return 0;
+    }
+
+    const auto max_size = static_cast<std::size_t>(DOWNLOAD_MAX_FILE_SIZE);
+    if (size != 0 && nmemb > max_size / size) {
+      ctx->size_exceeded = true;
+      return 0;
+    }
+    const auto bytes = size * nmemb;
+    if (bytes > max_size - ctx->written) {
+      ctx->size_exceeded = true;
+      return 0;
+    }
+
+    const auto written = fwrite(ptr, 1, bytes, ctx->file);
+    if (written != bytes) {
+      ctx->write_failed = true;
+      return 0;
+    }
+
+    ctx->written += written;
+    return written;
+  }
+}  // namespace
 
 namespace http {
   using namespace std::literals;
@@ -201,21 +245,43 @@ namespace http {
       return false;
     }
 
+    download_write_ctx_t write_ctx { fp, 0, false, false };
+
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, ssl_version);  // NOSONAR
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fwrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, download_write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &write_ctx);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, DOWNLOAD_CONNECT_TIMEOUT_SECONDS);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, DOWNLOAD_TIMEOUT_SECONDS);
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE, DOWNLOAD_MAX_FILE_SIZE);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, DOWNLOAD_LOW_SPEED_LIMIT);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, DOWNLOAD_LOW_SPEED_TIME_SECONDS);
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
 #ifdef _WIN32
     curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
 #endif
     CURLcode result = curl_easy_perform(curl);
     if (result != CURLE_OK) {
-      BOOST_LOG(error) << "Couldn't download ["sv << url << ", code:" << result << ']';
+      if (write_ctx.size_exceeded) {
+        BOOST_LOG(error) << "Couldn't download ["sv << url << "]: response exceeds maximum size"sv;
+      } else if (write_ctx.write_failed) {
+        BOOST_LOG(error) << "Couldn't write ["sv << file << "]: file write failed"sv;
+      } else {
+        BOOST_LOG(error) << "Couldn't download ["sv << url << ", code:" << result << ']';
+      }
     }
     curl_easy_cleanup(curl);
-    fclose(fp);
-    return result == CURLE_OK;
+
+    bool success = result == CURLE_OK && !write_ctx.size_exceeded && !write_ctx.write_failed;
+    if (success && fflush(fp) != 0) {
+      BOOST_LOG(error) << "Couldn't flush ["sv << file << ']';
+      success = false;
+    }
+    if (fclose(fp) != 0) {
+      BOOST_LOG(error) << "Couldn't close ["sv << file << ']';
+      success = false;
+    }
+    return success;
   }
 
   std::string url_escape(const std::string &url) {
