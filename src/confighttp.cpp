@@ -1151,19 +1151,38 @@ namespace confighttp {
         }
       } else {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
-        std::ofstream imgfile(path, std::ios::binary | std::ios::trunc);
-        if (!imgfile) {
-          BOOST_LOG(warning) << "UploadCover: Couldn't open ["sv << path << ']';
+        const std::string temp_path = http::make_temp_file_path(path);
+        auto cleanup_temp = util::fail_guard([&]() {
+          std::error_code ec;
+          fs::remove(temp_path, ec);
+        });
+        {
+          std::ofstream imgfile(temp_path, std::ios::binary | std::ios::trunc);
+          if (!imgfile) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't open ["sv << temp_path << ']';
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+          imgfile.write(data.data(), static_cast<std::streamsize>(data.size()));
+          imgfile.flush();
+          if (!imgfile) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << temp_path << ']';
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+          imgfile.close();
+          if (!imgfile) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't close ["sv << temp_path << ']';
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+        }
+        if (!http::replace_file(temp_path, path)) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't replace ["sv << path << ']';
           bad_request(response, request, "Failed to save cover");
           return;
         }
-        imgfile.write(data.data(), static_cast<std::streamsize>(data.size()));
-        imgfile.flush();
-        if (!imgfile) {
-          BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << path << ']';
-          bad_request(response, request, "Failed to save cover");
-          return;
-        }
+        cleanup_temp.disable();
       }
       output_tree["status"] = true;
       output_tree["path"] = path;

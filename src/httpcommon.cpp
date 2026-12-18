@@ -11,6 +11,10 @@
 #include <fstream>
 #include <utility>
 
+#ifdef _WIN32
+  #include <windows.h>
+#endif
+
 // lib includes
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
@@ -224,6 +228,30 @@ namespace http {
     return 0;
   }
 
+  std::string make_temp_file_path(const std::string &file) {
+    return file + ".tmp-" + uuid_util::uuid_t::generate().string();
+  }
+
+  bool replace_file(const std::string &temp_file, const std::string &file) {
+#ifdef _WIN32
+    const std::filesystem::path temp_path {temp_file};
+    const std::filesystem::path target_path {file};
+    if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
+      return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(temp_file, file, ec);
+    if (ec) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
+      return false;
+    }
+    return true;
+#endif
+  }
+
   bool download_file(const std::string &url, const std::string &file, long ssl_version) {
     // sonar complains about weak ssl and tls versions; however sonar cannot detect the fix
     CURL *curl = curl_easy_init();  // NOSONAR
@@ -238,9 +266,10 @@ namespace http {
       return false;
     }
 
-    FILE *fp = fopen(file.c_str(), "wb");
+    const std::string temp_file = make_temp_file_path(file);
+    FILE *fp = fopen(temp_file.c_str(), "wb");
     if (!fp) {
-      BOOST_LOG(error) << "Couldn't open ["sv << file << ']';
+      BOOST_LOG(error) << "Couldn't open ["sv << temp_file << ']';
       curl_easy_cleanup(curl);
       return false;
     }
@@ -281,7 +310,18 @@ namespace http {
       BOOST_LOG(error) << "Couldn't close ["sv << file << ']';
       success = false;
     }
-    return success;
+
+    if (!success) {
+      std::error_code ec;
+      std::filesystem::remove(temp_file, ec);
+      return false;
+    }
+    if (!replace_file(temp_file, file)) {
+      std::error_code ec;
+      std::filesystem::remove(temp_file, ec);
+      return false;
+    }
+    return true;
   }
 
   std::string url_escape(const std::string &url) {
