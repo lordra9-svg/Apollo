@@ -1004,14 +1004,19 @@ namespace rtsp_stream {
         client = line.substr(2);
       } else if (type == "a=") {
         auto pos = line.find(':');
+        if (pos == std::string_view::npos) {
+          continue;
+        }
 
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
-          val = val.substr(0, val.size() - 1);
+        if (!val.empty() && val.back() == ' ') {
+          val.remove_suffix(1);
         }
-        args.emplace(name, val);
+        if (!name.empty()) {
+          args.emplace(name, val);
+        }
       }
     }
 
@@ -1039,6 +1044,19 @@ namespace rtsp_stream {
       config.audio.channels = util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
       config.audio.mask = util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
       config.audio.packetDuration = util::from_view(args.at("x-nv-aqos.packetDuration"sv));
+
+      if (!audio::valid_channel_count(config.audio.channels)) {
+        BOOST_LOG(warning) << "Client requested unsupported audio channel count ["sv << config.audio.channels
+                           << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!audio::valid_packet_duration(config.audio.packetDuration)) {
+        BOOST_LOG(warning) << "Client requested unsupported audio packet duration ["sv << config.audio.packetDuration
+                           << " ms]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
 
       config.audio.flags[audio::config_t::HIGH_QUALITY] =
         util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));

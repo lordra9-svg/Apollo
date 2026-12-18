@@ -31,6 +31,30 @@ namespace audio {
     int bitrate;
   };
 
+  /**
+   * @brief Whether an Opus packet duration in milliseconds is supported.
+   */
+  constexpr bool valid_packet_duration(int duration_ms) {
+    switch (duration_ms) {
+      case 2:
+      case 5:
+      case 10:
+      case 20:
+      case 40:
+      case 60:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * @brief Whether an announced channel count maps to a supported audio stream.
+   */
+  constexpr bool valid_channel_count(int channels) {
+    return channels == 2 || channels == 6 || channels == 8;
+  }
+
   struct stream_params_t {
     int channelCount;
     int streams;
