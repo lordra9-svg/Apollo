@@ -227,6 +227,7 @@ namespace input {
     std::unordered_set<key_press_id_t> held_keys;
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
     bool left_release_pending {};
+    std::uint64_t left_release_generation {};
 
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;
     platf::feedback_queue_t feedback_queue;
@@ -335,15 +336,22 @@ namespace input {
     platf::pen_update(input->client_context.get(), abs_port, pen);
   }
 
-  void complete_delayed_left_release(const std::shared_ptr<input_t> &input) {
+  void complete_delayed_left_release(
+    const std::shared_ptr<input_t> &input,
+    std::optional<std::uint64_t> expected_generation = std::nullopt
+  ) {
     bool release_left = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!input->left_release_pending) {
         return;
       }
+      if (expected_generation && *expected_generation != input->left_release_generation) {
+        return;
+      }
       input->left_release_pending = false;
       input->mouse_left_button_timeout = nullptr;
+      ++input->left_release_generation;
       release_left = mouse_press[BUTTON_LEFT] == 0;
     }
     if (release_left && platf_input.get()) {
@@ -434,6 +442,7 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       timeout_id = input->mouse_left_button_timeout;
       input->mouse_left_button_timeout = nullptr;
+      ++input->left_release_generation;
     }
     if (timeout_id && timeout_id != DISABLE_LEFT_BUTTON_DELAY) {
       task_pool.cancel(timeout_id);
@@ -951,16 +960,18 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         if (!input->mouse_left_button_timeout) {
+          const auto generation = ++input->left_release_generation;
           input->left_release_pending = true;
           delayed = true;
-          input->mouse_left_button_timeout = task_pool.pushDelayed([input]() {
-            complete_delayed_left_release(input);
+          input->mouse_left_button_timeout = task_pool.pushDelayed([input, generation]() {
+            complete_delayed_left_release(input, generation);
           }, 10ms).task_id;
         } else {
           // A later motion replaced the timeout state; invalidate any stale pending
           // delayed release so only this direct release can fire. Only a real timer
           // id is cleared; DISABLE_LEFT_BUTTON_DELAY is a relative-motion sentinel.
           const bool had_pending_left_release = input->left_release_pending;
+          ++input->left_release_generation;
           input->left_release_pending = false;
           if (had_pending_left_release && input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
             input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
