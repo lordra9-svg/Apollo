@@ -207,7 +207,6 @@ namespace platf::gamepad {
     }
     // Only the PS5 controller supports touch input
     if (std::holds_alternative<inputtino::PS5Joypad>(*gamepad->joypad)) {
-      constexpr std::size_t MAX_TOUCH_POINTERS = 16;
       auto &ps5 = std::get<inputtino::PS5Joypad>(*gamepad->joypad);
       if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
         for (auto pointer_id : gamepad->active_touch_pointers) {
@@ -217,13 +216,13 @@ namespace platf::gamepad {
         return;
       }
 
+      // The pinned UHID PS5 backend only places finger IDs 0 and 1.
+      if (touch.pointerId > 1) {
+        BOOST_LOG(verbose) << "Ignoring unsupported gamepad touch pointer "sv << touch.pointerId;
+        return;
+      }
+
       if (touch.pressure > 0.5) {
-        if (gamepad->active_touch_pointers.find(touch.pointerId) == gamepad->active_touch_pointers.end() &&
-            gamepad->active_touch_pointers.size() >= MAX_TOUCH_POINTERS) {
-          BOOST_LOG(verbose) << "Ignoring gamepad touch pointer "sv << touch.pointerId
-                             << ": all "sv << MAX_TOUCH_POINTERS << " slots are in use"sv;
-          return;
-        }
         ps5.place_finger(touch.pointerId, touch.x * inputtino::PS5Joypad::touchpad_width, touch.y * inputtino::PS5Joypad::touchpad_height);
         gamepad->active_touch_pointers.insert(touch.pointerId);
       } else {
