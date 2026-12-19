@@ -97,10 +97,10 @@ TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
-  EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_REL_MAGIC_GEN5));
   EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_ABS_MAGIC));
   EXPECT_TRUE(input::is_replaceable_motion(SS_CONTROLLER_MOTION_MAGIC));
 
+  EXPECT_FALSE(input::is_replaceable_motion(MOUSE_MOVE_REL_MAGIC_GEN5));
   EXPECT_FALSE(input::is_replaceable_motion(KEY_DOWN_EVENT_MAGIC));
   EXPECT_FALSE(input::is_replaceable_motion(KEY_UP_EVENT_MAGIC));
   EXPECT_FALSE(input::is_replaceable_motion(UTF8_TEXT_EVENT_MAGIC));

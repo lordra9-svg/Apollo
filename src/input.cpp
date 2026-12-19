@@ -180,6 +180,8 @@ namespace input {
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)},
         dropped_input_count {},
+        drain_scheduled {},
+        pointer_motion_stale {},
         mouse_left_button_timeout {},
         touch_port {},
         accumulated_vscroll_delta {},
@@ -198,6 +200,8 @@ namespace input {
     std::list<std::vector<uint8_t>> input_queue;
     std::mutex input_queue_lock;
     std::size_t dropped_input_count;
+    bool drain_scheduled;
+    bool pointer_motion_stale;
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
@@ -1246,26 +1250,15 @@ namespace input {
   };
 
   /**
-   * @brief Batch two relative mouse messages.
-   * @param dest The original packet to batch into.
-   * @param src A later packet to attempt to batch.
-   * @return The status of the batching operation.
+   * @brief Do not batch relative mouse messages.
+   * @param dest Unused.
+   * @param src Unused.
+   * @return Always terminate_batch; relative deltas are distinct display-bounded events.
    */
   batch_result_e batch(PNV_REL_MOUSE_MOVE_PACKET dest, PNV_REL_MOUSE_MOVE_PACKET src) {
-    short deltaX, deltaY;
-
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
-      return batch_result_e::terminate_batch;
-    }
-    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
-      return batch_result_e::terminate_batch;
-    }
-
-    // Take the sum of deltas
-    dest->deltaX = util::endian::big(deltaX);
-    dest->deltaY = util::endian::big(deltaY);
-    return batch_result_e::batched;
+    (void) dest;
+    (void) src;
+    return batch_result_e::terminate_batch;
   }
 
   /**
@@ -1295,7 +1288,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1315,7 +1308,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1522,13 +1515,16 @@ namespace input {
 
   bool is_replaceable_motion(std::uint32_t magic) {
     switch (magic) {
-      case MOUSE_MOVE_REL_MAGIC_GEN5:
       case MOUSE_MOVE_ABS_MAGIC:
       case SS_CONTROLLER_MOTION_MAGIC:
         return true;
       default:
         return false;
     }
+  }
+
+  bool is_pointer_motion(std::uint32_t magic) {
+    return magic == MOUSE_MOVE_REL_MAGIC_GEN5 || magic == MOUSE_MOVE_ABS_MAGIC;
   }
 
   /**
@@ -1567,6 +1563,35 @@ namespace input {
   }
 
   /**
+   * @brief Replace the newest queued controller state for the same controller.
+   * @param queue The pending input packets.
+   * @param incoming The newest full controller state packet.
+   * @return True if a queued report was replaced.
+   */
+  bool replace_controller_state(std::list<std::vector<uint8_t>> &queue, std::vector<uint8_t> &incoming) {
+    if (incoming.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+      return false;
+    }
+
+    const auto *incoming_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(incoming.data());
+    for (auto it = queue.rbegin(); it != queue.rend(); ++it) {
+      if (it->size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(it->data());
+      if (util::endian::little(header->magic) != MULTI_CONTROLLER_MAGIC_GEN5) {
+        continue;
+      }
+      const auto *queued_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(it->data());
+      if (queued_payload->controllerNumber == incoming_payload->controllerNumber) {
+        *it = std::move(incoming);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * @brief Called on a thread pool thread to process an input message.
    * @param input The input context pointer.
    */
@@ -1574,6 +1599,7 @@ namespace input {
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
+    bool more = false;
 
     // Lock the input queue while batching, but release it before sending
     // the input to the OS. This avoids potentially lengthy lock contention
@@ -1581,8 +1607,9 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
 
-      // If all entries have already been processed, nothing to do
+      // If all entries have already been processed, release drain ownership
       if (input->input_queue.empty()) {
+        input->drain_scheduled = false;
         return;
       }
 
@@ -1611,6 +1638,11 @@ namespace input {
           // We couldn't batch this entry, but try to batch later entries.
           i++;
         }
+      }
+
+      more = !input->input_queue.empty();
+      if (!more) {
+        input->drain_scheduled = false;
       }
     }
 
@@ -1663,6 +1695,10 @@ namespace input {
       case SS_CONTROLLER_BATTERY_MAGIC:
         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
         break;
+    }
+
+    if (more) {
+      task_pool.push(passthrough_next_message, input);
     }
   }
 
@@ -1793,10 +1829,13 @@ namespace input {
 
     const auto incoming_magic = util::endian::little(reinterpret_cast<PNV_INPUT_HEADER>(input_data.data())->magic);
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
+    const bool incoming_pointer_motion = is_pointer_motion(incoming_magic);
+    const bool incoming_button_down = incoming_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5;
 
     bool schedule = false;
     bool rejected = false;
     bool report_drop = false;
+    bool stale_button_drop = false;
     std::size_t dropped_count = 0;
     auto note_dropped = [&]() {
       ++input->dropped_input_count;
@@ -1804,50 +1843,73 @@ namespace input {
       report_drop = dropped_count == 1 || dropped_count % DROPPED_INPUT_REPORT_INTERVAL == 0;
     };
 
-    // While the queue is full, admitted packets reuse pending tasks from retained
-    // queue entries so the task pool cannot grow beyond the bounded queue.
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
+      auto schedule_drain = [&]() {
+        if (!input->drain_scheduled) {
+          input->drain_scheduled = true;
+          schedule = true;
+        }
+      };
+
+      if (incoming_button_down && input->pointer_motion_stale) {
+        // Do not click at a stale pointer position after a dropped motion. Button-up
+        // remains admissible, and accepted motion restores fresh pointer state.
+        note_dropped();
+        rejected = true;
+        stale_button_drop = true;
+      } else if (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
         input->input_queue.push_back(std::move(input_data));
-        schedule = true;
-      } else if (incoming_replaceable_motion) {
-        // Coalesce with the adjacent newest entry when compatible; otherwise compact
-        // adjacent compatible motion elsewhere before dropping this motion packet.
-        bool coalesced = false;
-        if (!input->input_queue.empty()) {
+        if (incoming_pointer_motion) {
+          input->pointer_motion_stale = false;
+        }
+        schedule_drain();
+      } else {
+        bool admitted = false;
+
+        if (incoming_replaceable_motion && !input->input_queue.empty()) {
           auto &queued = input->input_queue.back();
           auto *queued_payload = reinterpret_cast<PNV_INPUT_HEADER>(queued.data());
           auto *incoming_payload = reinterpret_cast<PNV_INPUT_HEADER>(input_data.data());
-          if (is_replaceable_motion(util::endian::little(queued_payload->magic))) {
-            coalesced = batch(queued_payload, incoming_payload) == batch_result_e::batched;
+          if (is_replaceable_motion(util::endian::little(queued_payload->magic)) &&
+              batch(queued_payload, incoming_payload) == batch_result_e::batched) {
+            admitted = true;
           }
         }
-        if (!coalesced) {
-          if (compact_adjacent_motion(input->input_queue) > 0) {
-            input->input_queue.push_back(std::move(input_data));
-          } else {
-            note_dropped();
-            rejected = true;
+
+        if (!admitted && compact_adjacent_motion(input->input_queue) > 0) {
+          input->input_queue.push_back(std::move(input_data));
+          admitted = true;
+        }
+
+        if (!admitted && incoming_magic == MULTI_CONTROLLER_MAGIC_GEN5 &&
+            replace_controller_state(input->input_queue, input_data)) {
+          admitted = true;
+        }
+
+        if (admitted) {
+          if (incoming_pointer_motion) {
+            input->pointer_motion_stale = false;
+          }
+          schedule_drain();
+        } else {
+          note_dropped();
+          rejected = true;
+          if (incoming_pointer_motion) {
+            input->pointer_motion_stale = true;
           }
         }
-      } else if (compact_adjacent_motion(input->input_queue) > 0) {
-        // Reclaim a slot by coalescing only adjacent compatible motion, never
-        // reordering or evicting motion before a queued transition.
-        input->input_queue.push_back(std::move(input_data));
-      } else {
-        // The queue is full of transitions or non-compactable motion. Drop the newest
-        // transition rather than evicting queued motion and changing its semantics.
-        // Full client-state reconciliation is not safe here: reset() releases held
-        // input but cannot resend keys/buttons the client still considers down.
-        note_dropped();
-        rejected = true;
       }
     }
 
     if (report_drop) {
-      BOOST_LOG(warning) << "Input queue is full; dropping replaceable motion or excess packets (total dropped: "sv
-                         << dropped_count << ')';
+      if (stale_button_drop) {
+        BOOST_LOG(warning) << "Dropping pointer button-down while pointer motion is stale (total dropped: "sv
+                           << dropped_count << ')';
+      } else {
+        BOOST_LOG(warning) << "Input queue is full; dropping motion or excess packets (total dropped: "sv
+                           << dropped_count << ')';
+      }
     }
     if (rejected) {
       return;
