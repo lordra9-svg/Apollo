@@ -235,7 +235,10 @@ namespace http {
   }
 
   std::string make_temp_file_path(const std::string &file) {
-    return file + ".tmp-" + uuid_util::uuid_t::generate().string();
+    const std::filesystem::path target {file};
+    const std::filesystem::path parent = target.parent_path();
+    const std::string temp_name = ".tmp-" + uuid_util::uuid_t::generate().string();
+    return parent.empty() ? temp_name : (parent / temp_name).string();
   }
 
   bool replace_file(const std::string &temp_file, const std::string &file) {

@@ -46,3 +46,19 @@ TEST(CoverFileReplaceTest, ReplacesTargetAndPreservesOldOnFailure) {
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
+
+TEST(CoverFileReplaceTest, TempPathUsesShortNameInSameParent) {
+  const auto dir = std::filesystem::temp_directory_path() / "sunshine_cover_path_test";
+  const auto temp = std::filesystem::path(http::make_temp_file_path((dir / "cover.png").string()));
+  EXPECT_EQ(temp.parent_path(), dir);
+  EXPECT_LT(temp.filename().string().size(), 64u);
+
+  const auto long_target = (dir / std::string(224, 'x')).string();
+  const auto long_temp = std::filesystem::path(http::make_temp_file_path(long_target));
+  EXPECT_EQ(long_temp.parent_path(), dir);
+  EXPECT_EQ(long_temp.filename().string().size(), temp.filename().string().size());
+
+  const auto relative_temp = std::filesystem::path(http::make_temp_file_path("cover.png"));
+  EXPECT_TRUE(relative_temp.parent_path().empty());
+  EXPECT_LT(relative_temp.filename().string().size(), 64u);
+}
