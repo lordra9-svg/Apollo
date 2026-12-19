@@ -1255,10 +1255,10 @@ namespace input {
     short deltaX, deltaY;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
       return batch_result_e::terminate_batch;
     }
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1532,6 +1532,41 @@ namespace input {
   }
 
   /**
+   * @brief Coalesce adjacent compatible replaceable motion packets to free queue capacity.
+   * @param queue The pending input packets.
+   * @return Number of queue entries removed.
+   */
+  std::size_t compact_adjacent_motion(std::list<std::vector<uint8_t>> &queue) {
+    if (queue.size() < 2) {
+      return 0;
+    }
+
+    std::size_t compacted = 0;
+    auto prev = queue.begin();
+    auto next = prev;
+    ++next;
+    while (next != queue.end()) {
+      auto *prev_payload = reinterpret_cast<PNV_INPUT_HEADER>(prev->data());
+      if (!is_replaceable_motion(util::endian::little(prev_payload->magic))) {
+        ++prev;
+        ++next;
+        continue;
+      }
+
+      auto *next_payload = reinterpret_cast<PNV_INPUT_HEADER>(next->data());
+      if (is_replaceable_motion(util::endian::little(next_payload->magic)) &&
+          batch(prev_payload, next_payload) == batch_result_e::batched) {
+        next = queue.erase(next);
+        ++compacted;
+      } else {
+        ++prev;
+        ++next;
+      }
+    }
+    return compacted;
+  }
+
+  /**
    * @brief Called on a thread pool thread to process an input message.
    * @param input The input context pointer.
    */
@@ -1769,14 +1804,16 @@ namespace input {
       report_drop = dropped_count == 1 || dropped_count % DROPPED_INPUT_REPORT_INTERVAL == 0;
     };
 
+    // While the queue is full, admitted packets reuse pending tasks from retained
+    // queue entries so the task pool cannot grow beyond the bounded queue.
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
         input->input_queue.push_back(std::move(input_data));
         schedule = true;
       } else if (incoming_replaceable_motion) {
-        // Coalesce with the newest queued entry when compatible; otherwise drop this
-        // replaceable motion packet instead of evicting a state transition.
+        // Coalesce with the adjacent newest entry when compatible; otherwise compact
+        // adjacent compatible motion elsewhere before dropping this motion packet.
         bool coalesced = false;
         if (!input->input_queue.empty()) {
           auto &queued = input->input_queue.back();
@@ -1787,26 +1824,24 @@ namespace input {
           }
         }
         if (!coalesced) {
-          note_dropped();
-          rejected = true;
+          if (compact_adjacent_motion(input->input_queue) > 0) {
+            input->input_queue.push_back(std::move(input_data));
+          } else {
+            note_dropped();
+            rejected = true;
+          }
         }
+      } else if (compact_adjacent_motion(input->input_queue) > 0) {
+        // Reclaim a slot by coalescing only adjacent compatible motion, never
+        // reordering or evicting motion before a queued transition.
+        input->input_queue.push_back(std::move(input_data));
       } else {
-        // Make room for a state transition by evicting the oldest replaceable motion
-        // packet, if any. Preserve queued transitions and releases.
-        auto motion_it = std::find_if(input->input_queue.begin(), input->input_queue.end(), [](const auto &queued) {
-          const auto *queued_payload = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data());
-          return is_replaceable_motion(util::endian::little(queued_payload->magic));
-        });
-        if (motion_it != input->input_queue.end()) {
-          input->input_queue.erase(motion_it);
-          note_dropped();
-          // The evicted entry's pending task drains the replacement entry; scheduling
-          // another task while the queue stays full would let task_pool grow unbounded.
-          input->input_queue.push_back(std::move(input_data));
-        } else {
-          note_dropped();
-          rejected = true;
-        }
+        // The queue is full of transitions or non-compactable motion. Drop the newest
+        // transition rather than evicting queued motion and changing its semantics.
+        // Full client-state reconciliation is not safe here: reset() releases held
+        // input but cannot resend keys/buttons the client still considers down.
+        note_dropped();
+        rejected = true;
       }
     }
 
