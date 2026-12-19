@@ -1004,14 +1004,19 @@ namespace rtsp_stream {
         client = line.substr(2);
       } else if (type == "a=") {
         auto pos = line.find(':');
+        if (pos == std::string_view::npos) {
+          continue;
+        }
 
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
-          val = val.substr(0, val.size() - 1);
+        if (!val.empty() && val.back() == ' ') {
+          val.remove_suffix(1);
         }
-        args.emplace(name, val);
+        if (!name.empty()) {
+          args.emplace(name, val);
+        }
       }
     }
 
@@ -1036,12 +1041,41 @@ namespace rtsp_stream {
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
     try {
-      config.audio.channels = util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
-      config.audio.mask = util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
-      config.audio.packetDuration = util::from_view(args.at("x-nv-aqos.packetDuration"sv));
+      int channels = 0;
+      int channel_mask = 0;
+      int packet_duration = 5;
+      int audio_quality = 0;
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.numChannels"sv), channels) ||
+          !audio::valid_channel_count(channels)) {
+        BOOST_LOG(warning) << "Client requested invalid audio channel count ["sv
+                           << args.at("x-nv-audio.surround.numChannels"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.channelMask"sv), channel_mask)) {
+        BOOST_LOG(warning) << "Client requested invalid audio channel mask ["sv
+                           << args.at("x-nv-audio.surround.channelMask"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-aqos.packetDuration"sv), packet_duration) ||
+          !audio::valid_packet_duration(packet_duration)) {
+        BOOST_LOG(warning) << "Client requested invalid audio packet duration ["sv
+                           << args.at("x-nv-aqos.packetDuration"sv) << " ms]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.AudioQuality"sv), audio_quality)) {
+        BOOST_LOG(warning) << "Client requested invalid audio quality ["sv
+                           << args.at("x-nv-audio.surround.AudioQuality"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
 
-      config.audio.flags[audio::config_t::HIGH_QUALITY] =
-        util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));
+      config.audio.channels = channels;
+      config.audio.mask = channel_mask;
+      config.audio.packetDuration = packet_duration;
+      config.audio.flags[audio::config_t::HIGH_QUALITY] = audio_quality != 0;
 
       config.controlProtocolType = util::from_view(args.at("x-nv-general.useReliableUdp"sv));
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));

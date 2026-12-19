@@ -6,8 +6,10 @@
 
 // standard includes
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <list>
+#include <string_view>
 
 // local includes
 #include "crypto.h"
@@ -24,6 +26,32 @@ namespace stream {
 
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
+
+  /**
+   * @brief Strictly parse a non-negative decimal integer, rejecting trailing data.
+   * @param value Input text containing only decimal digits.
+   * @param out Parsed value, set only on success.
+   * @return True if the full input is a non-negative int.
+   */
+  inline bool parse_decimal_int(std::string_view value, int &out) {
+    if (value.empty()) {
+      return false;
+    }
+
+    int parsed = 0;
+    for (char ch : value) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      const int digit = ch - '0';
+      if (parsed > (std::numeric_limits<int>::max() - digit) / 10) {
+        return false;
+      }
+      parsed = parsed * 10 + digit;
+    }
+    out = parsed;
+    return true;
+  }
 
   struct launch_session_t {
     uint32_t id;

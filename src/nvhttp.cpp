@@ -8,6 +8,7 @@
 // standard includes
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <string>
 #include <utility>
 #include <string>
@@ -173,6 +174,46 @@ namespace nvhttp {
       throw std::out_of_range(name);
     }
     return it->second;
+  }
+
+  bool parse_rikey(const std::string &rikey, crypto::aes_t &key) {
+    if (rikey.size() != 32) {
+      return false;
+    }
+
+    for (char ch : rikey) {
+      const bool is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+      if (!is_hex) {
+        return false;
+      }
+    }
+
+    auto decoded = util::from_hex_vec(rikey, true);
+    if (decoded.size() != 16) {
+      return false;
+    }
+    key.assign(decoded.begin(), decoded.end());
+    return true;
+  }
+
+  bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value) {
+    if (rikeyid.empty() || rikeyid.size() > 10) {
+      return false;
+    }
+
+    std::uint64_t parsed = 0;
+    for (char ch : rikeyid) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      parsed = parsed * 10 + static_cast<std::uint64_t>(ch - '0');
+      if (parsed > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+      }
+    }
+
+    value = static_cast<std::uint32_t>(parsed);
+    return true;
   }
 
   // Helper function to extract command entries from a JSON object.
@@ -382,14 +423,24 @@ namespace nvhttp {
   }
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
+    const bool is_remote_client = named_cert_p->uuid != http::unique_id;
+    crypto::aes_t gcm_key;
+    std::uint32_t rikey_id = 0;
+    if (is_remote_client) {
+      if (!parse_rikey(get_arg(args, "rikey", ""), gcm_key) ||
+          !parse_rikeyid(get_arg(args, "rikeyid", ""), rikey_id)) {
+        BOOST_LOG(warning) << "Rejecting launch request with invalid rikey or rikeyid"sv;
+        return nullptr;
+      }
+    }
+
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
 
     // If launched from client
-    if (named_cert_p->uuid != http::unique_id) {
-      auto rikey = util::from_hex_vec(get_arg(args, "rikey"), true);
-      std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
+    if (is_remote_client) {
+      launch_session->gcm_key = std::move(gcm_key);
 
       launch_session->host_audio = host_audio;
 
@@ -410,7 +461,7 @@ namespace nvhttp {
       RAND_bytes((unsigned char *) &launch_session->control_connect_data, sizeof(launch_session->control_connect_data));
 
       launch_session->iv.resize(16);
-      uint32_t prepend_iv = util::endian::big<uint32_t>(util::from_view(get_arg(args, "rikeyid")));
+      uint32_t prepend_iv = util::endian::big<uint32_t>(rikey_id);
       auto prepend_iv_p = (uint8_t *) &prepend_iv;
       std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
     }
@@ -1272,8 +1323,15 @@ namespace nvhttp {
       }
     }
 
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
+    const bool requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+    auto launch_session = make_launch_session(requested_host_audio, is_input_only, args, named_cert_p);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch parameter");
+
+      return;
+    }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1365,6 +1423,8 @@ namespace nvhttp {
       tree.put("root.gamesession", 0);
     }
 
+    host_audio = requested_host_audio;
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1428,10 +1488,18 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    bool requested_host_audio = host_audio;
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    auto launch_session = make_launch_session(requested_host_audio, false, args, named_cert_p);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid resume parameter");
+
+      return;
+    }
 
     if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
       launch_session->client_do_cmds.clear();
@@ -1471,6 +1539,8 @@ namespace nvhttp {
 
       return;
     }
+
+    host_audio = requested_host_audio;
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
