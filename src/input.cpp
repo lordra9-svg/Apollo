@@ -105,8 +105,6 @@ namespace input {
   };
 
   struct key_press_state_t {
-    key_press_id_t host_kpid {};
-    key_press_id_t backend_kpid {};
     std::size_t active_count {};
     std::size_t pending_release_count {};
     std::uint64_t release_epoch {};
@@ -146,8 +144,6 @@ namespace input {
 
   static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
   static const input_t* key_press_repeat_owner {};
-  static key_press_id_t key_press_repeat_key {};
-  static key_press_id_t key_press_repeat_backend_key {};
   static key_press_id_t key_press_repeat_client_kpid {};
   static std::uint8_t key_press_repeat_synthetic_modifiers {};
   static std::mutex key_press_mutex;
@@ -308,8 +304,6 @@ namespace input {
   void clear_key_repeat_tracking() {
     key_press_repeat_id = nullptr;
     key_press_repeat_owner = nullptr;
-    key_press_repeat_key = 0;
-    key_press_repeat_backend_key = 0;
     key_press_repeat_client_kpid = 0;
     key_press_repeat_synthetic_modifiers = 0;
   }
@@ -334,8 +328,6 @@ namespace input {
     }
 
     key_press_repeat_owner = input.get();
-    key_press_repeat_key = host_kpid;
-    key_press_repeat_backend_key = backend_kpid;
     key_press_repeat_client_kpid = client_kpid;
     key_press_repeat_synthetic_modifiers = synthetic_modifiers;
     key_press_repeat_id = task_pool.pushDelayed(
@@ -786,7 +778,6 @@ namespace input {
         --sit->second.active_count;
         if (sit->second.active_count == 0) {
           ++sit->second.pending_release_count;
-          sit->second.host_kpid = hold.host_kpid;
           input->pending_key_releases[client_kpid] = pending_key_release_t {
             hold.host_kpid,
             hold.backend_kpid,
@@ -1815,8 +1806,6 @@ namespace input {
           state_it->second.release_epoch = ++key_release_epoch_counter;
           state_it->second.pending_release_count = 0;
           state_it->second.active_count = 1;
-          state_it->second.host_kpid = host_kpid;
-          state_it->second.backend_kpid = backend_kpid;
           erase_local_backend_pending();
           action = key_press_action_e::RECLAIMED_PENDING;
         } else if (state_active) {
@@ -1828,8 +1817,6 @@ namespace input {
           // retries and take fresh ownership with a new keydown.
           state_it->second.release_epoch = ++key_release_epoch_counter;
           state_it->second.pending_release_count = 0;
-          state_it->second.host_kpid = host_kpid;
-          state_it->second.backend_kpid = backend_kpid;
           superseded_epoch = state_it->second.release_epoch;
           erase_local_backend_pending();
           action = key_press_action_e::RESUMED_AFTER_PENDING;
@@ -1866,7 +1853,6 @@ namespace input {
               if (sit->second.pending_release_count == 0) {
                 sit->second.pending_release_count = 1;
               }
-              sit->second.host_kpid = host_kpid;
               input->pending_key_releases[client_kpid] = pending_key_release_t {
                 host_kpid,
                 backend_kpid,
@@ -1888,14 +1874,10 @@ namespace input {
         if (action == key_press_action_e::RESUMED_AFTER_PENDING) {
           state.active_count = 1;
           state.pending_release_count = 0;
-          state.host_kpid = host_kpid;
-          state.backend_kpid = backend_kpid;
         } else {
           state.release_epoch = ++key_release_epoch_counter;
           state.active_count = 1;
           state.pending_release_count = 0;
-          state.host_kpid = host_kpid;
-          state.backend_kpid = backend_kpid;
         }
       }
 
@@ -1963,7 +1945,6 @@ namespace input {
           --sit->second.active_count;
           if (sit->second.active_count == 0) {
             ++sit->second.pending_release_count;
-            sit->second.host_kpid = released.host_kpid;
             input->pending_key_releases[client_kpid] = pending_key_release_t {
               released.host_kpid,
               released.backend_kpid,
