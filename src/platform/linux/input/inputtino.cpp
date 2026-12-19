@@ -52,9 +52,13 @@ namespace platf {
     return true;
   }
 
-  void button_mouse(input_t &input, int button, bool release) {
+  bool button_mouse(input_t &input, int button, bool release) {
     auto raw = (input_raw_t *) input.get();
+    if (!raw->mouse) {
+      return false;
+    }
     platf::mouse::button(raw, button, release);
+    return true;
   }
 
   void scroll(input_t &input, int high_res_distance) {
@@ -67,9 +71,13 @@ namespace platf {
     platf::mouse::hscroll(raw, high_res_distance);
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto raw = (input_raw_t *) input.get();
+    if (!raw->keyboard) {
+      return false;
+    }
     platf::keyboard::update(raw, modcode, release, flags);
+    return true;
   }
 
   void unicode(input_t &input, char *utf8, int size) {

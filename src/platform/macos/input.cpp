@@ -246,13 +246,13 @@ const KeyCodeMap kKeyCodesMap[] = {
     return temp_map->mac_keycode;
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto key = keysym(modcode);
 
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
 
     if (key < 0) {
-      return;
+      return true;
     }
 
     auto macos_input = ((macos_input_t *) input.get());
@@ -292,6 +292,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     CGEventPost(kCGHIDEventTap, event);
+    return true;
   }
 
   void unicode(input_t &input, char *utf8, int size) {
@@ -411,7 +412,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     return true;
   }
 
-  void button_mouse(input_t &input, const int button, const bool release) {
+  bool button_mouse(input_t &input, const int button, const bool release) {
     CGMouseButton mac_button;
     CGEventType event;
 
@@ -432,7 +433,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         break;
       default:
         BOOST_LOG(warning) << "Unsupported mouse button for MacOS: "sv << button;
-        return;
+        return true;
     }
 
     macos_input->mouse_down[mac_button] = !release;
@@ -448,6 +449,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     macos_input->last_mouse_event[mac_button][release] = now;
+    return true;
   }
 
   void scroll(input_t &input, const int high_res_distance) {

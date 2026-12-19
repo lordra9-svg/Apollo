@@ -807,10 +807,10 @@ namespace platf {
   util::point_t get_mouse_loc(input_t &input);
   bool move_mouse(input_t &input, int deltaX, int deltaY);
   bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
-  void button_mouse(input_t &input, int button, bool release);
+  bool button_mouse(input_t &input, int button, bool release);
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state);
   void unicode(input_t &input, char *utf8, int size);
 

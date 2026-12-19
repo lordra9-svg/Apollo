@@ -560,7 +560,7 @@ namespace platf {
     };
   }
 
-  void button_mouse(input_t &input, int button, bool release) {
+  bool button_mouse(input_t &input, int button, bool release) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -580,7 +580,7 @@ namespace platf {
       mi.mouseData = XBUTTON2;
     }
 
-    send_input(i);
+    return send_input(i);
   }
 
   void scroll(input_t &input, int distance) {
@@ -607,7 +607,7 @@ namespace platf {
     send_input(i);
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     INPUT i {};
     i.type = INPUT_KEYBOARD;
     auto &ki = i.ki;
@@ -659,7 +659,7 @@ namespace platf {
       ki.dwFlags |= KEYEVENTF_KEYUP;
     }
 
-    send_input(i);
+    return send_input(i);
   }
 
   struct client_input_raw_t: public client_input_t {
