@@ -343,7 +343,7 @@ namespace input {
 
   void reconcile_input(std::shared_ptr<input_t> input, bool reconcile_keyboard_mouse) {
     if (reconcile_keyboard_mouse) {
-      task_pool_util::ThreadPool::task_id_t timeout_id = nullptr;
+      thread_pool_util::ThreadPool::task_id_t timeout_id = nullptr;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         timeout_id = input->mouse_left_button_timeout;
