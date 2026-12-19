@@ -31,6 +31,7 @@ namespace platf {
     std::unique_ptr<joypads_t> joypad;
     gamepad_feedback_msg_t last_rumble;
     gamepad_feedback_msg_t last_rgb_led;
+    std::set<std::uint32_t> active_touch_pointers;
   };
 
   struct input_raw_t {

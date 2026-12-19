@@ -207,10 +207,21 @@ namespace platf::gamepad {
     }
     // Only the PS5 controller supports touch input
     if (std::holds_alternative<inputtino::PS5Joypad>(*gamepad->joypad)) {
+      auto &ps5 = std::get<inputtino::PS5Joypad>(*gamepad->joypad);
+      if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+        for (auto pointer_id : gamepad->active_touch_pointers) {
+          ps5.release_finger(pointer_id);
+        }
+        gamepad->active_touch_pointers.clear();
+        return;
+      }
+
       if (touch.pressure > 0.5) {
-        std::get<inputtino::PS5Joypad>(*gamepad->joypad).place_finger(touch.pointerId, touch.x * inputtino::PS5Joypad::touchpad_width, touch.y * inputtino::PS5Joypad::touchpad_height);
+        ps5.place_finger(touch.pointerId, touch.x * inputtino::PS5Joypad::touchpad_width, touch.y * inputtino::PS5Joypad::touchpad_height);
+        gamepad->active_touch_pointers.insert(touch.pointerId);
       } else {
-        std::get<inputtino::PS5Joypad>(*gamepad->joypad).release_finger(touch.pointerId);
+        ps5.release_finger(touch.pointerId);
+        gamepad->active_touch_pointers.erase(touch.pointerId);
       }
     }
   }
