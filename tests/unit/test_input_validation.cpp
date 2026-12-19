@@ -114,11 +114,25 @@ TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
 TEST(PlatformKeyboardIdentityTest, MapsAliasesToBackendKeyIdentity) {
   constexpr uint16_t right_windows = 0x5C;
   constexpr uint16_t apps = 0x5D;
+  const auto right_windows_identity = platf::keyboard_key_identity(right_windows);
+  const auto apps_identity = platf::keyboard_key_identity(apps);
 #ifdef __APPLE__
-  EXPECT_EQ(platf::keyboard_key_identity(right_windows), platf::keyboard_key_identity(apps));
+  ASSERT_TRUE(right_windows_identity.has_value());
+  ASSERT_TRUE(apps_identity.has_value());
+  EXPECT_EQ(*right_windows_identity, *apps_identity);
+  EXPECT_FALSE(platf::keyboard_key_identity(0x13).has_value());
+  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0);
 #else
-  EXPECT_EQ(platf::keyboard_key_identity(right_windows), right_windows);
-  EXPECT_EQ(platf::keyboard_key_identity(apps), apps);
+  ASSERT_TRUE(right_windows_identity.has_value());
+  ASSERT_TRUE(apps_identity.has_value());
+  EXPECT_EQ(*right_windows_identity, right_windows);
+  EXPECT_EQ(*apps_identity, apps);
+  #ifdef _WIN32
+  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0x01);
+  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x00), 0x00);
+  #else
+  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0);
+  #endif
 #endif
 }
 

@@ -110,6 +110,12 @@ namespace input {
     std::uint64_t release_epoch {};
   };
 
+  struct mouse_button_state_t {
+    std::size_t active_count {};
+    std::size_t pending_release_count {};
+    std::uint64_t release_epoch {};
+  };
+
   key_press_id_t make_kpid(uint16_t vk, uint8_t flags) {
     return (key_press_id_t) vk << 8 | flags;
   }
@@ -149,8 +155,10 @@ namespace input {
   static std::mutex key_press_mutex;
   static std::uint64_t key_release_epoch_counter {};
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
+  static std::mutex mouse_press_mutex;
+  static std::uint64_t mouse_release_epoch_counter {};
   // Indexed by Moonlight button id (BUTTON_LEFT = 1 .. BUTTON_X2 = 5); slot 0 is unused.
-  static std::array<std::size_t, BUTTON_X2 + 1> mouse_press {};
+  static std::array<mouse_button_state_t, BUTTON_X2 + 1> mouse_press {};
 
   static platf::input_t platf_input;
   static std::bitset<platf::MAX_GAMEPADS> gamepadMask {};
@@ -255,6 +263,8 @@ namespace input {
     int shortcutFlags;
 
     std::vector<gamepad_t> gamepads;
+    std::array<bool, MAX_GAMEPADS> controller_attached {};
+    std::array<bool, MAX_GAMEPADS> controller_attach_in_flight {};
     std::unique_ptr<platf::client_input_t> client_context;
 
     // Session-owned host input state for scoped release/reconciliation.
@@ -264,11 +274,13 @@ namespace input {
     key_press_id_t pending_key_release_cursor {};
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
     std::array<bool, BUTTON_X2 + 1> pending_button_releases {};
+    std::array<std::uint64_t, BUTTON_X2 + 1> pending_button_release_epochs {};
     bool left_release_pending {};
     std::uint64_t left_release_generation {};
     bool release_retry_scheduled {};
     bool touch_cancel_pending {};
     bool pen_cancel_pending {};
+    bool contact_cancel_retry_scheduled {};
     bool teardown {};
     bool teardown_cleanup_done {};
 
@@ -411,10 +423,16 @@ namespace input {
       // must be followed by a new attach. Repeated active reports for an already
       // allocated slot must not renew recovery work indefinitely, and teardown
       // never reallocates gamepads.
-      if (!input.teardown && (input.gamepads[index].id < 0 || pending.detach)) {
+      const bool needs_attach = pending.detach ||
+        (!input.controller_attached[index] && !input.controller_attach_in_flight[index]);
+      if (!input.teardown && needs_attach) {
         pending.attach = true;
       }
-    } else if (input.gamepads[index].id >= 0 || pending.attach || pending.has_arrival) {
+    } else if (!input.teardown &&
+               (input.controller_attached[index] || input.controller_attach_in_flight[index] ||
+                pending.attach || pending.has_arrival)) {
+      // An inactive report during recovery allocation must force a detach of the
+      // controller once the in-flight attach completes.
       pending.detach = true;
       pending.attach = false;
       pending.has_arrival = false;
@@ -512,6 +530,39 @@ namespace input {
     return update_contact_cancellations(input, touch_pending, pen_pending);
   }
 
+  void process_contact_cancel_retry(std::shared_ptr<input_t> input);
+
+  void schedule_contact_cancel_retry(const std::shared_ptr<input_t> &input) {
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (input->contact_cancel_retry_scheduled || input->teardown || !platf_input.get() ||
+          !(input->touch_cancel_pending || input->pen_cancel_pending)) {
+        return;
+      }
+      input->contact_cancel_retry_scheduled = true;
+    }
+    task_pool.pushDelayed([input]() {
+      process_contact_cancel_retry(input);
+    }, 50ms);
+  }
+
+  void process_contact_cancel_retry(std::shared_ptr<input_t> input) {
+    bool pending = false;
+    bool teardown = false;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->contact_cancel_retry_scheduled = false;
+      pending = input->touch_cancel_pending || input->pen_cancel_pending;
+      teardown = input->teardown;
+    }
+    if (!pending || teardown || !platf_input.get()) {
+      return;
+    }
+    if (!retry_pending_contact_cancellations(input)) {
+      schedule_contact_cancel_retry(input);
+    }
+  }
+
   bool has_pending_releases_locked(const input_t &input) {
     if (!input.pending_key_releases.empty()) {
       return true;
@@ -595,32 +646,59 @@ namespace input {
     }
   }
 
+  void prune_mouse_press_state_locked(std::size_t button) {
+    auto &state = mouse_press[button];
+    if (state.active_count == 0 && state.pending_release_count == 0) {
+      state = mouse_button_state_t {};
+    }
+  }
+
   bool attempt_button_release(const std::shared_ptr<input_t> &input, std::size_t button) {
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (!input->pending_button_releases[button]) {
-        return true;
+    std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+    if (!input->pending_button_releases[button]) {
+      return true;
+    }
+    const auto epoch = input->pending_button_release_epochs[button];
+    auto &state = mouse_press[button];
+    if (state.release_epoch != epoch) {
+      // A newer press superseded this pending cleanup; discard without touching it.
+      input->pending_button_releases[button] = false;
+      prune_mouse_press_state_locked(button);
+      return true;
+    }
+    if (state.active_count > 0) {
+      // Never release a newer active hold through a stale cleanup record.
+      input->pending_button_releases[button] = false;
+      if (state.pending_release_count > 0) {
+        --state.pending_release_count;
       }
-      if (mouse_press[button] == 0) {
-        input->pending_button_releases[button] = false;
-        return true;
-      }
-      if (mouse_press[button] > 1) {
-        --mouse_press[button];
-        input->pending_button_releases[button] = false;
-        return true;
-      }
+      prune_mouse_press_state_locked(button);
+      return true;
+    }
+    if (state.pending_release_count == 0) {
+      input->pending_button_releases[button] = false;
+      prune_mouse_press_state_locked(button);
+      return true;
     }
 
     const bool delivered = platf_input.get() && platf::button_mouse(platf_input, static_cast<int>(button), true);
-    if (delivered) {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (mouse_press[button] > 0) {
-        --mouse_press[button];
+    if (!delivered) {
+      if (state.release_epoch == epoch && state.pending_release_count == 0) {
+        state.pending_release_count = 1;
+      }
+      return false;
+    }
+
+    if (state.release_epoch == epoch) {
+      if (state.pending_release_count > 0) {
+        --state.pending_release_count;
       }
       input->pending_button_releases[button] = false;
+      prune_mouse_press_state_locked(button);
+    } else {
+      input->pending_button_releases[button] = false;
     }
-    return delivered;
+    return true;
   }
 
   void process_release_retry(std::shared_ptr<input_t> input);
@@ -744,11 +822,19 @@ namespace input {
     const bool completed_left_release = complete_delayed_left_release(input);
     std::array<bool, BUTTON_X2 + 1> pending {};
     {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
       for (std::size_t x = 0; x < input->held_buttons.size(); ++x) {
         if (input->held_buttons[x]) {
           input->held_buttons[x] = false;
-          input->pending_button_releases[x] = true;
+          auto &state = mouse_press[x];
+          if (state.active_count > 0) {
+            --state.active_count;
+            if (state.active_count == 0) {
+              ++state.pending_release_count;
+              input->pending_button_releases[x] = true;
+              input->pending_button_release_epochs[x] = state.release_epoch;
+            }
+          }
         }
       }
       pending = input->pending_button_releases;
@@ -827,13 +913,18 @@ namespace input {
       cancel_back_timeout(gamepad);
 
       if ((meta.detach || teardown) && gamepad.id >= 0) {
-        cancel_gamepad_touch(gamepad.id, index);
-        if (platf_input.get()) {
-          free_gamepad(platf_input, gamepad.id);
-        } else {
-          free_id(gamepadMask, gamepad.id);
+        const int id = gamepad.id;
+        {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          gamepad.id = -1;
+          input->controller_attached[index] = false;
         }
-        gamepad.id = -1;
+        cancel_gamepad_touch(id, index);
+        if (platf_input.get()) {
+          free_gamepad(platf_input, id);
+        } else {
+          free_id(gamepadMask, id);
+        }
       }
 
       if (!teardown && config::input.controller && gamepad.id < 0 && (meta.has_arrival || meta.attach) && platf_input.get()) {
@@ -844,26 +935,38 @@ namespace input {
           {
             std::lock_guard<std::mutex> lg(input->input_queue_lock);
             allow_alloc = !input->teardown;
+            if (allow_alloc) {
+              input->controller_attach_in_flight[index] = true;
+            }
           }
           if (!allow_alloc) {
             free_id(gamepadMask, id);
           } else if (platf::alloc_gamepad(platf_input, {id, static_cast<std::uint8_t>(index)}, arrival, input->feedback_queue)) {
-            free_id(gamepadMask, id);
-          } else {
-            bool teardown_after_alloc = false;
             {
               std::lock_guard<std::mutex> lg(input->input_queue_lock);
-              teardown_after_alloc = input->teardown;
+              input->controller_attach_in_flight[index] = false;
             }
-            if (teardown_after_alloc) {
+            free_id(gamepadMask, id);
+          } else {
+            bool abort_alloc = false;
+            {
+              std::lock_guard<std::mutex> lg(input->input_queue_lock);
+              input->controller_attach_in_flight[index] = false;
+              abort_alloc = input->teardown || input->pending_controller[index].detach;
+              if (abort_alloc) {
+                gamepad.id = -1;
+                input->controller_attached[index] = false;
+              } else {
+                gamepad.id = id;
+                input->controller_attached[index] = true;
+              }
+            }
+            if (abort_alloc) {
               if (platf_input.get()) {
                 free_gamepad(platf_input, id);
               } else {
                 free_id(gamepadMask, id);
               }
-              gamepad.id = -1;
-            } else {
-              gamepad.id = id;
             }
           }
         }
@@ -934,8 +1037,8 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         bool any_attached = false;
-        for (const auto &gamepad : input->gamepads) {
-          if (gamepad.id >= 0) {
+        for (const bool attached : input->controller_attached) {
+          if (attached) {
             any_attached = true;
             break;
           }
@@ -955,6 +1058,23 @@ namespace input {
       }
       if (pass + 1 >= RECONCILE_LIFECYCLE_PASS_LIMIT) {
         if (contact_pending) {
+          bool lifecycle_pending = false;
+          bool teardown = false;
+          {
+            std::lock_guard<std::mutex> lg(input->input_queue_lock);
+            lifecycle_pending = has_pending_controller_lifecycle_locked(*input);
+            teardown = input->teardown;
+          }
+          if (!teardown && !lifecycle_pending) {
+            {
+              std::lock_guard<std::mutex> lg(input->input_queue_lock);
+              input->shortcutFlags = 0;
+              input->reconcile_pending = false;
+              input->reconcile_task_pending = false;
+            }
+            schedule_contact_cancel_retry(input);
+            return;
+          }
           task_pool.pushDelayed([input]() {
             reconcile_task_run(input, false);
           }, 50ms);
@@ -1416,47 +1536,52 @@ namespace input {
 
     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
     auto button = util::endian::big(packet->button);
-    if (!(button > 0 && button < mouse_press.size())) {
-      platf::button_mouse(platf_input, button, release);
+    if (button < BUTTON_LEFT || button > BUTTON_X2) {
+      BOOST_LOG(warning) << "Ignoring invalid mouse button ["sv << button << ']';
       return;
     }
 
     if (release) {
-      if (!input->held_buttons[button]) {
-        return;
-      }
-      input->held_buttons[button] = false;
-      if (mouse_press[button] == 0) {
-        return;
-      }
+      bool attempt_release = false;
+      bool delayed_left = false;
       {
-        std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        input->pending_button_releases[button] = true;
-      }
+        std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+        if (!input->held_buttons[button]) {
+          return;
+        }
+        input->held_buttons[button] = false;
 
-      /**
-       * When Moonlight sends mouse input through absolute coordinates,
-       * it's possible that BUTTON_RIGHT is pressed down immediately after releasing BUTTON_LEFT.
-       * As a result, Sunshine will left-click on hyperlinks in the browser before right-clicking
-       *
-       * This can be solved by delaying BUTTON_LEFT, however, any delay on input is undesirable during gaming
-       * As a compromise, Sunshine will only put delays on BUTTON_LEFT when
-       * absolute mouse coordinates have been sent.
-       *
-       * Try to make sure BUTTON_RIGHT gets called before BUTTON_LEFT is released.
-       *
-       * input->mouse_left_button_timeout can only be nullptr
-       * when the last mouse coordinates were absolute
-       */
-      if (button == BUTTON_LEFT) {
-        bool delayed = false;
-        {
-          std::lock_guard<std::mutex> lg(input->input_queue_lock);
-          if (mouse_press[BUTTON_LEFT] == 1) {
+        auto &state = mouse_press[button];
+        if (state.active_count == 0) {
+          return;
+        }
+        --state.active_count;
+        if (state.active_count == 0) {
+          ++state.pending_release_count;
+          input->pending_button_releases[button] = true;
+          input->pending_button_release_epochs[button] = state.release_epoch;
+          attempt_release = true;
+
+          /**
+           * When Moonlight sends mouse input through absolute coordinates,
+           * it's possible that BUTTON_RIGHT is pressed down immediately after releasing BUTTON_LEFT.
+           * As a result, Sunshine will left-click on hyperlinks in the browser before right-clicking
+           *
+           * This can be solved by delaying BUTTON_LEFT, however, any delay on input is undesirable during gaming
+           * As a compromise, Sunshine will only put delays on BUTTON_LEFT when
+           * absolute mouse coordinates have been sent.
+           *
+           * Try to make sure BUTTON_RIGHT gets called before BUTTON_LEFT is released.
+           *
+           * input->mouse_left_button_timeout can only be nullptr
+           * when the last mouse coordinates were absolute
+           */
+          if (button == BUTTON_LEFT) {
             if (!input->mouse_left_button_timeout) {
               const auto generation = ++input->left_release_generation;
               input->left_release_pending = true;
-              delayed = true;
+              delayed_left = true;
+              attempt_release = false;
               input->mouse_left_button_timeout = task_pool.pushDelayed([input, generation]() {
                 complete_delayed_left_release(input, generation);
               }, 10ms).task_id;
@@ -1470,80 +1595,125 @@ namespace input {
             }
           }
         }
-        if (delayed) {
-          return;
-        }
       }
-
-      if (!attempt_button_release(input, button)) {
+      if (!delayed_left && attempt_release && !attempt_button_release(input, button)) {
         schedule_release_retry(input);
       }
       return;
     }
 
-    if (input->held_buttons[button]) {
-      return;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (input->held_buttons[button]) {
+        return;
+      }
     }
 
     if (button == BUTTON_LEFT) {
-      bool had_intentional_delay = false;
-      bool reclaim_only = false;
+      bool handle_delayed_left = false;
+      std::uint64_t delayed_epoch = 0;
       {
-        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
         if (input->left_release_pending && input->pending_button_releases[BUTTON_LEFT]) {
-          had_intentional_delay = true;
+          auto &state = mouse_press[BUTTON_LEFT];
+          const auto local_epoch = input->pending_button_release_epochs[BUTTON_LEFT];
+          if (state.active_count == 0 && state.pending_release_count > 0 && state.release_epoch == local_epoch) {
+            handle_delayed_left = true;
+            delayed_epoch = local_epoch;
+          }
           input->left_release_pending = false;
           ++input->left_release_generation;
           if (input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
             input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
           }
-          if (mouse_press[BUTTON_LEFT] > 1) {
-            input->pending_button_releases[BUTTON_LEFT] = false;
-            input->held_buttons[BUTTON_LEFT] = true;
-            reclaim_only = true;
-          }
         }
       }
-      if (reclaim_only) {
-        return;
-      }
-      if (had_intentional_delay) {
+      if (handle_delayed_left) {
         if (!attempt_button_release(input, BUTTON_LEFT)) {
-          std::lock_guard<std::mutex> lg(input->input_queue_lock);
-          input->pending_button_releases[BUTTON_LEFT] = false;
-          input->held_buttons[BUTTON_LEFT] = true;
+          // The delayed up failed; reclaim the retained ownership without a duplicate down.
+          {
+            std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+            auto &state = mouse_press[BUTTON_LEFT];
+            if (state.release_epoch == delayed_epoch && state.active_count == 0) {
+              state.release_epoch = ++mouse_release_epoch_counter;
+              state.pending_release_count = 0;
+              state.active_count = 1;
+              input->pending_button_releases[BUTTON_LEFT] = false;
+              input->held_buttons[BUTTON_LEFT] = true;
+            }
+          }
           return;
         }
       }
     }
 
-    bool superseded_pending_release = false;
+    enum class mouse_press_action_e {
+      RECLAIMED_PENDING,
+      SHARED_ACTIVE,
+      RESUMED_AFTER_PENDING,
+      FRESH_DOWN,
+    };
+    auto action = mouse_press_action_e::FRESH_DOWN;
+    std::uint64_t superseded_epoch = 0;
+
     {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (input->pending_button_releases[button]) {
+      std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+      const bool has_local_pending = input->pending_button_releases[button];
+      const auto local_epoch = input->pending_button_release_epochs[button];
+      auto &state = mouse_press[button];
+      const bool state_active = state.active_count > 0;
+      const bool state_pending = state.pending_release_count > 0;
+
+      if (has_local_pending && state_pending && state.active_count == 0 && state.release_epoch == local_epoch) {
+        // Reclaiming this session's own pending release keeps the backend button down.
+        state.release_epoch = ++mouse_release_epoch_counter;
+        state.pending_release_count = 0;
+        state.active_count = 1;
         input->pending_button_releases[button] = false;
-        if (button == BUTTON_LEFT && input->left_release_pending) {
-          input->left_release_pending = false;
-          ++input->left_release_generation;
-          if (input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
-            input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
-          }
-        }
-        superseded_pending_release = true;
+        action = mouse_press_action_e::RECLAIMED_PENDING;
+      } else if (state_active) {
+        input->pending_button_releases[button] = false;
+        ++state.active_count;
+        action = mouse_press_action_e::SHARED_ACTIVE;
+      } else if (state_pending) {
+        // Only pending-release cleanup owners exist. Invalidate their retries and
+        // take ownership with a fresh host button-down.
+        state.release_epoch = ++mouse_release_epoch_counter;
+        state.pending_release_count = 0;
+        superseded_epoch = state.release_epoch;
+        input->pending_button_releases[button] = false;
+        action = mouse_press_action_e::RESUMED_AFTER_PENDING;
+      } else {
+        input->pending_button_releases[button] = false;
+        action = mouse_press_action_e::FRESH_DOWN;
       }
     }
-    if (superseded_pending_release) {
-      // Reclaim the retained host ownership without sending a duplicate key-down.
+
+    if (action == mouse_press_action_e::RECLAIMED_PENDING ||
+        action == mouse_press_action_e::SHARED_ACTIVE) {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->held_buttons[button] = true;
       return;
     }
 
-    if (mouse_press[button] > 0) {
-      // Another session already holds this button; share ownership without resending.
-      input->held_buttons[button] = true;
-      ++mouse_press[button];
-      return;
-    }
+    auto restore_superseded_pending = [&]() {
+      bool attempt_release = false;
+      {
+        std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+        auto &state = mouse_press[button];
+        if (state.release_epoch == superseded_epoch && state.active_count == 0) {
+          if (state.pending_release_count == 0) {
+            state.pending_release_count = 1;
+          }
+          input->pending_button_releases[button] = true;
+          input->pending_button_release_epochs[button] = state.release_epoch;
+          attempt_release = true;
+        }
+      }
+      if (attempt_release && !attempt_button_release(input, button)) {
+        schedule_release_retry(input);
+      }
+    };
 
     if (button == BUTTON_RIGHT) {
       bool left_delay_pending = false;
@@ -1554,17 +1724,29 @@ namespace input {
       if (left_delay_pending) {
         const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false);
         if (!down_ok) {
+          if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
+            restore_superseded_pending();
+          }
           return;
         }
         const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
         if (!up_ok) {
           {
-            std::lock_guard<std::mutex> lg(input->input_queue_lock);
+            std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+            auto &state = mouse_press[BUTTON_RIGHT];
+            if (action != mouse_press_action_e::RESUMED_AFTER_PENDING ||
+                state.release_epoch != superseded_epoch || state.active_count != 0) {
+              state.release_epoch = ++mouse_release_epoch_counter;
+            }
+            state.active_count = 0;
+            state.pending_release_count = 1;
             input->pending_button_releases[BUTTON_RIGHT] = true;
+            input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
           }
-          input->held_buttons[BUTTON_RIGHT] = false;
-          mouse_press[BUTTON_RIGHT] = 1;
           schedule_release_retry(input);
+        } else {
+          std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+          prune_mouse_press_state_locked(BUTTON_RIGHT);
         }
         return;
       }
@@ -1572,10 +1754,24 @@ namespace input {
 
     const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, button, false);
     if (!down_ok) {
+      if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
+        restore_superseded_pending();
+      }
       return;
     }
-    input->held_buttons[button] = true;
-    mouse_press[button] = 1;
+
+    {
+      std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+      auto &state = mouse_press[button];
+      if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
+        state.release_epoch = superseded_epoch;
+      } else {
+        state.release_epoch = ++mouse_release_epoch_counter;
+      }
+      state.active_count = 1;
+      state.pending_release_count = 0;
+      input->held_buttons[button] = true;
+    }
   }
 
   short map_keycode(short keycode) {
@@ -1729,7 +1925,11 @@ namespace input {
     const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
     const auto host_kpid = make_kpid(host_key, packet->flags);
     const auto backend_key = platf::keyboard_key_identity(host_key);
-    const auto backend_kpid = make_kpid(backend_key, packet->flags);
+    if (!backend_key) {
+      return;
+    }
+    const auto ownership_flags = platf::keyboard_ownership_flags(host_key, packet->flags);
+    const auto backend_kpid = make_kpid(*backend_key, ownership_flags);
 
     // Set synthetic modifier flags if the keyboard packet is requesting modifier
     // keys that are not current pressed.
@@ -2056,7 +2256,11 @@ namespace input {
       return;
     }
 
-    input->gamepads[packet->controllerNumber].id = id;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->gamepads[packet->controllerNumber].id = id;
+      input->controller_attached[packet->controllerNumber] = true;
+    }
   }
 
   /**
@@ -2282,12 +2486,21 @@ namespace input {
         return;
       }
 
-      gamepad.id = id;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        gamepad.id = id;
+        input->controller_attached[packet->controllerNumber] = true;
+      }
     } else if (!(packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id >= 0) {
       // If this is the final event for a gamepad being removed, free the gamepad and return.
+      const int id = gamepad.id;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        gamepad.id = -1;
+        input->controller_attached[packet->controllerNumber] = false;
+      }
       cancel_back_timeout(gamepad);
-      free_gamepad(platf_input, gamepad.id);
-      gamepad.id = -1;
+      free_gamepad(platf_input, id);
       return;
     }
 
@@ -2950,6 +3163,16 @@ namespace input {
     const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(input_data.data());
     const auto incoming_magic = util::endian::little(header->magic);
 
+    if (incoming_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ||
+        incoming_magic == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5) {
+      const auto *mouse_button = reinterpret_cast<const NV_MOUSE_BUTTON_PACKET *>(input_data.data());
+      const auto button = util::endian::big(mouse_button->button);
+      if (button < BUTTON_LEFT || button > BUTTON_X2) {
+        BOOST_LOG(warning) << "Dropping input packet with invalid mouse button ["sv << button << ']';
+        return;
+      }
+    }
+
     // Filter disabled input before admission so ignored packets cannot trigger
     // queue overflow recovery or reconciliation.
     switch (incoming_magic) {
@@ -3035,6 +3258,19 @@ namespace input {
           // Unknown input event
           return;
       }
+    }
+
+    bool drop_pending_contact_domain = false;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (incoming_magic == SS_TOUCH_MAGIC) {
+        drop_pending_contact_domain = input->touch_cancel_pending;
+      } else if (incoming_magic == SS_PEN_MAGIC) {
+        drop_pending_contact_domain = input->pen_cancel_pending;
+      }
+    }
+    if (drop_pending_contact_domain) {
+      return;
     }
 
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
@@ -3127,8 +3363,10 @@ namespace input {
           rejected = true;
           if (incoming_motion) {
             mark_pointer_motion_dropped();
-          } else if (incoming_magic == SS_CONTROLLER_BATTERY_MAGIC) {
-            // Standalone controller battery reports are safe to drop when the queue
+          } else if (incoming_magic == SS_CONTROLLER_BATTERY_MAGIC ||
+                     incoming_magic == SCROLL_MAGIC_GEN5 ||
+                     incoming_magic == SS_HSCROLL_MAGIC) {
+            // Standalone battery and scroll events are safe to drop when the queue
             // is full; they must not clear queued input or trigger reconciliation.
           } else {
             // A non-motion state transition was dropped. Preserve lifecycle state,

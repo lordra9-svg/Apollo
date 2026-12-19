@@ -607,8 +607,13 @@ namespace platf {
     send_input(i);
   }
 
-  uint16_t keyboard_key_identity(uint16_t modcode) {
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode) {
     return modcode;
+  }
+
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
+    (void) modcode;
+    return flags & SS_KBE_FLAG_NON_NORMALIZED;
   }
 
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
@@ -979,13 +984,23 @@ namespace platf {
       return cancel_all_active_touches(raw);
     }
 
+    // Preserve the last successfully submitted touch state in case this update
+    // cannot be injected and cancellation later needs the accepted contacts.
+    POINTER_TYPE_INFO previousTouchInfo[ARRAYSIZE(raw->touchInfo)];
+    std::memcpy(previousTouchInfo, raw->touchInfo, sizeof(previousTouchInfo));
+    UINT32 previousActiveTouchSlots = raw->activeTouchSlots;
+
     // Find or allocate an entry for this touch pointer ID
     auto pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
       if (!cancel_all_active_touches(raw)) {
+        std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
+        raw->activeTouchSlots = previousActiveTouchSlots;
         return false;
       }
+      std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
+      previousActiveTouchSlots = 0;
       pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
       if (!pointer) {
         return false;
@@ -1066,6 +1081,8 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
+      std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
+      raw->activeTouchSlots = previousActiveTouchSlots;
       return false;
     }
 
@@ -1119,6 +1136,12 @@ namespace platf {
     }
 
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    if (cancel_all &&
+        raw->penInfo.penInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE &&
+        (raw->penInfo.penInfo.penFlags & PEN_FLAG_BARREL) == 0) {
+      // Pen is already idle; no cancellation injection is needed.
+      return true;
+    }
     const auto previous_pen_info = raw->penInfo;
 
     raw->penInfo.type = PT_PEN;
@@ -1189,10 +1212,8 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
-      if (cancel_all) {
-        // Retain the active pen state so cancellation can be retried.
-        raw->penInfo = previous_pen_info;
-      }
+      // Retain the last accepted pen state so later updates/cancellation are correct.
+      raw->penInfo = previous_pen_info;
       return false;
     }
 

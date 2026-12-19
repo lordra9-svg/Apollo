@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 // lib includes
@@ -818,9 +819,19 @@ namespace platf {
    *          and Apps both mapping to kVK_RightCommand) must return the same identity.
    *          Windows and Linux use the VKEY itself.
    * @param modcode VKEY passed to keyboard_update().
-   * @return Backend key identity.
+   * @return Backend key identity, or nullopt when the key cannot be mapped by the backend.
    */
-  uint16_t keyboard_key_identity(uint16_t modcode);
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode);
+
+  /**
+   * @brief Return the packet flags that distinguish backend key events for ownership.
+   * @details macOS/Linux ignore normalization flags because they do not change the
+   *          backend key event; Windows preserves flags that affect key injection.
+   * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags.
+   * @return Ownership-relevant flags only.
+   */
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags);
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state);
   void unicode(input_t &input, char *utf8, int size);
 

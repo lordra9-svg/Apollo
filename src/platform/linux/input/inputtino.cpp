@@ -80,8 +80,14 @@ namespace platf {
     return true;
   }
 
-  uint16_t keyboard_key_identity(uint16_t modcode) {
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode) {
     return modcode;
+  }
+
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
+    (void) modcode;
+    (void) flags;
+    return 0;
   }
 
   void unicode(input_t &input, char *utf8, int size) {

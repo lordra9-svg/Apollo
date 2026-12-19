@@ -1435,6 +1435,15 @@ namespace nvhttp {
       tree.put("root.gamesession", 0);
     }
 
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+      tree.put("root.gamesession", 0);
+
+      return;
+    }
+
     host_audio = requested_host_audio;
 
     tree.put("root.<xmlattr>.status_code", 200);
@@ -1448,8 +1457,6 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
@@ -1552,6 +1559,14 @@ namespace nvhttp {
       return;
     }
 
+    if (!rtsp_stream::launch_session_raise(launch_session)) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+
+      return;
+    }
+
     host_audio = requested_host_audio;
 
     tree.put("root.<xmlattr>.status_code", 200);
@@ -1565,8 +1580,6 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     system_tray::update_tray_client_connected(named_cert_p->name);
