@@ -695,9 +695,14 @@ namespace input {
     for (std::size_t index = 0; index < input->gamepads.size(); ++index) {
       auto &gamepad = input->gamepads[index];
       const auto &meta = pending[index];
+      bool teardown = false;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        teardown = input->teardown;
+      }
       cancel_back_timeout(gamepad);
 
-      if (meta.detach && gamepad.id >= 0) {
+      if ((meta.detach || teardown) && gamepad.id >= 0) {
         cancel_gamepad_touch(gamepad.id, index);
         if (platf_input.get()) {
           free_gamepad(platf_input, gamepad.id);
@@ -707,25 +712,32 @@ namespace input {
         gamepad.id = -1;
       }
 
-      if (config::input.controller && gamepad.id < 0 && (meta.has_arrival || meta.attach) && platf_input.get()) {
-        bool teardown = false;
-        {
-          std::lock_guard<std::mutex> lg(input->input_queue_lock);
-          teardown = input->teardown;
-        }
-        if (!teardown) {
-          auto id = alloc_id(gamepadMask);
-          if (id >= 0) {
-            const auto arrival = meta.has_arrival ? meta.arrival : platf::gamepad_arrival_t {};
-            bool allow_alloc = false;
+      if (!teardown && config::input.controller && gamepad.id < 0 && (meta.has_arrival || meta.attach) && platf_input.get()) {
+        auto id = alloc_id(gamepadMask);
+        if (id >= 0) {
+          const auto arrival = meta.has_arrival ? meta.arrival : platf::gamepad_arrival_t {};
+          bool allow_alloc = false;
+          {
+            std::lock_guard<std::mutex> lg(input->input_queue_lock);
+            allow_alloc = !input->teardown;
+          }
+          if (!allow_alloc) {
+            free_id(gamepadMask, id);
+          } else if (platf::alloc_gamepad(platf_input, {id, static_cast<std::uint8_t>(index)}, arrival, input->feedback_queue)) {
+            free_id(gamepadMask, id);
+          } else {
+            bool teardown_after_alloc = false;
             {
               std::lock_guard<std::mutex> lg(input->input_queue_lock);
-              allow_alloc = !input->teardown;
+              teardown_after_alloc = input->teardown;
             }
-            if (!allow_alloc) {
-              free_id(gamepadMask, id);
-            } else if (platf::alloc_gamepad(platf_input, {id, static_cast<std::uint8_t>(index)}, arrival, input->feedback_queue)) {
-              free_id(gamepadMask, id);
+            if (teardown_after_alloc) {
+              if (platf_input.get()) {
+                free_gamepad(platf_input, id);
+              } else {
+                free_id(gamepadMask, id);
+              }
+              gamepad.id = -1;
             } else {
               gamepad.id = id;
             }
@@ -763,7 +775,14 @@ namespace input {
       bool done = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        if (!has_pending_controller_lifecycle_locked(*input)) {
+        bool any_attached = false;
+        for (const auto &gamepad : input->gamepads) {
+          if (gamepad.id >= 0) {
+            any_attached = true;
+            break;
+          }
+        }
+        if (!has_pending_controller_lifecycle_locked(*input) && !(input->teardown && any_attached)) {
           input->shortcutFlags = 0;
           input->reconcile_pending = false;
           input->reconcile_task_pending = false;
@@ -1436,6 +1455,25 @@ namespace input {
     }
   }
 
+  inline int shortcut_flag_for_key(uint16_t keyCode) {
+    switch (keyCode) {
+      case VKEY_SHIFT:
+      case VKEY_LSHIFT:
+      case VKEY_RSHIFT:
+        return input_t::SHIFT;
+      case VKEY_CONTROL:
+      case VKEY_LCONTROL:
+      case VKEY_RCONTROL:
+        return input_t::CTRL;
+      case VKEY_MENU:
+      case VKEY_LMENU:
+      case VKEY_RMENU:
+        return input_t::ALT;
+      default:
+        return 0;
+    }
+  }
+
   bool is_modifier(uint16_t keyCode) {
     switch (keyCode) {
       case VKEY_SHIFT:
@@ -1532,6 +1570,11 @@ namespace input {
         return;
       }
 
+      // A shortcut combo consumes the key before any shared or reclaimed hold is recorded.
+      if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(static_cast<short>(keyCode)) > 0) {
+        return;
+      }
+
       bool superseded_pending_release = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -1564,12 +1607,6 @@ namespace input {
         return;
       }
 
-      // A new key has been pressed down, we need to check for key combo's
-      // If a key-combo has been pressed down, don't pass it through
-      if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(static_cast<short>(keyCode)) > 0) {
-        return;
-      }
-
       if (!send_key_and_modifiers(host_key, false, packet->flags, synthetic_modifiers)) {
         return;
       }
@@ -1588,6 +1625,18 @@ namespace input {
 
       const auto released_host_kpid = held_it->second;
       input->held_keys.erase(held_it);
+
+      const auto released_host_key = vk_from_kpid(released_host_kpid);
+      const int released_shortcut_flag = shortcut_flag_for_key(released_host_key);
+      bool another_same_modifier_held = false;
+      if (released_shortcut_flag != 0) {
+        for (const auto &[other_client_kpid, other_host_kpid] : input->held_keys) {
+          if (shortcut_flag_for_key(vk_from_kpid(other_host_kpid)) == released_shortcut_flag) {
+            another_same_modifier_held = true;
+            break;
+          }
+        }
+      }
 
       key_press_id_t alias_client_kpid = 0;
       bool has_alias_hold = false;
@@ -1619,7 +1668,9 @@ namespace input {
       if (!attempt_key_release(input, client_kpid, released_host_kpid)) {
         schedule_release_retry(input);
       }
-      update_shortcutFlags(&input->shortcutFlags, vk_from_kpid(released_host_kpid), true);
+      if (!another_same_modifier_held) {
+        update_shortcutFlags(&input->shortcutFlags, released_host_key, true);
+      }
     }
   }
 
@@ -2606,13 +2657,49 @@ namespace input {
       return;
     }
 
+    const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(input_data.data());
+    const auto incoming_magic = util::endian::little(header->magic);
+
+    // Filter disabled input before admission so ignored packets cannot trigger
+    // queue overflow recovery or reconciliation.
+    switch (incoming_magic) {
+      case MULTI_CONTROLLER_MAGIC_GEN5:
+      case SS_CONTROLLER_ARRIVAL_MAGIC:
+      case SS_CONTROLLER_TOUCH_MAGIC:
+      case SS_CONTROLLER_MOTION_MAGIC:
+      case SS_CONTROLLER_BATTERY_MAGIC:
+        if (!config::input.controller) {
+          return;
+        }
+        break;
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC:
+      case UTF8_TEXT_EVENT_MAGIC:
+        if (!config::input.keyboard) {
+          return;
+        }
+        break;
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+      case MOUSE_MOVE_ABS_MAGIC:
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+      case SCROLL_MAGIC_GEN5:
+      case SS_HSCROLL_MAGIC:
+      case SS_TOUCH_MAGIC:
+      case SS_PEN_MAGIC:
+        if (!config::input.mouse) {
+          return;
+        }
+        break;
+      default:
+        return;
+    }
+
     // Have some input permission
     // Otherwise have all input permission
     if ((permission & crypto::PERM::_all_inputs) != crypto::PERM::_all_inputs) {
-      PNV_INPUT_HEADER payload = (PNV_INPUT_HEADER)input_data.data();
-
       // Check permission
-      switch (util::endian::little(payload->magic)) {
+      switch (incoming_magic) {
         case MULTI_CONTROLLER_MAGIC_GEN5:
         case SS_CONTROLLER_ARRIVAL_MAGIC:
         case SS_CONTROLLER_TOUCH_MAGIC:
@@ -2660,7 +2747,6 @@ namespace input {
       }
     }
 
-    const auto incoming_magic = util::endian::little(reinterpret_cast<PNV_INPUT_HEADER>(input_data.data())->magic);
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
     const bool incoming_pointer_motion = is_pointer_motion(incoming_magic);
     const bool incoming_motion = incoming_pointer_motion || incoming_replaceable_motion;

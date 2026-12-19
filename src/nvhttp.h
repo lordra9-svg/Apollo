@@ -82,9 +82,12 @@ namespace nvhttp {
   bool parse_rikey(const std::string &rikey, crypto::aes_t &key);
 
   /**
-   * @brief Parse a client's launch/resume rikeyid parameter as a base-10 uint32.
-   * @param rikeyid Decimal string.
-   * @param value Output value populated only on success.
+   * @brief Parse a client's launch/resume rikeyid parameter as a base-10 integer.
+   * @details Accepts signed 32-bit values in [-2147483648, -1] and unsigned
+   *          uint32 values in [0, 4294967295], converting signed negatives via
+   *          two's complement to the uint32 initialization-vector value.
+   * @param rikeyid Decimal string, optionally with a leading '-' for negatives.
+   * @param value Output uint32 value populated only on success.
    * @return True if rikeyid was valid.
    */
   bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value);

@@ -252,7 +252,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
 
     if (key < 0) {
-      return true;
+      return false;
     }
 
     auto macos_input = ((macos_input_t *) input.get());
@@ -433,7 +433,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         break;
       default:
         BOOST_LOG(warning) << "Unsupported mouse button for MacOS: "sv << button;
-        return true;
+        return false;
     }
 
     macos_input->mouse_down[mac_button] = !release;
