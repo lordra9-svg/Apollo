@@ -607,6 +607,10 @@ namespace platf {
     send_input(i);
   }
 
+  uint16_t keyboard_key_identity(uint16_t modcode) {
+    return modcode;
+  }
+
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     INPUT i {};
     i.type = INPUT_KEYBOARD;
@@ -894,8 +898,9 @@ namespace platf {
   /**
    * @brief Cancels all active touches.
    * @param raw The raw client-specific input context.
+   * @return True if there were no active touches or cancellation was injected successfully.
    */
-  void cancel_all_active_touches(client_input_raw_t *raw) {
+  bool cancel_all_active_touches(client_input_raw_t *raw) {
     // Cancel touch repeat callbacks
     if (raw->touchRepeatTask) {
       task_pool.cancel(raw->touchRepeatTask);
@@ -905,21 +910,26 @@ namespace platf {
     // Compact touches to update activeTouchSlots
     perform_touch_compaction(raw);
 
-    // If we have active slots, cancel them all
+    // If we have active slots, cancel them all without mutating the saved state
+    // so a failed injection can be retried using the original active touches.
     if (raw->activeTouchSlots > 0) {
+      POINTER_TYPE_INFO cancelInfo[ARRAYSIZE(raw->touchInfo)] {};
       for (UINT32 i = 0; i < raw->activeTouchSlots; i++) {
-        populate_common_pointer_info(raw->touchInfo[i].touchInfo.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
-        raw->touchInfo[i].touchInfo.touchMask = TOUCH_MASK_NONE;
+        cancelInfo[i] = raw->touchInfo[i];
+        populate_common_pointer_info(cancelInfo[i].touchInfo.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
+        cancelInfo[i].touchInfo.touchMask = TOUCH_MASK_NONE;
       }
-      if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+      if (!inject_synthetic_pointer_input(raw->global, raw->touch, cancelInfo, raw->activeTouchSlots)) {
         auto err = GetLastError();
         BOOST_LOG(warning) << "Failed to cancel all virtual touch input: "sv << err;
+        return false;
       }
     }
 
-    // Zero all touch state
+    // Zero all touch state only after cancellation succeeds
     std::memset(raw->touchInfo, 0, sizeof(raw->touchInfo));
     raw->activeTouchSlots = 0;
+    return true;
   }
 
   // These are edge-triggered pointer state flags that should always be cleared next frame
@@ -931,15 +941,15 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
    */
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
     auto raw = (client_input_raw_t *) input;
 
-    // Bail if we're not running on an OS that supports virtual touch input
+    // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
         !raw->global->fnInjectSyntheticPointerInput ||
         !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Touch input requires Windows 10 1809 or later"sv;
-      return;
+      return true;
     }
 
     // If there's not already a virtual touch device, create one now
@@ -950,11 +960,11 @@ namespace platf {
         if (!raw->touch) {
           auto err = GetLastError();
           BOOST_LOG(warning) << "Failed to create virtual touch device: "sv << err;
-          return;
+          return false;
         }
       } else {
         // No need to cancel anything if we had no touch input device
-        return;
+        return true;
       }
     }
 
@@ -966,16 +976,20 @@ namespace platf {
 
     // If this is a special request to cancel all touches, do that and return
     if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      cancel_all_active_touches(raw);
-      return;
+      return cancel_all_active_touches(raw);
     }
 
     // Find or allocate an entry for this touch pointer ID
     auto pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
-      cancel_all_active_touches(raw);
+      if (!cancel_all_active_touches(raw)) {
+        return false;
+      }
       pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
+      if (!pointer) {
+        return false;
+      }
     }
 
     pointer->type = PT_TOUCH;
@@ -1052,7 +1066,7 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
-      return;
+      return false;
     }
 
     // Clear pointer flags that should only remain set for one frame
@@ -1062,6 +1076,7 @@ namespace platf {
     if (raw->activeTouchSlots > 1 || touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
       raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
     }
+    return true;
   }
 
   /**
@@ -1070,15 +1085,15 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
     auto raw = (client_input_raw_t *) input;
 
-    // Bail if we're not running on an OS that supports virtual pen input
+    // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
         !raw->global->fnInjectSyntheticPointerInput ||
         !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
-      return;
+      return true;
     }
 
     // If there's not already a virtual pen device, create one now
@@ -1089,11 +1104,11 @@ namespace platf {
         if (!raw->pen) {
           auto err = GetLastError();
           BOOST_LOG(warning) << "Failed to create virtual pen device: "sv << err;
-          return;
+          return false;
         }
       } else {
         // No need to cancel anything if we had no pen input device
-        return;
+        return true;
       }
     }
 
@@ -1102,6 +1117,9 @@ namespace platf {
       task_pool.cancel(raw->penRepeatTask);
       raw->penRepeatTask = nullptr;
     }
+
+    const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    const auto previous_pen_info = raw->penInfo;
 
     raw->penInfo.type = PT_PEN;
 
@@ -1171,7 +1189,11 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
-      return;
+      if (cancel_all) {
+        // Retain the active pen state so cancellation can be retried.
+        raw->penInfo = previous_pen_info;
+      }
+      return false;
     }
 
     // Clear pointer flags that should only remain set for one frame
@@ -1181,6 +1203,7 @@ namespace platf {
     if (penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
       raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
     }
+    return true;
   }
 
   void unicode(input_t &input, char *utf8, int size) {

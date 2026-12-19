@@ -111,6 +111,17 @@ TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
   }
 }
 
+TEST(PlatformKeyboardIdentityTest, MapsAliasesToBackendKeyIdentity) {
+  constexpr uint16_t right_windows = 0x5C;
+  constexpr uint16_t apps = 0x5D;
+#ifdef __APPLE__
+  EXPECT_EQ(platf::keyboard_key_identity(right_windows), platf::keyboard_key_identity(apps));
+#else
+  EXPECT_EQ(platf::keyboard_key_identity(right_windows), right_windows);
+  EXPECT_EQ(platf::keyboard_key_identity(apps), apps);
+#endif
+}
+
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
   EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_ABS_MAGIC));
   EXPECT_TRUE(input::is_replaceable_motion(SS_CONTROLLER_MOTION_MAGIC));

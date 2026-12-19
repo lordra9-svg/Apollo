@@ -811,6 +811,16 @@ namespace platf {
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
+
+  /**
+   * @brief Map a Windows VKEY to the platform backend's key identity.
+   * @details Keys that inject the same backend key (for example macOS Right Windows
+   *          and Apps both mapping to kVK_RightCommand) must return the same identity.
+   *          Windows and Linux use the VKEY itself.
+   * @param modcode VKEY passed to keyboard_update().
+   * @return Backend key identity.
+   */
+  uint16_t keyboard_key_identity(uint16_t modcode);
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state);
   void unicode(input_t &input, char *utf8, int size);
 
@@ -828,16 +838,18 @@ namespace platf {
    * @param input The client-specific input context.
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
+   * @return False when a cancellation could not be injected and should be retried.
    */
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch);
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch);
 
   /**
    * @brief Send a pen event to the OS.
    * @param input The client-specific input context.
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
+   * @return False when a cancellation could not be injected and should be retried.
    */
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen);
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen);
 
   /**
    * @brief Send a gamepad touch event to the OS.

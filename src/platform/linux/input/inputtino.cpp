@@ -80,19 +80,25 @@ namespace platf {
     return true;
   }
 
+  uint16_t keyboard_key_identity(uint16_t modcode) {
+    return modcode;
+  }
+
   void unicode(input_t &input, char *utf8, int size) {
     auto raw = (input_raw_t *) input.get();
     platf::keyboard::unicode(raw, utf8, size);
   }
 
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
     auto raw = (client_input_raw_t *) input;
     platf::touch::update(raw, touch_port, touch);
+    return true;
   }
 
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
     auto raw = (client_input_raw_t *) input;
     platf::pen::update(raw, touch_port, pen);
+    return true;
   }
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
