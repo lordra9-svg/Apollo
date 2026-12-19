@@ -25,18 +25,23 @@ TEST(LaunchValidationTest, RejectsMalformedRiKey) {
   EXPECT_FALSE(nvhttp::parse_rikey("00112233445566778899aabbccddeef ", key));
 }
 
-TEST(LaunchValidationTest, ParsesRiKeyIdAsUnsignedDecimal) {
+TEST(LaunchValidationTest, ParsesRiKeyIdAsSignedOrUnsignedDecimal) {
   std::uint32_t value = 1;
   ASSERT_TRUE(nvhttp::parse_rikeyid("0", value));
   EXPECT_EQ(value, 0u);
   ASSERT_TRUE(nvhttp::parse_rikeyid("4294967295", value));
   EXPECT_EQ(value, 0xffffffffu);
+  ASSERT_TRUE(nvhttp::parse_rikeyid("-1", value));
+  EXPECT_EQ(value, 0xffffffffu);
+  ASSERT_TRUE(nvhttp::parse_rikeyid("-2147483648", value));
+  EXPECT_EQ(value, 0x80000000u);
 
   value = 42;
   EXPECT_FALSE(nvhttp::parse_rikeyid("", value));
-  EXPECT_FALSE(nvhttp::parse_rikeyid("-1", value));
+  EXPECT_FALSE(nvhttp::parse_rikeyid("-", value));
   EXPECT_FALSE(nvhttp::parse_rikeyid("12x", value));
   EXPECT_FALSE(nvhttp::parse_rikeyid("4294967296", value));
+  EXPECT_FALSE(nvhttp::parse_rikeyid("-2147483649", value));
   EXPECT_FALSE(nvhttp::parse_rikeyid("00000000001", value));
   EXPECT_EQ(value, 42u);
 }

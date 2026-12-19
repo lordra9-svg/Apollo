@@ -197,22 +197,34 @@ namespace nvhttp {
   }
 
   bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value) {
-    if (rikeyid.empty() || rikeyid.size() > 10) {
+    if (rikeyid.empty() || rikeyid.size() > 11) {
       return false;
     }
 
+    const bool negative = rikeyid.front() == '-';
+    const std::size_t start = negative ? 1 : 0;
+    if (start == rikeyid.size() || (!negative && rikeyid.size() > 10)) {
+      return false;
+    }
+
+    constexpr std::uint64_t SIGNED_MIN_MAGNITUDE = 2147483648ull;
+    const std::uint64_t limit = negative ? SIGNED_MIN_MAGNITUDE : std::numeric_limits<std::uint32_t>::max();
     std::uint64_t parsed = 0;
-    for (char ch : rikeyid) {
+    for (std::size_t i = start; i < rikeyid.size(); ++i) {
+      const char ch = rikeyid[i];
       if (ch < '0' || ch > '9') {
         return false;
       }
       parsed = parsed * 10 + static_cast<std::uint64_t>(ch - '0');
-      if (parsed > std::numeric_limits<std::uint32_t>::max()) {
+      if (parsed > limit) {
         return false;
       }
     }
 
     value = static_cast<std::uint32_t>(parsed);
+    if (negative) {
+      value = 0u - value;
+    }
     return true;
   }
 
