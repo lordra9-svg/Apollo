@@ -1332,7 +1332,6 @@ namespace nvhttp {
 
       return;
     }
-    host_audio = requested_host_audio;
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1424,6 +1423,8 @@ namespace nvhttp {
       tree.put("root.gamesession", 0);
     }
 
+    host_audio = requested_host_audio;
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1499,7 +1500,6 @@ namespace nvhttp {
 
       return;
     }
-    host_audio = requested_host_audio;
 
     if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
       launch_session->client_do_cmds.clear();
@@ -1539,6 +1539,8 @@ namespace nvhttp {
 
       return;
     }
+
+    host_audio = requested_host_audio;
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
