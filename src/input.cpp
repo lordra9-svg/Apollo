@@ -182,6 +182,7 @@ namespace input {
         dropped_input_count {},
         drain_scheduled {},
         pointer_motion_stale {},
+        reconcile_pending {},
         mouse_left_button_timeout {},
         touch_port {},
         accumulated_vscroll_delta {},
@@ -202,6 +203,7 @@ namespace input {
     std::size_t dropped_input_count;
     bool drain_scheduled;
     bool pointer_motion_stale;
+    bool reconcile_pending;
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
@@ -589,23 +591,22 @@ namespace input {
       return;
     }
 
+    const auto width = (float) util::endian::big(packet->width);
+    const auto height = (float) util::endian::big(packet->height);
+
+    // Prevent divide by zero; reject before mutating the left-button delay state.
+    if (width <= 0.0f || height <= 0.0f) {
+      BOOST_LOG(warning) << "Moonlight passed invalid dimensions"sv;
+
+      return;
+    }
+
     if (input->mouse_left_button_timeout == DISABLE_LEFT_BUTTON_DELAY) {
       input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
     }
 
     float x = util::endian::big(packet->x);
     float y = util::endian::big(packet->y);
-
-    // Prevent divide by zero
-    // Don't expect it to happen, but just in case
-    if (!packet->width || !packet->height) {
-      BOOST_LOG(warning) << "Moonlight passed invalid dimensions"sv;
-
-      return;
-    }
-
-    auto width = (float) util::endian::big(packet->width);
-    auto height = (float) util::endian::big(packet->height);
 
     auto tpcoords = client_to_touchport(input, x / width, y / height);
     if (!tpcoords) {
@@ -1279,42 +1280,27 @@ namespace input {
   }
 
   /**
-   * @brief Batch two vertical scroll messages.
-   * @param dest The original packet to batch into.
-   * @param src A later packet to attempt to batch.
-   * @return The status of the batching operation.
+   * @brief Do not batch vertical scroll messages.
+   * @param dest Unused.
+   * @param src Unused.
+   * @return Always terminate_batch; scroll direction/bounds are per-event state.
    */
   batch_result_e batch(PNV_SCROLL_PACKET dest, PNV_SCROLL_PACKET src) {
-    short scrollAmt;
-
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
-      return batch_result_e::terminate_batch;
-    }
-
-    // Take the sum of delta
-    dest->scrollAmt1 = util::endian::big(scrollAmt);
-    dest->scrollAmt2 = util::endian::big(scrollAmt);
-    return batch_result_e::batched;
+    (void) dest;
+    (void) src;
+    return batch_result_e::terminate_batch;
   }
 
   /**
-   * @brief Batch two horizontal scroll messages.
-   * @param dest The original packet to batch into.
-   * @param src A later packet to attempt to batch.
-   * @return The status of the batching operation.
+   * @brief Do not batch horizontal scroll messages.
+   * @param dest Unused.
+   * @param src Unused.
+   * @return Always terminate_batch; scroll direction/bounds are per-event state.
    */
   batch_result_e batch(PSS_HSCROLL_PACKET dest, PSS_HSCROLL_PACKET src) {
-    short scrollAmt;
-
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
-      return batch_result_e::terminate_batch;
-    }
-
-    // Take the sum of delta
-    dest->scrollAmount = util::endian::big(scrollAmt);
-    return batch_result_e::batched;
+    (void) dest;
+    (void) src;
+    return batch_result_e::terminate_batch;
   }
 
   /**
@@ -1583,7 +1569,8 @@ namespace input {
         continue;
       }
       const auto *queued_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(it->data());
-      if (queued_payload->controllerNumber == incoming_payload->controllerNumber) {
+      if (queued_payload->controllerNumber == incoming_payload->controllerNumber &&
+          queued_payload->activeGamepadMask == incoming_payload->activeGamepadMask) {
         *it = std::move(incoming);
         return true;
       }
@@ -1723,8 +1710,14 @@ namespace input {
     switch (util::endian::little(header.magic)) {
       case MOUSE_MOVE_REL_MAGIC_GEN5:
         return input_data.size() >= sizeof(NV_REL_MOUSE_MOVE_PACKET);
-      case MOUSE_MOVE_ABS_MAGIC:
-        return input_data.size() >= sizeof(NV_ABS_MOUSE_MOVE_PACKET);
+      case MOUSE_MOVE_ABS_MAGIC: {
+        if (input_data.size() < sizeof(NV_ABS_MOUSE_MOVE_PACKET)) {
+          return false;
+        }
+        NV_ABS_MOUSE_MOVE_PACKET packet;
+        std::memcpy(&packet, input_data.data(), sizeof(packet));
+        return util::endian::big(packet.width) > 0 && util::endian::big(packet.height) > 0;
+      }
       case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
       case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
         return input_data.size() >= sizeof(NV_MOUSE_BUTTON_PACKET);
@@ -1830,12 +1823,15 @@ namespace input {
     const auto incoming_magic = util::endian::little(reinterpret_cast<PNV_INPUT_HEADER>(input_data.data())->magic);
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
     const bool incoming_pointer_motion = is_pointer_motion(incoming_magic);
+    const bool incoming_motion = incoming_pointer_motion || incoming_replaceable_motion;
     const bool incoming_button_down = incoming_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5;
 
     bool schedule = false;
     bool rejected = false;
     bool report_drop = false;
     bool stale_button_drop = false;
+    bool reconcile = false;
+    bool reset_pending_drop = false;
     std::size_t dropped_count = 0;
     auto note_dropped = [&]() {
       ++input->dropped_input_count;
@@ -1852,7 +1848,14 @@ namespace input {
         }
       };
 
-      if (incoming_button_down && input->pointer_motion_stale) {
+      if (input->reconcile_pending) {
+        note_dropped();
+        rejected = true;
+        reset_pending_drop = true;
+        if (incoming_pointer_motion) {
+          input->pointer_motion_stale = true;
+        }
+      } else if (incoming_button_down && input->pointer_motion_stale) {
         // Do not click at a stale pointer position after a dropped motion. Button-up
         // remains admissible, and accepted motion restores fresh pointer state.
         note_dropped();
@@ -1895,21 +1898,37 @@ namespace input {
         } else {
           note_dropped();
           rejected = true;
-          if (incoming_pointer_motion) {
-            input->pointer_motion_stale = true;
+          if (incoming_motion) {
+            if (incoming_pointer_motion) {
+              input->pointer_motion_stale = true;
+            }
+          } else {
+            // A non-motion state transition was dropped. Discard queued input and
+            // release host-held keys/buttons outside the lock so a dropped release
+            // cannot leave stuck or repeating host state.
+            input->input_queue.clear();
+            input->pointer_motion_stale = false;
+            input->reconcile_pending = true;
+            reconcile = true;
           }
         }
       }
     }
 
     if (report_drop) {
-      if (stale_button_drop) {
+      if (reset_pending_drop) {
+        BOOST_LOG(warning) << "Input reset pending; dropping input packets (total dropped: "sv
+                           << dropped_count << ')';
+      } else if (stale_button_drop) {
         BOOST_LOG(warning) << "Dropping pointer button-down while pointer motion is stale (total dropped: "sv
                            << dropped_count << ')';
       } else {
         BOOST_LOG(warning) << "Input queue is full; dropping motion or excess packets (total dropped: "sv
                            << dropped_count << ')';
       }
+    }
+    if (reconcile) {
+      reset(input);
     }
     if (rejected) {
       return;
@@ -1923,8 +1942,18 @@ namespace input {
     task_pool.cancel(key_press_repeat_id);
     task_pool.cancel(input->mouse_left_button_timeout);
 
-    // Ensure input is synchronous, by using the task_pool
-    task_pool.push([]() {
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->pointer_motion_stale = false;
+      input->reconcile_pending = true;
+      // Leave drain_scheduled for the pending drain task to clear after it
+      // observes the empty queue; clearing it here could duplicate ownership.
+    }
+
+    // Ensure input is synchronous, by using the task_pool. Any pending drain task
+    // now observes an empty queue; admissions wait until the release callback runs.
+    task_pool.push([input]() {
       for (int x = 0; x < mouse_press.size(); ++x) {
         if (mouse_press[x]) {
           platf::button_mouse(platf_input, x, true);
@@ -1940,6 +1969,9 @@ namespace input {
         platf::keyboard_update(platf_input, vk_from_kpid(kp.first) & 0x00FF, true, flags_from_kpid(kp.first));
         key_press[kp.first] = false;
       }
+
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->reconcile_pending = false;
     });
   }
 

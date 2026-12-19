@@ -28,13 +28,21 @@ namespace {
     packet.header.magic = util::endian::little(magic);
     return packet_from(packet);
   }
+
+  std::vector<std::uint8_t> absolute_mouse_packet(std::uint16_t width, std::uint16_t height) {
+    auto data = fixed_packet<NV_ABS_MOUSE_MOVE_PACKET>(MOUSE_MOVE_ABS_MAGIC);
+    auto *packet = reinterpret_cast<NV_ABS_MOUSE_MOVE_PACKET *>(data.data());
+    packet->width = util::endian::big(static_cast<decltype(packet->width)>(width));
+    packet->height = util::endian::big(static_cast<decltype(packet->height)>(height));
+    return data;
+  }
 }  // namespace
 
 TEST(InputPacketValidationTest, AcceptsValidTypedPackets) {
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_KEYBOARD_PACKET>(KEY_DOWN_EVENT_MAGIC)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_KEYBOARD_PACKET>(KEY_UP_EVENT_MAGIC)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_REL_MOUSE_MOVE_PACKET>(MOUSE_MOVE_REL_MAGIC_GEN5)));
-  EXPECT_TRUE(input::valid_packet(fixed_packet<NV_ABS_MOUSE_MOVE_PACKET>(MOUSE_MOVE_ABS_MAGIC)));
+  EXPECT_TRUE(input::valid_packet(absolute_mouse_packet(1920, 1080)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_MOUSE_BUTTON_PACKET>(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_MOUSE_BUTTON_PACKET>(MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<NV_SCROLL_PACKET>(SCROLL_MAGIC_GEN5)));
@@ -46,6 +54,13 @@ TEST(InputPacketValidationTest, AcceptsValidTypedPackets) {
   EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_TOUCH_PACKET>(SS_CONTROLLER_TOUCH_MAGIC)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_MOTION_PACKET>(SS_CONTROLLER_MOTION_MAGIC)));
   EXPECT_TRUE(input::valid_packet(fixed_packet<SS_CONTROLLER_BATTERY_PACKET>(SS_CONTROLLER_BATTERY_MAGIC)));
+}
+
+TEST(InputPacketValidationTest, RejectsZeroDimensionAbsoluteMousePackets) {
+  EXPECT_FALSE(input::valid_packet(absolute_mouse_packet(0, 1080)));
+  EXPECT_FALSE(input::valid_packet(absolute_mouse_packet(1920, 0)));
+  EXPECT_FALSE(input::valid_packet(absolute_mouse_packet(0, 0)));
+  EXPECT_TRUE(input::valid_packet(absolute_mouse_packet(1, 1)));
 }
 
 TEST(InputPacketValidationTest, AcceptsValidUtf8Packets) {
