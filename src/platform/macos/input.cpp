@@ -379,7 +379,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     return kCGEventMouseMoved;
   }
 
-  void move_mouse(
+  bool move_mouse(
     input_t &input,
     const int deltaX,
     const int deltaY
@@ -388,9 +388,10 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     const auto location = util::point_t {current.x + deltaX, current.y + deltaY};
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, current, 0);
+    return true;
   }
 
-  void abs_mouse(
+  bool abs_mouse(
     input_t &input,
     const touch_port_t &touch_port,
     const float x,
@@ -407,6 +408,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     location.y += display_bounds.origin.y;
 
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, get_mouse_loc(input), 0);
+    return true;
   }
 
   void button_mouse(input_t &input, const int button, const bool release) {

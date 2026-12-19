@@ -718,11 +718,17 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
     }
-    platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
+    const bool delivered = platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (!input->reconcile_pending && motion_sequence > input->latest_dropped_pointer_motion_sequence) {
-        input->pointer_motion_stale = false;
+      if (delivered) {
+        if (!input->reconcile_pending && motion_sequence > input->latest_dropped_pointer_motion_sequence) {
+          input->pointer_motion_stale = false;
+        }
+      } else {
+        input->latest_dropped_pointer_motion_sequence =
+          std::max(input->latest_dropped_pointer_motion_sequence, motion_sequence);
+        input->pointer_motion_stale = true;
       }
     }
   }
@@ -877,11 +883,17 @@ namespace input {
 
     auto abs_port = platform_touch_port(input->touch_port);
 
-    platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
+    const bool delivered = platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
 
     std::lock_guard<std::mutex> lg(input->input_queue_lock);
-    if (!input->reconcile_pending && motion_sequence > input->latest_dropped_pointer_motion_sequence) {
-      input->pointer_motion_stale = false;
+    if (delivered) {
+      if (!input->reconcile_pending && motion_sequence > input->latest_dropped_pointer_motion_sequence) {
+        input->pointer_motion_stale = false;
+      }
+    } else {
+      input->latest_dropped_pointer_motion_sequence =
+        std::max(input->latest_dropped_pointer_motion_sequence, motion_sequence);
+      input->pointer_motion_stale = true;
     }
   }
 

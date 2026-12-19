@@ -34,14 +34,22 @@ namespace platf {
     delete input;
   }
 
-  void move_mouse(input_t &input, int deltaX, int deltaY) {
+  bool move_mouse(input_t &input, int deltaX, int deltaY) {
     auto raw = (input_raw_t *) input.get();
+    if (!raw->mouse) {
+      return false;
+    }
     platf::mouse::move(raw, deltaX, deltaY);
+    return true;
   }
 
-  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
     auto raw = (input_raw_t *) input.get();
+    if (!raw->mouse) {
+      return false;
+    }
     platf::mouse::move_abs(raw, touch_port, x, y);
+    return true;
   }
 
   void button_mouse(input_t &input, int button, bool release) {

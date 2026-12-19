@@ -474,7 +474,7 @@ namespace platf {
    * @brief Calls SendInput() and switches input desktops if required.
    * @param i The `INPUT` struct to send.
    */
-  void send_input(INPUT &i) {
+  bool send_input(INPUT &i) {
   retry:
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
@@ -484,7 +484,9 @@ namespace platf {
         goto retry;
       }
       BOOST_LOG(error) << "Couldn't send input"sv;
+      return false;
     }
+    return true;
   }
 
   /**
@@ -509,7 +511,7 @@ namespace platf {
     return true;
   }
 
-  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -528,10 +530,10 @@ namespace platf {
     mi.dx = scaled_x;
     mi.dy = scaled_y;
 
-    send_input(i);
+    return send_input(i);
   }
 
-  void move_mouse(input_t &input, int deltaX, int deltaY) {
+  bool move_mouse(input_t &input, int deltaX, int deltaY) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -541,7 +543,7 @@ namespace platf {
     mi.dx = deltaX;
     mi.dy = deltaY;
 
-    send_input(i);
+    return send_input(i);
   }
 
   util::point_t get_mouse_loc(input_t &input) {

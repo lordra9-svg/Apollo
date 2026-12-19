@@ -805,8 +805,8 @@ namespace platf {
    * @examples_end
    */
   util::point_t get_mouse_loc(input_t &input);
-  void move_mouse(input_t &input, int deltaX, int deltaY);
-  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
+  bool move_mouse(input_t &input, int deltaX, int deltaY);
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
   void button_mouse(input_t &input, int button, bool release);
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
