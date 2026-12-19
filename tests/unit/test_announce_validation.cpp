@@ -5,6 +5,21 @@
 #include "../tests_common.h"
 
 #include <src/audio.h>
+#include <src/rtsp.h>
+
+TEST(AnnounceValidationTest, StrictlyParsesDecimalAttributes) {
+  int value = 0;
+  EXPECT_TRUE(rtsp_stream::parse_decimal_int("0", value));
+  EXPECT_EQ(value, 0);
+  EXPECT_TRUE(rtsp_stream::parse_decimal_int("2147483647", value));
+  EXPECT_EQ(value, 2147483647);
+
+  value = 7;
+  for (const auto *invalid : {"", "-1", "+5", " 5", "5 ", "5x", "x5", "2147483648"}) {
+    EXPECT_FALSE(rtsp_stream::parse_decimal_int(invalid, value)) << invalid;
+  }
+  EXPECT_EQ(value, 7);
+}
 
 TEST(AnnounceValidationTest, AcceptsSupportedAudioDurations) {
   for (int duration : {5, 10, 20, 40, 60}) {
