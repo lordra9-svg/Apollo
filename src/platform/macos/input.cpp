@@ -265,6 +265,13 @@ const KeyCodeMap kKeyCodesMap[] = {
     return 0;
   }
 
+  // Caps Lock isn't tracked in kb_flags; preserve its current system state so
+  // synthetic key events don't clear AlphaShift when event flags are replaced.
+  CGEventFlags keyboard_event_flags(const macos_input_t *macos_input) {
+    const auto caps_lock_flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift;
+    return macos_input->kb_flags | caps_lock_flags;
+  }
+
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto key = keysym(modcode);
 
@@ -340,11 +347,11 @@ const KeyCodeMap kKeyCodesMap[] = {
         macos_input->kb_flags |= mask;
       }
       CGEventSetType(event, kCGEventFlagsChanged);
-      CGEventSetFlags(event, macos_input->kb_flags);
+      CGEventSetFlags(event, keyboard_event_flags(macos_input));
     } else {
       CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, key);
       CGEventSetType(event, release ? kCGEventKeyUp : kCGEventKeyDown);
-      CGEventSetFlags(event, macos_input->kb_flags);
+      CGEventSetFlags(event, keyboard_event_flags(macos_input));
     }
 
     CGEventPost(kCGHIDEventTap, event);
