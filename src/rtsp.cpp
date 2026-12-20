@@ -12,7 +12,10 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -508,14 +511,46 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Launch a new streaming session.
+     * @brief Reserve the pending session slot before launch/resume setup.
+     * @return Reservation token, or nullopt if another session is pending or being prepared.
+     */
+    std::optional<std::uint64_t> session_reserve() {
+      std::lock_guard lg(_launch_mutex);
+      if (_launch_reservation || launch_event.view(0s)) {
+        return std::nullopt;
+      }
+
+      const auto reservation = ++_next_launch_reservation_id;
+      _launch_reservation = reservation;
+      return reservation;
+    }
+
+    /**
+     * @brief Release a pending session reservation after setup failure.
+     * @param reservation Reservation token returned by session_reserve().
+     */
+    void session_release(std::uint64_t reservation) {
+      std::lock_guard lg(_launch_mutex);
+      if (_launch_reservation && *_launch_reservation == reservation) {
+        _launch_reservation.reset();
+      }
+    }
+
+    /**
+     * @brief Publish a prepared streaming session using a prior reservation.
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
+     * @param reservation Reservation token returned by session_reserve().
      * @param launch_session Streaming session information.
      * @return True if the session was admitted for the RTSP handshake.
      */
-    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::uint64_t reservation, std::shared_ptr<launch_session_t> launch_session) {
       if (!launch_session) {
+        return false;
+      }
+
+      std::lock_guard lg(_launch_mutex);
+      if (!_launch_reservation || *_launch_reservation != reservation) {
         return false;
       }
 
@@ -524,19 +559,46 @@ namespace rtsp_stream {
         return false;
       }
 
+      _launch_reservation.reset();
+      const auto raised_id = launch_session->id;
+
       // Raise the new launch session to prepare for the RTSP handshake
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
-        if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
-          }
+      raised_timer.async_wait([this, raised_id](const boost::system::error_code &ec) {
+        if (ec) {
+          return;
+        }
+
+        std::lock_guard lg(_launch_mutex);
+        auto pending = launch_event.view(0s);
+        if (!pending || pending->id != raised_id) {
+          return;
+        }
+        auto discarded = launch_event.pop(0s);
+        if (discarded) {
+          BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
         }
       });
+      return true;
+    }
+
+    /**
+     * @brief Launch a new streaming session without a prior reservation.
+     * @param launch_session Streaming session information.
+     * @return True if the session was admitted for the RTSP handshake.
+     */
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      auto reservation = session_reserve();
+      if (!reservation) {
+        return false;
+      }
+      if (!session_raise(*reservation, std::move(launch_session))) {
+        session_release(*reservation);
+        return false;
+      }
       return true;
     }
 
@@ -545,6 +607,8 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lg(_launch_mutex);
+
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -668,9 +732,25 @@ namespace rtsp_stream {
     boost::asio::steady_timer raised_timer {io_context};
 
     std::shared_ptr<socket_t> next_socket;
+
+    std::mutex _launch_mutex;
+    std::optional<std::uint64_t> _launch_reservation;
+    std::uint64_t _next_launch_reservation_id {0};
   };
 
   rtsp_server_t server {};
+
+  std::optional<uint64_t> launch_session_reserve() {
+    return server.session_reserve();
+  }
+
+  void launch_session_release(uint64_t reservation) {
+    server.session_release(reservation);
+  }
+
+  bool launch_session_raise(uint64_t reservation, std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(reservation, std::move(launch_session));
+  }
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
     return server.session_raise(std::move(launch_session));

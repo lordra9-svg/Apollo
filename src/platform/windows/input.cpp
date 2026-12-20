@@ -607,37 +607,38 @@ namespace platf {
     send_input(i);
   }
 
-  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode) {
-    return modcode;
-  }
+  struct keyboard_event_descriptor_t {
+    uint16_t code;
+    bool scancode;
+    bool extended;
+  };
 
-  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
-    (void) modcode;
-    return flags & SS_KBE_FLAG_NON_NORMALIZED;
-  }
-
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
-    INPUT i {};
-    i.type = INPUT_KEYBOARD;
-    auto &ki = i.ki;
+  /**
+   * @brief Build the same event descriptor that keyboard_update() injects.
+   * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags.
+   * @return Descriptor identifying the emitted key event for ownership.
+   */
+  keyboard_event_descriptor_t keyboard_event_descriptor(uint16_t modcode, uint8_t flags) {
+    keyboard_event_descriptor_t event {0, false, false};
 
     // If the client did not normalize this VK code to a US English layout, we can't accurately convert it to a scancode.
     // If we're set to always send scancodes, we will use the current keyboard layout to convert to a scancode. This will
     // assume the client and host have the same keyboard layout, but it's probably better than always using US English.
     if (!(flags & SS_KBE_FLAG_NON_NORMALIZED)) {
       // Mask off the extended key byte
-      ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
+      event.code = VK_TO_SCANCODE_MAP[modcode & 0xFF];
     } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
       // For some reason, MapVirtualKey(VK_LWIN, MAPVK_VK_TO_VSC) doesn't seem to work :/
-      ki.wScan = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
+      event.code = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
     }
 
     // If we can map this to a scancode, send it as a scancode for maximum game compatibility.
-    if (ki.wScan) {
-      ki.dwFlags = KEYEVENTF_SCANCODE;
+    if (event.code) {
+      event.scancode = true;
     } else {
       // If there is no scancode mapping or it's non-normalized, send it as a regular VK event.
-      ki.wVk = modcode;
+      event.code = modcode;
     }
 
     // https://docs.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#keystroke-message-flags
@@ -658,10 +659,46 @@ namespace platf {
       case VK_RIGHT:
       case VK_DIVIDE:
       case VK_APPS:
-        ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        event.extended = true;
         break;
       default:
         break;
+    }
+
+    return event;
+  }
+
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
+    const auto event = keyboard_event_descriptor(modcode, flags);
+    if (event.scancode) {
+      // Keep scan-code and virtual-key events distinct, along with the extended flag.
+      return static_cast<uint16_t>(0x8000u | (event.extended ? 0x4000u : 0u) | (event.code & 0x3FFFu));
+    }
+    return static_cast<uint16_t>(event.code & 0x7FFFu);
+  }
+
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
+    (void) modcode;
+    (void) flags;
+    // keyboard_key_identity() already captures normalization-dependent event
+    // descriptors, so no extra ownership flags are needed.
+    return 0;
+  }
+
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+    INPUT i {};
+    i.type = INPUT_KEYBOARD;
+    auto &ki = i.ki;
+
+    const auto event = keyboard_event_descriptor(modcode, flags);
+    if (event.scancode) {
+      ki.wScan = event.code;
+      ki.dwFlags = KEYEVENTF_SCANCODE;
+    } else {
+      ki.wVk = modcode;
+    }
+    if (event.extended) {
+      ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
 
     if (release) {

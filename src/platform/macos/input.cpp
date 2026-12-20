@@ -246,7 +246,8 @@ const KeyCodeMap kKeyCodesMap[] = {
     return temp_map->mac_keycode;
   }
 
-  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode) {
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
+    (void) flags;
     auto key = keysym(modcode);
     if (key < 0) {
       return std::nullopt;

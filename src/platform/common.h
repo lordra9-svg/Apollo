@@ -814,19 +814,22 @@ namespace platf {
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
 
   /**
-   * @brief Map a Windows VKEY to the platform backend's key identity.
+   * @brief Map a Windows VKEY to the platform backend's key event identity.
    * @details Keys that inject the same backend key (for example macOS Right Windows
-   *          and Apps both mapping to kVK_RightCommand) must return the same identity.
-   *          Windows and Linux use the VKEY itself.
+   *          and Apps both mapping to kVK_RightCommand, or generic/Left Shift on
+   *          Linux and Windows) must return the same identity. Windows derives the
+   *          identity from the same virtual-key/scan-code event descriptor that
+   *          keyboard_update() injects, preserving the extended-key distinction.
    * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags, which can affect the injected Windows event descriptor.
    * @return Backend key identity, or nullopt when the key cannot be mapped by the backend.
    */
-  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode);
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags = 0);
 
   /**
-   * @brief Return the packet flags that distinguish backend key events for ownership.
-   * @details macOS/Linux ignore normalization flags because they do not change the
-   *          backend key event; Windows preserves flags that affect key injection.
+   * @brief Return packet flags that distinguish backend key events for ownership.
+   * @details Platform identities already include the emitted event descriptor, so
+   *          backends return 0 when no additional packet flags are ownership-relevant.
    * @param modcode VKEY passed to keyboard_update().
    * @param flags Packet flags.
    * @return Ownership-relevant flags only.

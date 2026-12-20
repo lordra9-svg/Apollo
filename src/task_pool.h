@@ -219,22 +219,22 @@ namespace task_pool_util {
     std::optional<__task> pop() {
       std::lock_guard lg(_task_mutex);
 
-      // Prefer overdue delayed timers over ready tasks so sustained ready work
-      // (such as a self-requeueing input drain) cannot starve delayed retries.
+      // Promote overdue delayed timers to the back of the ready FIFO. Already-ready
+      // tasks (such as an admitted release) run first, while self-requeueing ready
+      // work queued afterward cannot starve due retries.
       const auto now = std::chrono::steady_clock::now();
-      if (!_timer_tasks.empty() && std::get<0>(_timer_tasks.back()) <= now) {
-        __task task = std::move(std::get<1>(_timer_tasks.back()));
+      while (!_timer_tasks.empty() && std::get<0>(_timer_tasks.back()) <= now) {
+        _tasks.push_back(std::move(std::get<1>(_timer_tasks.back())));
         _timer_tasks.pop_back();
-        return task;
       }
 
-      if (!_tasks.empty()) {
-        __task task = std::move(_tasks.front());
-        _tasks.pop_front();
-        return task;
+      if (_tasks.empty()) {
+        return std::nullopt;
       }
 
-      return std::nullopt;
+      __task task = std::move(_tasks.front());
+      _tasks.pop_front();
+      return task;
     }
 
     bool ready() {

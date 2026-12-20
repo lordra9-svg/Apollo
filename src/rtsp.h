@@ -6,9 +6,11 @@
 
 // standard includes
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <list>
+#include <optional>
 #include <string_view>
 
 // local includes
@@ -92,6 +94,30 @@ namespace rtsp_stream {
   #endif
   };
 
+  /**
+   * @brief Reserve pending-session admission before launch/resume setup.
+   * @return Reservation token, or nullopt when a session is already pending or being prepared.
+   */
+  std::optional<uint64_t> launch_session_reserve();
+
+  /**
+   * @brief Release a pending-session reservation after setup failure.
+   * @param reservation Reservation token returned by launch_session_reserve().
+   */
+  void launch_session_release(uint64_t reservation);
+
+  /**
+   * @brief Publish a prepared streaming session using a prior reservation.
+   * @param reservation Reservation token returned by launch_session_reserve().
+   * @param launch_session Streaming session information.
+   * @return True if the session was published for the RTSP handshake.
+   */
+  bool launch_session_raise(uint64_t reservation, std::shared_ptr<launch_session_t> launch_session);
+
+  /**
+   * @brief Reserve and publish a streaming session in one step.
+   * @deprecated Prefer reserving before setup with launch_session_reserve().
+   */
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**

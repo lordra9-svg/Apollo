@@ -1356,6 +1356,19 @@ namespace nvhttp {
       return;
     }
 
+    auto launch_reservation = rtsp_stream::launch_session_reserve();
+    if (!launch_reservation) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+      tree.put("root.gamesession", 0);
+
+      return;
+    }
+    auto release_launch_reservation = util::fail_guard([&]() {
+      rtsp_stream::launch_session_release(*launch_reservation);
+    });
+
     bool no_active_sessions = rtsp_stream::session_count() == 0;
 
     if (is_input_only) {
@@ -1435,7 +1448,7 @@ namespace nvhttp {
       tree.put("root.gamesession", 0);
     }
 
-    if (!rtsp_stream::launch_session_raise(launch_session)) {
+    if (!rtsp_stream::launch_session_raise(*launch_reservation, launch_session)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
@@ -1443,6 +1456,7 @@ namespace nvhttp {
 
       return;
     }
+    release_launch_reservation.disable();
 
     host_audio = requested_host_audio;
 
@@ -1529,6 +1543,18 @@ namespace nvhttp {
       launch_session->input_only = true;
     }
 
+    auto launch_reservation = rtsp_stream::launch_session_reserve();
+    if (!launch_reservation) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+
+      return;
+    }
+    auto release_launch_reservation = util::fail_guard([&]() {
+      rtsp_stream::launch_session_release(*launch_reservation);
+    });
+
     if (no_active_sessions && !proc::proc.virtual_display) {
       // We want to prepare display only if there are no active sessions
       // and the current session isn't virtual display at the moment.
@@ -1559,13 +1585,14 @@ namespace nvhttp {
       return;
     }
 
-    if (!rtsp_stream::launch_session_raise(launch_session)) {
+    if (!rtsp_stream::launch_session_raise(*launch_reservation, launch_session)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
 
       return;
     }
+    release_launch_reservation.disable();
 
     host_audio = requested_host_audio;
 

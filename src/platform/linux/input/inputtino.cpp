@@ -80,7 +80,12 @@ namespace platf {
     return true;
   }
 
-  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode) {
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
+    (void) flags;
+    // Generic Shift and Left Shift both emit KEY_LEFTSHIFT on Linux.
+    if (modcode == 0x10) {
+      return 0xA0;
+    }
     return modcode;
   }
 

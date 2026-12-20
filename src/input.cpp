@@ -1058,23 +1058,24 @@ namespace input {
       }
       if (pass + 1 >= RECONCILE_LIFECYCLE_PASS_LIMIT) {
         if (contact_pending) {
-          bool lifecycle_pending = false;
-          bool teardown = false;
+          bool clear_recovery = false;
           {
             std::lock_guard<std::mutex> lg(input->input_queue_lock);
-            lifecycle_pending = has_pending_controller_lifecycle_locked(*input);
-            teardown = input->teardown;
-          }
-          if (!teardown && !lifecycle_pending) {
-            {
-              std::lock_guard<std::mutex> lg(input->input_queue_lock);
+            const bool lifecycle_pending = has_pending_controller_lifecycle_locked(*input);
+            const bool teardown = input->teardown;
+            if (!teardown && !lifecycle_pending) {
               input->shortcutFlags = 0;
               input->reconcile_pending = false;
               input->reconcile_task_pending = false;
+              clear_recovery = true;
             }
+          }
+          if (clear_recovery) {
             schedule_contact_cancel_retry(input);
             return;
           }
+          // Keep worker ownership while a detach or teardown arrived during
+          // recovery so its cleanup is not lost.
           task_pool.pushDelayed([input]() {
             reconcile_task_run(input, false);
           }, 50ms);
@@ -1924,7 +1925,21 @@ namespace input {
     const auto client_kpid = make_kpid(keyCode, packet->flags);
     const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
     const auto host_kpid = make_kpid(host_key, packet->flags);
-    const auto backend_key = platf::keyboard_key_identity(host_key);
+
+    if (!release) {
+      if (input->held_keys.find(client_kpid) != input->held_keys.end()) {
+        // Already pressed down key for this session
+        return;
+      }
+
+      // A shortcut combo consumes the key before any shared or reclaimed hold is recorded.
+      // Use the incoming client key code; the mapped host key may be unmapped by the backend.
+      if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(static_cast<short>(keyCode)) > 0) {
+        return;
+      }
+    }
+
+    const auto backend_key = platf::keyboard_key_identity(host_key, packet->flags);
     if (!backend_key) {
       return;
     }
@@ -1947,16 +1962,6 @@ namespace input {
     }
 
     if (!release) {
-      if (input->held_keys.find(client_kpid) != input->held_keys.end()) {
-        // Already pressed down key for this session
-        return;
-      }
-
-      // A shortcut combo consumes the key before any shared or reclaimed hold is recorded.
-      if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(static_cast<short>(keyCode)) > 0) {
-        return;
-      }
-
       enum class key_press_action_e {
         RECLAIMED_PENDING,
         SHARED_ACTIVE,
@@ -2310,7 +2315,14 @@ namespace input {
       contact_area.second,
     };
 
-    platf::touch_update(input->client_context.get(), abs_port, touch);
+    const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch);
+    if (!delivered && touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->touch_cancel_pending = true;
+      }
+      schedule_contact_cancel_retry(input);
+    }
   }
 
   /**
@@ -2362,7 +2374,14 @@ namespace input {
       contact_area.second,
     };
 
-    platf::pen_update(input->client_context.get(), abs_port, pen);
+    const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
+    if (!delivered && pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->pen_cancel_pending = true;
+      }
+      schedule_contact_cancel_retry(input);
+    }
   }
 
   /**
@@ -3260,19 +3279,6 @@ namespace input {
       }
     }
 
-    bool drop_pending_contact_domain = false;
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (incoming_magic == SS_TOUCH_MAGIC) {
-        drop_pending_contact_domain = input->touch_cancel_pending;
-      } else if (incoming_magic == SS_PEN_MAGIC) {
-        drop_pending_contact_domain = input->pen_cancel_pending;
-      }
-    }
-    if (drop_pending_contact_domain) {
-      return;
-    }
-
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
     const bool incoming_pointer_motion = is_pointer_motion(incoming_magic);
     const bool incoming_motion = incoming_pointer_motion || incoming_replaceable_motion;
@@ -3317,7 +3323,12 @@ namespace input {
         return entry;
       };
 
-      if (input->reconcile_pending) {
+      if ((incoming_magic == SS_TOUCH_MAGIC && input->touch_cancel_pending) ||
+          (incoming_magic == SS_PEN_MAGIC && input->pen_cancel_pending)) {
+        // The matching contact domain is awaiting cancellation; non-contact input
+        // remains admissible while only contact cancellation is pending.
+        rejected = true;
+      } else if (input->reconcile_pending) {
         note_dropped();
         rejected = true;
         reset_pending_drop = true;

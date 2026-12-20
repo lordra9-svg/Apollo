@@ -6,11 +6,13 @@
 
 #include <moonlight-common-c/src/Input.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 #include <src/input.h>
+#include <src/task_pool.h>
 #include <src/utility.h>
 
 namespace {
@@ -121,19 +123,64 @@ TEST(PlatformKeyboardIdentityTest, MapsAliasesToBackendKeyIdentity) {
   ASSERT_TRUE(apps_identity.has_value());
   EXPECT_EQ(*right_windows_identity, *apps_identity);
   EXPECT_FALSE(platf::keyboard_key_identity(0x13).has_value());
-  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0);
+#elif defined(_WIN32)
+  ASSERT_TRUE(right_windows_identity.has_value());
+  ASSERT_TRUE(apps_identity.has_value());
+  EXPECT_NE(*right_windows_identity, *apps_identity);
 #else
   ASSERT_TRUE(right_windows_identity.has_value());
   ASSERT_TRUE(apps_identity.has_value());
   EXPECT_EQ(*right_windows_identity, right_windows);
   EXPECT_EQ(*apps_identity, apps);
-  #ifdef _WIN32
-  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0x01);
-  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x00), 0x00);
-  #else
-  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0);
-  #endif
 #endif
+  EXPECT_EQ(platf::keyboard_ownership_flags(right_windows, 0x01), 0);
+}
+
+TEST(PlatformKeyboardIdentityTest, SharesEquivalentModifierKeys) {
+  const auto generic_shift = platf::keyboard_key_identity(0x10);
+  const auto left_shift = platf::keyboard_key_identity(0xA0);
+  const auto right_shift = platf::keyboard_key_identity(0xA1);
+  ASSERT_TRUE(generic_shift.has_value());
+  ASSERT_TRUE(left_shift.has_value());
+  ASSERT_TRUE(right_shift.has_value());
+  EXPECT_EQ(*generic_shift, *left_shift);
+  EXPECT_NE(*left_shift, *right_shift);
+
+#ifdef _WIN32
+  // Virtual-key events must remain distinct from scan-code events.
+  const auto pause_vk = platf::keyboard_key_identity(0x13);
+  const auto r_scan = platf::keyboard_key_identity(0x52);
+  ASSERT_TRUE(pause_vk.has_value());
+  ASSERT_TRUE(r_scan.has_value());
+  EXPECT_NE(*pause_vk, *r_scan);
+
+  // Extended and non-extended scan codes must remain distinct.
+  const auto up_extended = platf::keyboard_key_identity(0x26);
+  const auto keypad8 = platf::keyboard_key_identity(0x60);
+  ASSERT_TRUE(up_extended.has_value());
+  ASSERT_TRUE(keypad8.has_value());
+  EXPECT_NE(*up_extended, *keypad8);
+#endif
+}
+
+TEST(TaskPoolFairPromotionTest, ReadyTasksRunBeforeDueTimersWithoutStarvation) {
+  task_pool_util::TaskPool pool;
+  std::vector<int> order;
+
+  pool.push([&]() {
+    order.push_back(1);
+    pool.push([&]() { order.push_back(3); });
+  });
+  pool.pushDelayed([&]() { order.push_back(2); }, std::chrono::milliseconds(-1));
+
+  while (auto task = pool.pop()) {
+    (*task)->run();
+  }
+
+  ASSERT_EQ(order.size(), 3u);
+  EXPECT_EQ(order[0], 1);
+  EXPECT_EQ(order[1], 2);
+  EXPECT_EQ(order[2], 3);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
