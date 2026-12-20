@@ -206,6 +206,16 @@ namespace platf::keyboard {
         }
       }
 
+      // GTK's simple IM context commits an active Ctrl+Shift+U sequence on a
+      // following non-hex key event. When the client already holds both
+      // modifiers, neither release below can provide that commit trigger, so
+      // send Enter explicitly; GTK consumes the commit key without inserting
+      // stray input.
+      if (left_ctrl_held && left_shift_held) {
+        (*raw->keyboard).press(0x0D);  // ENTER
+        (*raw->keyboard).release(0x0D);  // ENTER
+      }
+
       /* releasing <SHIFT> and <CTRL> */
       if (!left_shift_held) {
         (*raw->keyboard).release(0xA0);  // LEFTSHIFT

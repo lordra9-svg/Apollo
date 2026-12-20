@@ -5,8 +5,10 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <utility>
@@ -29,6 +31,12 @@
     #define NOMINMAX
   #endif
   #include <windows.h>
+#endif
+
+#ifndef _WIN32
+  #include <fcntl.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
 #endif
 
 // local includes
@@ -251,6 +259,42 @@ namespace http {
     }
     return true;
 #else
+    struct stat target_stat {};
+    const int target_fd = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
+    if (target_fd >= 0) {
+      if (::fstat(target_fd, &target_stat) != 0) {
+        const int err = errno;
+        ::close(target_fd);
+        BOOST_LOG(error) << "Couldn't stat ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      ::close(target_fd);
+
+      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
+      if (temp_fd < 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      if (::fchown(temp_fd, target_stat.st_uid, target_stat.st_gid) != 0) {
+        const int err = errno;
+        ::close(temp_fd);
+        BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      if (::fchmod(temp_fd, target_stat.st_mode & 07777) != 0) {
+        const int err = errno;
+        ::close(temp_fd);
+        BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      ::close(temp_fd);
+    } else if (errno != ENOENT) {
+      const int err = errno;
+      BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
+      return false;
+    }
+
     std::error_code ec;
     std::filesystem::rename(temp_file, file, ec);
     if (ec) {

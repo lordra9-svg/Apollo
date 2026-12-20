@@ -317,7 +317,7 @@ namespace input {
     std::array<pending_controller_t, MAX_GAMEPADS> deferred_controller {};
     std::uint64_t next_pointer_motion_sequence {};
     std::uint64_t latest_dropped_pointer_motion_sequence {};
-    std::uint64_t last_delivered_absolute_pointer_motion_sequence {};
+    std::uint64_t last_pointer_motion_fresh_sequence {};
     std::uint64_t last_processed_pointer_motion_sequence {};
     bool last_processed_pointer_motion_delivered {true};
     bool last_processed_pointer_motion_stale {};
@@ -426,23 +426,34 @@ namespace input {
     input->last_processed_pointer_motion_sequence = motion_sequence;
     input->last_processed_pointer_motion_delivered = delivered;
     if (delivered) {
+      const bool motion_newer_than_latest_drop =
+        motion_sequence > input->latest_dropped_pointer_motion_sequence;
       if (absolute_motion) {
         // A delivered absolute move restores a known pointer position for the
         // dispatched prefix, even if a later admission drop contaminated the
         // global admission state.
         input->last_processed_pointer_motion_stale = false;
-        input->last_delivered_absolute_pointer_motion_sequence =
-          std::max(input->last_delivered_absolute_pointer_motion_sequence, motion_sequence);
-        // Only an absolute move restores a known position after stale relative
-        // state, and only clears global admission staleness if no newer drop
-        // exists and reconciliation is not pending.
-        if (!input->reconcile_pending &&
-            motion_sequence > input->latest_dropped_pointer_motion_sequence) {
+        input->last_pointer_motion_fresh_sequence =
+          std::max(input->last_pointer_motion_fresh_sequence, motion_sequence);
+        // Only clears global admission staleness if no newer drop exists and
+        // reconciliation is not pending.
+        if (!input->reconcile_pending && motion_newer_than_latest_drop) {
           input->pointer_motion_stale = false;
         }
-      } else if (pointer_motion_dropped_before > input->last_delivered_absolute_pointer_motion_sequence) {
-        // A relative move cannot repair a stale host position. Any dropped or
-        // failed motion after the last delivered absolute move taints this prefix.
+      } else if (motion_newer_than_latest_drop) {
+        // A successfully delivered relative move newer than every recorded
+        // drop/failure lets relative-only sessions recover instead of blocking
+        // button-down permanently. Clicks whose own motion was dropped or
+        // failed remain guarded before this recovery point.
+        input->last_processed_pointer_motion_stale = false;
+        input->last_pointer_motion_fresh_sequence =
+          std::max(input->last_pointer_motion_fresh_sequence, motion_sequence);
+        if (!input->reconcile_pending) {
+          input->pointer_motion_stale = false;
+        }
+      } else if (pointer_motion_dropped_before > input->last_pointer_motion_fresh_sequence) {
+        // A relative move that is not newer than a drop/failure, with a tainting
+        // drop after the last fresh prefix, cannot restore a known position.
         input->last_processed_pointer_motion_stale = true;
       }
     } else {
