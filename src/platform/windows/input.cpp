@@ -938,14 +938,15 @@ namespace platf {
   }
 
   /**
-   * @brief Whether a pen/touch event terminates an existing contact.
+   * @brief Whether a pen/touch event must not restart periodic refresh after a failure.
    * @param eventType The LI_TOUCH_EVENT value from the client.
-   * @return True for UP, per-pointer CANCEL, or CANCEL_ALL events.
+   * @return True for UP, per-pointer CANCEL, CANCEL_ALL, or HOVER_LEAVE events.
    */
-  bool is_terminal_contact_event(uint8_t eventType) {
+  bool suppresses_refresh_restart(uint8_t eventType) {
     return eventType == LI_TOUCH_EVENT_UP ||
            eventType == LI_TOUCH_EVENT_CANCEL ||
-           eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+           eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+           eventType == LI_TOUCH_EVENT_HOVER_LEAVE;
   }
 
   /**
@@ -1074,7 +1075,7 @@ namespace platf {
       if (!cancel_all_active_touches(raw)) {
         std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
         raw->activeTouchSlots = previousActiveTouchSlots;
-        if (!is_terminal_contact_event(touch.eventType)) {
+        if (!suppresses_refresh_restart(touch.eventType)) {
           restart_touch_repeat_if_active(raw);
         }
         return false;
@@ -1163,10 +1164,11 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
       raw->activeTouchSlots = previousActiveTouchSlots;
-      if (!is_terminal_contact_event(touch.eventType)) {
-        // Nonterminal failures restore refresh for the accepted state. A failed
-        // UP/CANCEL is recovered by the core's CANCEL_ALL retry; refreshing the
-        // restored contact would re-assert the release that just failed.
+      if (!suppresses_refresh_restart(touch.eventType)) {
+        // Refresh-suppressing failures keep refresh off for the restored state.
+        // A failed UP/CANCEL is recovered by the core's CANCEL_ALL retry and
+        // refreshing the contact would re-assert the failed release; refreshing
+        // a failed HOVER_LEAVE would keep the exited hover alive.
         restart_touch_repeat_if_active(raw);
       }
       return false;
@@ -1300,10 +1302,11 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
       // Retain the last accepted pen state so later updates/cancellation are correct.
       raw->penInfo = previous_pen_info;
-      if (!is_terminal_contact_event(pen.eventType)) {
-        // Nonterminal failures restore refresh for the accepted state. A failed
-        // UP/CANCEL is recovered by the core's CANCEL_ALL retry; refreshing the
-        // restored contact would re-assert the release that just failed.
+      if (!suppresses_refresh_restart(pen.eventType)) {
+        // Refresh-suppressing failures keep refresh off for the restored state.
+        // A failed UP/CANCEL is recovered by the core's CANCEL_ALL retry and
+        // refreshing the contact would re-assert the failed release; refreshing
+        // a failed HOVER_LEAVE would keep the exited hover alive.
         restart_pen_repeat_if_active(raw);
       }
       return false;
