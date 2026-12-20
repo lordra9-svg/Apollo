@@ -273,6 +273,7 @@ namespace input {
     std::vector<gamepad_t> gamepads;
     std::array<bool, MAX_GAMEPADS> controller_attached {};
     std::array<bool, MAX_GAMEPADS> controller_attach_in_flight {};
+    std::array<bool, MAX_GAMEPADS> controller_detach_in_flight {};
     std::unique_ptr<platf::client_input_t> client_context;
 
     // Session-owned host input state for scoped release/reconciliation.
@@ -284,6 +285,7 @@ namespace input {
     std::array<bool, BUTTON_X2 + 1> pending_button_releases {};
     std::array<std::uint64_t, BUTTON_X2 + 1> pending_button_release_epochs {};
     bool left_release_pending {};
+    bool left_release_right_click_pending {};
     std::uint64_t left_release_generation {};
     bool release_retry_scheduled {};
     bool touch_cancel_pending {};
@@ -466,19 +468,22 @@ namespace input {
       // must be followed by a new attach. Repeated active reports for an already
       // allocated slot must not renew recovery work indefinitely, and teardown
       // never reallocates gamepads.
-      const bool needs_attach = pending.detach ||
+      const bool needs_attach = pending.detach || input.controller_detach_in_flight[index] ||
         (!input.controller_attached[index] && !input.controller_attach_in_flight[index]);
       if (!input.teardown && needs_attach) {
         pending.attach = true;
       }
     } else if (!input.teardown &&
                (input.controller_attached[index] || input.controller_attach_in_flight[index] ||
+                input.controller_detach_in_flight[index] ||
                 pending.attach || pending.has_arrival)) {
-      // An inactive report during recovery allocation must force a detach of the
-      // controller once the in-flight attach completes.
-      pending.detach = true;
+      // An inactive report during recovery allocation or detach must cancel any
+      // queued attach without requesting another detach for the in-flight one.
       pending.attach = false;
       pending.has_arrival = false;
+      if (!input.controller_detach_in_flight[index]) {
+        pending.detach = true;
+      }
     }
   }
 
@@ -856,26 +861,60 @@ namespace input {
     retry_pending_releases(input);
   }
 
+  void inject_deferred_right_click(const std::shared_ptr<input_t> &input) {
+    if (!platf_input.get()) {
+      return;
+    }
+    if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false)) {
+      return;
+    }
+    if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
+      return;
+    }
+
+    {
+      std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+      auto &state = mouse_press[BUTTON_RIGHT];
+      state.release_epoch = ++mouse_release_epoch_counter;
+      state.active_count = 0;
+      state.pending_release_count = 1;
+      input->pending_button_releases[BUTTON_RIGHT] = true;
+      input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+    }
+    schedule_release_retry(input);
+  }
+
   bool complete_delayed_left_release(
     const std::shared_ptr<input_t> &input,
     std::optional<std::uint64_t> expected_generation = std::nullopt
   ) {
     bool attempt_release = false;
+    bool inject_right_click = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!input->left_release_pending) {
+        input->left_release_right_click_pending = false;
         return false;
       }
       if (expected_generation && *expected_generation != input->left_release_generation) {
         return false;
       }
-      if (expected_generation && has_queued_right_button_down_locked(*input)) {
+      if (expected_generation &&
+          input->mouse_left_button_timeout != DISABLE_LEFT_BUTTON_DELAY &&
+          has_queued_right_button_down_locked(*input)) {
         // Keep the delayed left release behind any already-admitted right-button
         // down so right-click still takes the temporary-click workaround path.
+        // Never replace the relative-mode sentinel with a timer handle.
         input->mouse_left_button_timeout = task_pool.pushDelayed([input, generation = *expected_generation]() {
           complete_delayed_left_release(input, generation);
         }, 10ms).task_id;
         return false;
+      }
+      if (input->left_release_right_click_pending) {
+        input->left_release_right_click_pending = false;
+        inject_right_click = !input->teardown &&
+          input->mouse_left_button_timeout != DISABLE_LEFT_BUTTON_DELAY &&
+          !input->held_buttons[BUTTON_RIGHT];
       }
       input->left_release_pending = false;
       if (input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
@@ -883,6 +922,9 @@ namespace input {
       }
       ++input->left_release_generation;
       attempt_release = input->pending_button_releases[BUTTON_LEFT];
+    }
+    if (inject_right_click) {
+      inject_deferred_right_click(input);
     }
     if (attempt_release && !attempt_button_release(input, BUTTON_LEFT)) {
       schedule_release_retry(input);
@@ -997,6 +1039,13 @@ namespace input {
         }
       }
 
+      if (meta.detach) {
+        // The old device is gone (or there was nothing to free); record_controller_lifecycle
+        // may now rely on controller_attached for future active reports.
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->controller_detach_in_flight[index] = false;
+      }
+
       if (!teardown && config::input.controller && gamepad.id < 0 && (meta.has_arrival || meta.attach) && platf_input.get()) {
         auto id = alloc_id(gamepadMask);
         if (id >= 0) {
@@ -1096,8 +1145,13 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         pending = input->pending_controller;
-        for (auto &entry : input->pending_controller) {
-          entry = pending_controller_t {};
+        for (std::size_t index = 0; index < input->pending_controller.size(); ++index) {
+          if (input->pending_controller[index].detach) {
+            // Active reports arriving while the worker frees the old device must
+            // queue a replacement attach rather than observing the stale slot.
+            input->controller_detach_in_flight[index] = true;
+          }
+          input->pending_controller[index] = pending_controller_t {};
         }
       }
       reconcile_owned_gamepads(input, pending);
@@ -1660,6 +1714,7 @@ namespace input {
               const bool had_pending_left_release = input->left_release_pending;
               ++input->left_release_generation;
               input->left_release_pending = false;
+              input->left_release_right_click_pending = false;
               if (had_pending_left_release && input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
                 input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
               }
@@ -1693,6 +1748,7 @@ namespace input {
             delayed_epoch = local_epoch;
           }
           input->left_release_pending = false;
+          input->left_release_right_click_pending = false;
           ++input->left_release_generation;
           if (input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
             input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
@@ -1888,9 +1944,13 @@ namespace input {
             static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
           return;
         }
-        if (packet->buttonFlags & platf::BACK) {
+        const bool controller_active = (packet->activeGamepadMask & (1u << packet->controllerNumber)) != 0;
+        if (controller_active && (packet->buttonFlags & platf::BACK)) {
           return;
         }
+        // Inactive-mask reports detach the controller even if BACK is still set,
+        // and active reports without BACK are releases; both must prevent a queued
+        // detach/release from synthesizing Back->Home.
         entry.released_back_controller = packet->controllerNumber;
         break;
       }
@@ -2488,7 +2548,13 @@ namespace input {
     };
 
     const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch);
-    if (!delivered && touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+    const bool terminal_event = touch.eventType == LI_TOUCH_EVENT_UP ||
+      touch.eventType == LI_TOUCH_EVENT_CANCEL ||
+      touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    if (!delivered && terminal_event) {
+      // A failed UP or per-pointer CANCEL cannot simply be refreshed: the host may
+      // still hold the old contact. Recover through CANCEL_ALL so every active
+      // contact is terminated before new touch input is admitted.
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->touch_cancel_pending = true;
@@ -3577,6 +3643,15 @@ namespace input {
             // A non-motion state transition was dropped. Preserve lifecycle state,
             // discard queued input, and reconcile all session-owned domains outside
             // the lock so a dropped release cannot leave stuck or repeating input.
+            if (input->left_release_pending &&
+                input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY &&
+                !input->held_buttons[BUTTON_RIGHT] &&
+                has_queued_right_button_down_locked(*input)) {
+              // The queued right-button down would have run the temporary-click
+              // workaround before the deferred left release. Preserve that ordering
+              // across overflow cleanup even though this queue is discarded.
+              input->left_release_right_click_pending = true;
+            }
             collect_controller_lifecycle(*input, input->input_queue, &input_data);
             mark_discarded_pointer_motion(input, input->input_queue);
             input->input_queue.clear();
@@ -3614,6 +3689,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->teardown = true;
+      input->left_release_right_click_pending = false;
       collect_controller_lifecycle(*input, input->input_queue);
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();

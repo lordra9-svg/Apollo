@@ -938,6 +938,17 @@ namespace platf {
   }
 
   /**
+   * @brief Whether a touch event terminates an existing contact.
+   * @param eventType The LI_TOUCH_EVENT value from the client.
+   * @return True for UP, per-pointer CANCEL, or CANCEL_ALL events.
+   */
+  bool is_terminal_touch_event(uint8_t eventType) {
+    return eventType == LI_TOUCH_EVENT_UP ||
+           eventType == LI_TOUCH_EVENT_CANCEL ||
+           eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+  }
+
+  /**
    * @brief Restarts periodic touch refresh after restored active contacts.
    * @param raw The raw client-specific input context.
    */
@@ -1050,7 +1061,9 @@ namespace platf {
       if (!cancel_all_active_touches(raw)) {
         std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
         raw->activeTouchSlots = previousActiveTouchSlots;
-        restart_touch_repeat_if_active(raw);
+        if (!is_terminal_touch_event(touch.eventType)) {
+          restart_touch_repeat_if_active(raw);
+        }
         return false;
       }
       std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
@@ -1137,7 +1150,12 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
       raw->activeTouchSlots = previousActiveTouchSlots;
-      restart_touch_repeat_if_active(raw);
+      if (!is_terminal_touch_event(touch.eventType)) {
+        // Nonterminal failures restore refresh for the accepted state. A failed
+        // UP/CANCEL is recovered by the core's CANCEL_ALL retry; refreshing the
+        // restored contact would re-assert the release that just failed.
+        restart_touch_repeat_if_active(raw);
+      }
       return false;
     }
 
