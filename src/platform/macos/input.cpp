@@ -468,6 +468,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     return true;
   }
 
+  bool mouse_button_supported(int button) {
+    return button >= 1 && button <= 3;
+  }
+
   bool button_mouse(input_t &input, const int button, const bool release) {
     CGMouseButton mac_button;
     CGEventType event;

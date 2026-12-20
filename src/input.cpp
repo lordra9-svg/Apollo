@@ -491,12 +491,13 @@ namespace input {
     const auto index = static_cast<std::size_t>(packet->controllerNumber);
     auto &pending = input.pending_controller[index];
     if (packet->activeGamepadMask & (1u << index)) {
-      // Only request attach work when the slot needs allocation or a pending detach
-      // must be followed by a new attach. Repeated active reports for an already
-      // allocated slot must not renew recovery work indefinitely, and teardown
-      // never reallocates gamepads.
+      // Request attach work whenever the slot is unattached (including while an
+      // allocation is in flight, so a failed allocation is retried) or a pending
+      // detach must be followed by a new attach. Repeated active reports for an
+      // already allocated slot must not renew recovery work indefinitely, and
+      // teardown never reallocates gamepads.
       const bool needs_attach = pending.detach || input.controller_detach_in_flight[index] ||
-        (!input.controller_attached[index] && !input.controller_attach_in_flight[index]);
+        !input.controller_attached[index];
       if (!input.teardown && needs_attach) {
         pending.attach = true;
       }
@@ -1149,6 +1150,10 @@ namespace input {
               } else {
                 gamepad.id = id;
                 input->controller_attached[index] = true;
+                // A lifecycle report recorded while this allocation was in
+                // flight is satisfied by the published gamepad.
+                input->pending_controller[index].attach = false;
+                input->pending_controller[index].has_arrival = false;
               }
             }
             if (abort_alloc) {
@@ -1339,6 +1344,17 @@ namespace input {
         reconcile_task_run(input, true);
       });
     }
+  }
+
+  /**
+   * @brief Whether a VKEY is consumed by apply_shortcut().
+   * @param keyCode The client VKEY code.
+   * @return True if the key can trigger a client shortcut.
+   */
+  inline bool is_shortcut_key(short keyCode) {
+    constexpr auto VK_F1 = 0x70;
+    constexpr auto VK_F13 = 0x7C;
+    return (keyCode >= VK_F1 && keyCode <= VK_F13) || keyCode == 0x4E;
   }
 
   /**
@@ -2627,6 +2643,10 @@ namespace input {
       if (!abort_alloc) {
         input->gamepads[packet->controllerNumber].id = id;
         input->controller_attached[packet->controllerNumber] = true;
+        // A lifecycle report recorded while this allocation was in flight is
+        // satisfied by the published gamepad.
+        input->pending_controller[packet->controllerNumber].attach = false;
+        input->pending_controller[packet->controllerNumber].has_arrival = false;
       }
     }
     if (abort_alloc) {
@@ -2920,6 +2940,10 @@ namespace input {
         if (!abort_alloc) {
           gamepad.id = id;
           input->controller_attached[packet->controllerNumber] = true;
+          // A lifecycle report recorded while this allocation was in flight is
+          // satisfied by the published gamepad.
+          input->pending_controller[packet->controllerNumber].attach = false;
+          input->pending_controller[packet->controllerNumber].has_arrival = false;
         }
       }
       if (abort_alloc) {
@@ -3749,6 +3773,34 @@ namespace input {
         default:
           // Unknown input event
           return;
+      }
+    }
+
+    // Drop packets the active backend cannot represent before admission so
+    // unsupported input cannot fill the queue and trigger overflow recovery.
+    if (incoming_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ||
+        incoming_magic == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5) {
+      const auto *mouse_button = reinterpret_cast<const NV_MOUSE_BUTTON_PACKET *>(input_data.data());
+      const auto button = util::endian::big(mouse_button->button);
+      if (!platf::mouse_button_supported(button)) {
+        BOOST_LOG(debug) << "Dropping mouse button unsupported by platform backend ["sv << button << ']';
+        return;
+      }
+    } else if (incoming_magic == KEY_DOWN_EVENT_MAGIC || incoming_magic == KEY_UP_EVENT_MAGIC) {
+      const auto *keyboard = reinterpret_cast<const NV_KEYBOARD_PACKET *>(input_data.data());
+      const auto keyCode = keyboard->keyCode & 0x00FF;
+      const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
+      if (!platf::keyboard_key_identity(host_key, keyboard->flags)) {
+        // A key-down for a client shortcut key can still be consumed by
+        // apply_shortcut() using the incoming keyCode even when the mapped host
+        // key is unavailable; keep it so shortcuts keep working.
+        const bool shortcut_key_down = incoming_magic == KEY_DOWN_EVENT_MAGIC &&
+          is_shortcut_key(static_cast<short>(keyCode));
+        if (!shortcut_key_down) {
+          BOOST_LOG(debug) << "Dropping keyboard packet unsupported by platform backend ["sv
+                           << util::hex(static_cast<std::uint8_t>(keyCode)).to_string_view() << ']';
+          return;
+        }
       }
     }
 

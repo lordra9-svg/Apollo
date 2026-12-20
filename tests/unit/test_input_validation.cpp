@@ -113,6 +113,21 @@ TEST(InputPacketValidationTest, RejectsTruncatedAndMismatchedPackets) {
   }
 }
 
+TEST(PlatformMouseButtonSupportTest, MatchesBackendCapabilities) {
+  EXPECT_TRUE(platf::mouse_button_supported(1));
+  EXPECT_TRUE(platf::mouse_button_supported(2));
+  EXPECT_TRUE(platf::mouse_button_supported(3));
+#ifdef __APPLE__
+  EXPECT_FALSE(platf::mouse_button_supported(4));
+  EXPECT_FALSE(platf::mouse_button_supported(5));
+#else
+  EXPECT_TRUE(platf::mouse_button_supported(4));
+  EXPECT_TRUE(platf::mouse_button_supported(5));
+#endif
+  EXPECT_FALSE(platf::mouse_button_supported(0));
+  EXPECT_FALSE(platf::mouse_button_supported(6));
+}
+
 TEST(PlatformKeyboardIdentityTest, MapsAliasesToBackendKeyIdentity) {
   constexpr uint16_t right_windows = 0x5C;
   constexpr uint16_t apps = 0x5D;

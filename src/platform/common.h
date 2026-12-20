@@ -809,6 +809,13 @@ namespace platf {
   bool move_mouse(input_t &input, int deltaX, int deltaY);
   bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
   bool button_mouse(input_t &input, int button, bool release);
+
+  /**
+   * @brief Check whether the platform backend can inject a mouse button.
+   * @param button Moonlight mouse button id (BUTTON_LEFT through BUTTON_X2).
+   * @return True if button_mouse() can represent the button.
+   */
+  bool mouse_button_supported(int button);
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);

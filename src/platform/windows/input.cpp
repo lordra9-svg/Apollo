@@ -583,6 +583,10 @@ namespace platf {
     return send_input(i);
   }
 
+  bool mouse_button_supported(int button) {
+    return button >= 1 && button <= 5;
+  }
+
   void scroll(input_t &input, int distance) {
     INPUT i {};
 

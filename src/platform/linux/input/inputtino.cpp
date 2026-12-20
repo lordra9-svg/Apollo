@@ -61,6 +61,10 @@ namespace platf {
     return true;
   }
 
+  bool mouse_button_supported(int button) {
+    return button >= 1 && button <= 5;
+  }
+
   void scroll(input_t &input, int high_res_distance) {
     auto raw = (input_raw_t *) input.get();
     platf::mouse::scroll(raw, high_res_distance);
