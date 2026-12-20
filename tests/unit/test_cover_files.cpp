@@ -16,6 +16,7 @@
 #include <vector>
 
 #ifndef _WIN32
+  #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
   #if defined(__linux__)
@@ -162,13 +163,18 @@ TEST(CoverFileReplaceTest, StagingIsOwnerOnlyAndNewDestinationUsesUmask) {
   ASSERT_EQ(::stat(temp.c_str(), &staged_stat), 0);
   EXPECT_EQ(staged_stat.st_mode & 07777, 0600);
 
-  const mode_t current_umask = ::umask(0);
-  ::umask(current_umask);
+  const std::string reference = (dir / "reference.png").string();
+  const int reference_fd = ::open(reference.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+  ASSERT_GE(reference_fd, 0);
+  ::close(reference_fd);
+  struct stat reference_stat {};
+  ASSERT_EQ(::stat(reference.c_str(), &reference_stat), 0);
+
   ASSERT_TRUE(http::replace_file(temp, target));
 
   struct stat target_stat {};
   ASSERT_EQ(::stat(target.c_str(), &target_stat), 0);
-  EXPECT_EQ(target_stat.st_mode & 07777, static_cast<mode_t>(0666) & ~current_umask & 07777);
+  EXPECT_EQ(target_stat.st_mode & 07777, reference_stat.st_mode & 07777);
   EXPECT_EQ(read_contents(target), "new");
 
   std::error_code ec;

@@ -40,6 +40,8 @@
   #include <unistd.h>
   #if defined(__linux__)
     #include <sys/xattr.h>
+  #elif defined(__APPLE__)
+    #include <sys/acl.h>
   #endif
 #endif
 
@@ -99,42 +101,73 @@ namespace {
 
 #ifndef _WIN32
   #if defined(__linux__)
-  bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file) {
-    constexpr const char *acl_xattr = "system.posix_acl_access";
-    const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
-    if (acl_size <= 0) {
-      if (acl_size < 0 && errno != ENODATA) {
+    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
+      (void) temp_file;
+      constexpr const char *acl_xattr = "system.posix_acl_access";
+      const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
+      if (acl_size <= 0) {
+        if (acl_size < 0 && errno != ENODATA) {
+          BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
+          return false;
+        }
+        if (::fremovexattr(temp_fd, acl_xattr) != 0 && errno != ENODATA) {
+          BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(errno);
+          return false;
+        }
+        return true;
+      }
+
+      std::vector<char> acl(static_cast<std::size_t>(acl_size));
+      const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
+      if (read_size < 0) {
         BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
         return false;
       }
-      if (::fremovexattr(temp_fd, acl_xattr) != 0 && errno != ENODATA) {
-        BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(errno);
+      if (static_cast<std::size_t>(read_size) != acl.size()) {
+        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
+        return false;
+      }
+      if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
+        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(errno);
         return false;
       }
       return true;
     }
+  #elif defined(__APPLE__)
+    bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
+      acl_t target_acl = ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
+      if (!target_acl && errno != ENOENT) {
+        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
+        return false;
+      }
 
-    std::vector<char> acl(static_cast<std::size_t>(acl_size));
-    const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
-    if (read_size < 0) {
-      BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
-      return false;
+      acl_t acl_to_set = target_acl;
+      if (!acl_to_set) {
+        // macOS reports ENOENT when an existing file has no extended ACL.
+        // Install an empty ACL on the sibling so inherited directory default
+        // entries cannot widen access.
+        acl_to_set = ::acl_init(0);
+        if (!acl_to_set) {
+          BOOST_LOG(error) << "Couldn't create empty ACL for [" << file << "]: " << std::strerror(errno);
+          return false;
+        }
+      }
+
+      const int result = ::acl_set_file(temp_file.c_str(), ACL_TYPE_EXTENDED, acl_to_set);
+      const int err = result == 0 ? 0 : errno;
+      ::acl_free(acl_to_set);
+      if (result != 0) {
+        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
+        return false;
+      }
+      return true;
     }
-    if (static_cast<std::size_t>(read_size) != acl.size()) {
-      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
-      return false;
-    }
-    if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
-      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(errno);
-      return false;
-    }
-    return true;
-  }
   #else
-  bool copy_posix_acl(int, int, const std::string &file) {
-    BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
-    return false;
-  }
+    bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
+      (void) temp_file;
+      BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
+      return false;
+    }
   #endif
 #endif
 }  // namespace
@@ -325,6 +358,7 @@ namespace http {
     return true;
 #else
     struct stat target_stat {};
+    bool created_placeholder = false;
     const int target_fd = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
     if (target_fd >= 0) {
       if (::fstat(target_fd, &target_stat) != 0) {
@@ -351,7 +385,7 @@ namespace http {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
         metadata_ok = false;
-      } else if (!copy_posix_acl(target_fd, temp_fd, file)) {
+      } else if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
         metadata_ok = false;
       }
       ::close(temp_fd);
@@ -364,20 +398,40 @@ namespace http {
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
     } else {
-      // Staging files are created owner-only; a brand-new destination should
-      // retain normal new-file permissions (respecting the process umask).
+      // Create an empty placeholder with normal new-file permissions (kernel
+      // applies the current umask without mutating process-global state), then
+      // apply that mode to the owner-only staging file before renaming it over.
+      const int placeholder_fd = ::open(file.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+      if (placeholder_fd < 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't create ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      created_placeholder = true;
+      struct stat placeholder_stat {};
+      if (::fstat(placeholder_fd, &placeholder_stat) != 0) {
+        const int err = errno;
+        ::close(placeholder_fd);
+        ::unlink(file.c_str());
+        created_placeholder = false;
+        BOOST_LOG(error) << "Couldn't stat ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      ::close(placeholder_fd);
+
       const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
       if (temp_fd < 0) {
         const int err = errno;
+        ::unlink(file.c_str());
+        created_placeholder = false;
         BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
         return false;
       }
-      const mode_t current_umask = ::umask(0);
-      ::umask(current_umask);
-      const mode_t new_mode = static_cast<mode_t>(0666) & ~current_umask;
-      if (::fchmod(temp_fd, new_mode) != 0) {
+      if (::fchmod(temp_fd, placeholder_stat.st_mode & 07777) != 0) {
         const int err = errno;
         ::close(temp_fd);
+        ::unlink(file.c_str());
+        created_placeholder = false;
         BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
         return false;
       }
@@ -387,6 +441,9 @@ namespace http {
     std::error_code ec;
     std::filesystem::rename(temp_file, file, ec);
     if (ec) {
+      if (created_placeholder) {
+        ::unlink(file.c_str());
+      }
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
       return false;
     }
