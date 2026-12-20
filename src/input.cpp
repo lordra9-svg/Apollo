@@ -743,6 +743,9 @@ namespace input {
       }
       if (attempt_pen) {
         input->pen_cancel_pending = !pen_ok;
+        if (pen_ok) {
+          input->accepted_pen_buttons = 0;
+        }
       }
       discard_queued_contact_input_locked(*input, input->touch_cancel_pending, input->pen_cancel_pending);
     }
@@ -3237,10 +3240,6 @@ namespace input {
           const auto generation = ++gamepad.back_timeout_generation;
           auto f = [input, controller = packet->controllerNumber, expected_id, generation]() {
             auto &gamepad = input->gamepads[controller];
-            auto reconcile_pending = [&input]() {
-              std::lock_guard<std::mutex> lg(input->input_queue_lock);
-              return input->reconcile_pending;
-            };
             if (gamepad.id != expected_id || gamepad.back_timeout_generation != generation) {
               return;
             }
@@ -3274,9 +3273,11 @@ namespace input {
               return;
             }
 
-            // Release Home button unless teardown/reconciliation is aborting this timer.
+            // Release Home promptly even if reconciliation is pending; clearing the
+            // local bit without sending Home-up would leave the host holding Home
+            // while preserved queued input drains.
             state.buttonFlags &= ~platf::HOME;
-            if (!platf_input.get() || reconcile_pending()) {
+            if (!platf_input.get()) {
               return;
             }
             platf::gamepad_update(platf_input, gamepad.id, state);

@@ -551,16 +551,19 @@ namespace http {
         return false;
       }
 
+      // Restore ownership, then the destination ACL, and finally the mode/mask.
+      // Setting the final mode before copying the ACL could briefly expose staged
+      // bytes under broader inherited ACL entries until the ACL replacement lands.
       bool metadata_ok = true;
       if (::fchown(temp_fd, target_stat.st_uid, target_stat.st_gid) != 0) {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
         metadata_ok = false;
+      } else if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
+        metadata_ok = false;
       } else if (::fchmod(temp_fd, target_stat.st_mode & 07777) != 0) {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
-        metadata_ok = false;
-      } else if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
         metadata_ok = false;
       }
       ::close(temp_fd);
