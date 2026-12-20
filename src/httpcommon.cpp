@@ -389,7 +389,7 @@ namespace http {
         BOOST_LOG(error) << "Couldn't create staging directory ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
         return nullptr;
       }
-      const int dir_fd = ::open(staging_dir.c_str(), O_RDONLY | O_CLOEXEC);
+      const int dir_fd = ::open(staging_dir.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
       if (dir_fd < 0) {
         const int err = errno;
         ::rmdir(staging_dir.c_str());
@@ -426,7 +426,7 @@ namespace http {
       ::close(dir_fd);
     }
 #endif
-    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
 #if defined(__APPLE__)
       if (!staging_dir.empty()) {
@@ -498,11 +498,34 @@ namespace http {
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {file};
     if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-      if (!ReplaceFileW(target_path.c_str(), temp_path.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
-        return false;
+      const std::filesystem::path backup_path {make_temp_file_path(file)};
+      if (ReplaceFileW(
+            target_path.c_str(),
+            temp_path.c_str(),
+            backup_path.c_str(),
+            REPLACEFILE_WRITE_THROUGH,
+            nullptr,
+            nullptr)) {
+        if (!DeleteFileW(backup_path.c_str())) {
+          BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        }
+        return true;
       }
-      return true;
+
+      const DWORD error = GetLastError();
+      const bool original_present = GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+      const bool backup_present = GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << error;
+      if (!original_present && backup_present) {
+        if (!MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+          BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        }
+      } else if (original_present && backup_present) {
+        if (!DeleteFileW(backup_path.c_str())) {
+          BOOST_LOG(warning) << "Couldn't remove failed replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        }
+      }
+      return false;
     }
     if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
@@ -511,7 +534,6 @@ namespace http {
     return true;
 #else
     struct stat target_stat {};
-    bool created_placeholder = false;
     const int target_fd = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
     if (target_fd >= 0) {
       if (::fstat(target_fd, &target_stat) != 0) {
@@ -521,7 +543,7 @@ namespace http {
         return false;
       }
 
-      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
+      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
       if (temp_fd < 0) {
         const int err = errno;
         ::close(target_fd);
@@ -551,63 +573,63 @@ namespace http {
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
     } else {
-      // Create an empty placeholder with normal new-file permissions (kernel
-      // applies the current umask without mutating process-global state), then
-      // apply that mode to the owner-only staging file before renaming it over.
-      const int placeholder_fd = ::open(file.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
-      if (placeholder_fd < 0) {
-        const int err = errno;
-        BOOST_LOG(error) << "Couldn't create ["sv << file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      created_placeholder = true;
-      struct stat placeholder_stat {};
-      if (::fstat(placeholder_fd, &placeholder_stat) != 0) {
-        const int err = errno;
-        ::close(placeholder_fd);
-        ::unlink(file.c_str());
-        created_placeholder = false;
-        BOOST_LOG(error) << "Couldn't stat ["sv << file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      ::close(placeholder_fd);
+      // Learn normal new-file permissions (and inherited ACL on macOS) from a
+      // unique sibling probe instead of touching the shared destination path.
+      const std::filesystem::path target_path {file};
+      const std::filesystem::path parent = target_path.parent_path();
+      const std::string probe_name = ".probe-" + uuid_util::uuid_t::generate().string();
+      const std::string probe_path = (parent.empty() ? std::filesystem::path(probe_name) : (parent / probe_name)).string();
 
-      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
+      const int probe_fd = ::open(probe_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+      if (probe_fd < 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't create probe ["sv << probe_path << "]: "sv << std::strerror(err);
+        return false;
+      }
+      struct stat probe_stat {};
+      if (::fstat(probe_fd, &probe_stat) != 0) {
+        const int err = errno;
+        ::close(probe_fd);
+        ::unlink(probe_path.c_str());
+        BOOST_LOG(error) << "Couldn't stat probe ["sv << probe_path << "]: "sv << std::strerror(err);
+        return false;
+      }
+      ::close(probe_fd);
+
+      bool new_ok = true;
+      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
       if (temp_fd < 0) {
         const int err = errno;
-        ::unlink(file.c_str());
-        created_placeholder = false;
         BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      if (::fchmod(temp_fd, placeholder_stat.st_mode & 07777) != 0) {
-        const int err = errno;
-        ::close(temp_fd);
-        ::unlink(file.c_str());
-        created_placeholder = false;
-        BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
-        return false;
-      }
+        new_ok = false;
+      } else {
+        if (::fchmod(temp_fd, probe_stat.st_mode & 07777) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
+          new_ok = false;
+        }
 #if defined(__APPLE__)
-      // Staging lives in a cleared-ACL directory, while the placeholder inherited
-      // the destination directory's ACL. Copy that policy onto staging before
-      // publishing the brand-new file.
-      if (!copy_posix_acl(-1, -1, file, temp_file)) {
+        else if (!copy_posix_acl(-1, -1, probe_path, temp_file)) {
+          // Staging lives in a cleared-ACL directory, while the probe inherited
+          // the destination directory's ACL. Copy that policy onto staging.
+          new_ok = false;
+        }
+#endif
         ::close(temp_fd);
-        ::unlink(file.c_str());
-        created_placeholder = false;
+      }
+      if (::unlink(probe_path.c_str()) != 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
+        new_ok = false;
+      }
+      if (!new_ok) {
         return false;
       }
-#endif
-      ::close(temp_fd);
     }
 
     std::error_code ec;
     std::filesystem::rename(temp_file, file, ec);
     if (ec) {
-      if (created_placeholder) {
-        ::unlink(file.c_str());
-      }
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
       return false;
     }

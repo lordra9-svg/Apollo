@@ -462,6 +462,13 @@ TEST(CoverFileReplaceTest, ReplaceFilePreservesRestrictiveWindowsDacl) {
   EXPECT_EQ(read_contents(target), "new");
   EXPECT_EQ(read_dacl_sddl(target_wide), target_dacl_before);
 
+  std::size_t directory_entries = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    (void) entry;
+    ++directory_entries;
+  }
+  EXPECT_EQ(directory_entries, 1u);
+
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 #else
