@@ -512,10 +512,10 @@ namespace http {
         return true;
       }
 
-      const DWORD error = GetLastError();
+      const DWORD replace_error = GetLastError();
       const bool original_present = GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES;
       const bool backup_present = GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES;
-      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << error;
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
       if (!original_present && backup_present) {
         if (!MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
           BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << GetLastError();
