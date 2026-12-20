@@ -158,8 +158,10 @@ namespace platf::keyboard {
     if (raw->keyboard) {
       if (release) {
         (*raw->keyboard).release(modcode);
+        raw->keyboard_pressed_keys.erase(modcode);
       } else {
         (*raw->keyboard).press(modcode);
+        raw->keyboard_pressed_keys.insert(modcode);
       }
     }
   }
@@ -174,9 +176,20 @@ namespace platf::keyboard {
       auto hex_unicode = to_hex(utf32_str);
       BOOST_LOG(debug) << "Unicode, typing U+"sv << hex_unicode;
 
+      // inputtino::Keyboard::release() removes every matching entry from the
+      // backend repeat list and emits a key-up. Leave held modifiers (including
+      // generic modifiers canonicalized to these left VKEYs) untouched so
+      // Unicode injection preserves modifier ownership and backend repeat state.
+      const bool left_ctrl_held = raw->keyboard_pressed_keys.find(0xA2) != raw->keyboard_pressed_keys.end();
+      const bool left_shift_held = raw->keyboard_pressed_keys.find(0xA0) != raw->keyboard_pressed_keys.end();
+
       /* pressing <CTRL> + <SHIFT> + U */
-      (*raw->keyboard).press(0xA2);  // LEFTCTRL
-      (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+      if (!left_ctrl_held) {
+        (*raw->keyboard).press(0xA2);  // LEFTCTRL
+      }
+      if (!left_shift_held) {
+        (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+      }
       (*raw->keyboard).press(0x55);  // U
       (*raw->keyboard).release(0x55);  // U
 
@@ -194,8 +207,12 @@ namespace platf::keyboard {
       }
 
       /* releasing <SHIFT> and <CTRL> */
-      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
-      (*raw->keyboard).release(0xA2);  // LEFTCTRL
+      if (!left_shift_held) {
+        (*raw->keyboard).release(0xA0);  // LEFTSHIFT
+      }
+      if (!left_ctrl_held) {
+        (*raw->keyboard).release(0xA2);  // LEFTCTRL
+      }
     }
   }
 }  // namespace platf::keyboard

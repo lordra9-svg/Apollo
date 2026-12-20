@@ -62,6 +62,8 @@ namespace platf {
     // All devices are wrapped in Result because it might be that we aren't able to create them (ex: udev permission denied)
     inputtino::Result<inputtino::Mouse> mouse;
     inputtino::Result<inputtino::Keyboard> keyboard;
+    /// Canonical key codes currently held through keyboard_update().
+    std::set<std::uint16_t> keyboard_pressed_keys;
 
     /**
      * A list of gamepads that are currently connected.

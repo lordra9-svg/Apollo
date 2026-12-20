@@ -314,6 +314,7 @@ namespace input {
     std::uint64_t latest_dropped_pointer_motion_sequence {};
     std::uint64_t last_processed_pointer_motion_sequence {};
     bool last_processed_pointer_motion_delivered {true};
+    bool last_processed_pointer_motion_stale {};
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
@@ -408,12 +409,16 @@ namespace input {
     input.left_release_right_click_motion_delivered = false;
   }
 
-  void record_pointer_motion_result(const std::shared_ptr<input_t> &input, std::uint64_t motion_sequence, bool delivered) {
+  void record_pointer_motion_result(const std::shared_ptr<input_t> &input, std::uint64_t motion_sequence, bool delivered, bool absolute_motion) {
     std::lock_guard<std::mutex> lg(input->input_queue_lock);
     input->last_processed_pointer_motion_sequence = motion_sequence;
     input->last_processed_pointer_motion_delivered = delivered;
     if (delivered) {
-      if (!input->reconcile_pending && motion_sequence > input->latest_dropped_pointer_motion_sequence) {
+      // Only an absolute move restores a known pointer position. A relative move
+      // after a dropped or failed delta still starts from the wrong host position.
+      if (absolute_motion &&
+          !input->reconcile_pending &&
+          motion_sequence > input->latest_dropped_pointer_motion_sequence) {
         input->pointer_motion_stale = false;
       }
     } else {
@@ -421,12 +426,14 @@ namespace input {
         std::max(input->latest_dropped_pointer_motion_sequence, motion_sequence);
       input->pointer_motion_stale = true;
     }
+    input->last_processed_pointer_motion_stale = input->pointer_motion_stale;
     if (input->left_release_right_click_pending &&
         !input->left_release_right_click_motion_resolved &&
         input->left_release_right_click_motion_marker > 0 &&
         motion_sequence == input->left_release_right_click_motion_marker) {
       input->left_release_right_click_motion_resolved = true;
-      input->left_release_right_click_motion_delivered = delivered;
+      input->left_release_right_click_motion_delivered =
+        delivered && !input->last_processed_pointer_motion_stale;
     }
   }
 
@@ -1613,7 +1620,7 @@ namespace input {
       input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
     }
     const bool delivered = platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
-    record_pointer_motion_result(input, motion_sequence, delivered);
+    record_pointer_motion_result(input, motion_sequence, delivered, false);
   }
 
   touch_scale_t compute_touch_scale(int stream_width, int stream_height, int display_width, int display_height) {
@@ -1745,7 +1752,7 @@ namespace input {
     // Prevent divide by zero; reject before mutating the left-button delay state.
     if (width <= 0.0f || height <= 0.0f) {
       BOOST_LOG(warning) << "Moonlight passed invalid dimensions"sv;
-      record_pointer_motion_result(input, motion_sequence, false);
+      record_pointer_motion_result(input, motion_sequence, false, true);
 
       return;
     }
@@ -1762,14 +1769,14 @@ namespace input {
 
     auto tpcoords = client_to_touchport(input, x / width, y / height);
     if (!tpcoords) {
-      record_pointer_motion_result(input, motion_sequence, false);
+      record_pointer_motion_result(input, motion_sequence, false, true);
       return;
     }
 
     auto abs_port = platform_touch_port(input->touch_port);
 
     const bool delivered = platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
-    record_pointer_motion_result(input, motion_sequence, delivered);
+    record_pointer_motion_result(input, motion_sequence, delivered, true);
   }
 
   void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet) {
@@ -2457,9 +2464,10 @@ namespace input {
 
       if (action == key_press_action_e::SHARED_ACTIVE) {
         // Another session already holds this backend key; share ownership without
-        // resending keydown or repeat state.
+        // resending keydown, but hand repeat ownership to the newly held key.
         input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid};
         input->held_key_synthetic_modifiers[client_kpid] = synthetic_modifiers;
+        schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
         update_shortcutFlags(&input->shortcutFlags, host_key, false);
         return;
       }
@@ -3538,7 +3546,8 @@ namespace input {
       if (payload_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 &&
           input->last_processed_pointer_motion_sequence > 0 &&
           input->last_processed_pointer_motion_sequence <= entry.pointer_motion_marker &&
-          !input->last_processed_pointer_motion_delivered) {
+          (!input->last_processed_pointer_motion_delivered ||
+           input->last_processed_pointer_motion_stale)) {
         ++input->dropped_input_count;
         reject_button_down = true;
       }
@@ -3989,8 +3998,9 @@ namespace input {
                     input->last_processed_pointer_motion_sequence >= *right_click_marker) {
                   input->left_release_right_click_motion_resolved = true;
                   input->left_release_right_click_motion_delivered =
-                    input->last_processed_pointer_motion_sequence > *right_click_marker ||
-                    input->last_processed_pointer_motion_delivered;
+                    (input->last_processed_pointer_motion_sequence > *right_click_marker ||
+                     input->last_processed_pointer_motion_delivered) &&
+                    !input->last_processed_pointer_motion_stale;
                 }
               }
             }
