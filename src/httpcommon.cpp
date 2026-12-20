@@ -64,6 +64,9 @@ namespace {
   constexpr long DOWNLOAD_MAX_FILE_SIZE = 10L * 1024L * 1024L;
   constexpr long DOWNLOAD_LOW_SPEED_LIMIT = 1024;
   constexpr long DOWNLOAD_LOW_SPEED_TIME_SECONDS = 10;
+#if defined(__APPLE__)
+  constexpr const char *MACOS_STAGING_DIR_PREFIX = ".stage-";
+#endif
 
   struct download_write_ctx_t {
     FILE *file;
@@ -104,23 +107,45 @@ namespace {
     bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
       (void) temp_file;
       constexpr const char *acl_xattr = "system.posix_acl_access";
-      const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
-      if (acl_size <= 0) {
-        if (acl_size < 0 && errno != ENODATA) {
-          BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
-          return false;
-        }
-        if (::fremovexattr(temp_fd, acl_xattr) != 0 && errno != ENODATA) {
-          BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(errno);
-          return false;
+      auto acl_supported = [](int err) {
+        return err == EOPNOTSUPP || err == ENOTSUP;
+      };
+      auto clear_inherited_acl = [&]() {
+        if (::fremovexattr(temp_fd, acl_xattr) != 0) {
+          const int err = errno;
+          if (err != ENODATA && !acl_supported(err)) {
+            BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(err);
+            return false;
+          }
         }
         return true;
+      };
+
+      const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
+      if (acl_size < 0) {
+        const int err = errno;
+        if (err == ENODATA) {
+          return clear_inherited_acl();
+        }
+        if (acl_supported(err)) {
+          // Filesystem has no POSIX ACL support; there is no ACL metadata to preserve.
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
+        return false;
+      }
+      if (acl_size == 0) {
+        return clear_inherited_acl();
       }
 
       std::vector<char> acl(static_cast<std::size_t>(acl_size));
       const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
       if (read_size < 0) {
-        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
+        const int err = errno;
+        if (acl_supported(err)) {
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
         return false;
       }
       if (static_cast<std::size_t>(read_size) != acl.size()) {
@@ -128,17 +153,31 @@ namespace {
         return false;
       }
       if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
-        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(errno);
+        const int err = errno;
+        if (acl_supported(err)) {
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
         return false;
       }
       return true;
     }
   #elif defined(__APPLE__)
     bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
+      auto acl_supported = [](int err) {
+        return err == EOPNOTSUPP || err == ENOTSUP;
+      };
+
       acl_t target_acl = ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
-      if (!target_acl && errno != ENOENT) {
-        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
-        return false;
+      if (!target_acl) {
+        const int err = errno;
+        if (acl_supported(err)) {
+          return true;
+        }
+        if (err != ENOENT) {
+          BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
+          return false;
+        }
       }
 
       acl_t acl_to_set = target_acl;
@@ -157,6 +196,9 @@ namespace {
       const int err = result == 0 ? 0 : errno;
       ::acl_free(acl_to_set);
       if (result != 0) {
+        if (acl_supported(err)) {
+          return true;
+        }
         BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
         return false;
       }
@@ -324,25 +366,86 @@ namespace http {
     const std::filesystem::path target {file};
     const std::filesystem::path parent = target.parent_path();
     const std::string temp_name = ".tmp-" + uuid_util::uuid_t::generate().string();
+#if defined(__APPLE__)
+    const std::string stage_name = MACOS_STAGING_DIR_PREFIX + uuid_util::uuid_t::generate().string();
+    const std::filesystem::path stage_dir = parent.empty() ? std::filesystem::path(stage_name) : (parent / stage_name);
+    return (stage_dir / temp_name).string();
+#else
     return parent.empty() ? temp_name : (parent / temp_name).string();
+#endif
   }
 
   std::FILE *open_staging_file(const std::string &path) {
 #ifdef _WIN32
     return std::fopen(path.c_str(), "wb");
 #else
+#if defined(__APPLE__)
+    // Create the private staging directory and clear its inherited ACL before
+    // any staging file exists, closing the open-to-ACL-clear race for readers.
+    const std::filesystem::path staging_dir = std::filesystem::path(path).parent_path();
+    if (!staging_dir.empty()) {
+      if (::mkdir(staging_dir.c_str(), 0700) != 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't create staging directory ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
+        return nullptr;
+      }
+      const int dir_fd = ::open(staging_dir.c_str(), O_RDONLY | O_CLOEXEC);
+      if (dir_fd < 0) {
+        const int err = errno;
+        ::rmdir(staging_dir.c_str());
+        BOOST_LOG(error) << "Couldn't open staging directory ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
+        return nullptr;
+      }
+      acl_t empty_dir_acl = ::acl_init(0);
+      if (!empty_dir_acl) {
+        const int err = errno;
+        ::close(dir_fd);
+        ::rmdir(staging_dir.c_str());
+        errno = err;
+        BOOST_LOG(error) << "Couldn't create empty ACL for ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
+        return nullptr;
+      }
+      const int dir_acl_result = ::acl_set_fd_np(dir_fd, empty_dir_acl, ACL_TYPE_EXTENDED);
+      const int dir_acl_err = dir_acl_result == 0 ? 0 : errno;
+      ::acl_free(empty_dir_acl);
+      if (dir_acl_result != 0 && dir_acl_err != EOPNOTSUPP && dir_acl_err != ENOTSUP) {
+        ::close(dir_fd);
+        ::rmdir(staging_dir.c_str());
+        errno = dir_acl_err;
+        BOOST_LOG(error) << "Couldn't clear inherited ACL for ["sv << staging_dir.string() << "]: "sv << std::strerror(dir_acl_err);
+        return nullptr;
+      }
+      if (::fchmod(dir_fd, 0700) != 0) {
+        const int err = errno;
+        ::close(dir_fd);
+        ::rmdir(staging_dir.c_str());
+        errno = err;
+        BOOST_LOG(error) << "Couldn't set permissions for ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
+        return nullptr;
+      }
+      ::close(dir_fd);
+    }
+#endif
     const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) {
+#if defined(__APPLE__)
+      if (!staging_dir.empty()) {
+        ::rmdir(staging_dir.c_str());
+      }
+#endif
       return nullptr;
     }
 #if defined(__APPLE__)
-    // Mode 0600 does not remove an inherited macOS allow ACL from the parent
-    // directory. Clear it before returning the file for writing any content.
+    // Re-check the staging file itself before returning it for writing content;
+    // EOPNOTSUPP/ENOTSUP means the filesystem has no ACL metadata to clear.
     acl_t empty_acl = ::acl_init(0);
     if (!empty_acl) {
       const int err = errno;
       ::close(fd);
       ::unlink(path.c_str());
+      if (!staging_dir.empty()) {
+        ::rmdir(staging_dir.c_str());
+      }
       errno = err;
       BOOST_LOG(error) << "Couldn't create empty ACL for ["sv << path << "]: "sv << std::strerror(err);
       return nullptr;
@@ -350,9 +453,12 @@ namespace http {
     const int acl_result = ::acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED);
     const int acl_err = acl_result == 0 ? 0 : errno;
     ::acl_free(empty_acl);
-    if (acl_result != 0) {
+    if (acl_result != 0 && acl_err != EOPNOTSUPP && acl_err != ENOTSUP) {
       ::close(fd);
       ::unlink(path.c_str());
+      if (!staging_dir.empty()) {
+        ::rmdir(staging_dir.c_str());
+      }
       errno = acl_err;
       BOOST_LOG(error) << "Couldn't clear inherited ACL for ["sv << path << "]: "sv << std::strerror(acl_err);
       return nullptr;
@@ -363,6 +469,11 @@ namespace http {
       const int err = errno;
       ::close(fd);
       ::unlink(path.c_str());
+#if defined(__APPLE__)
+      if (!staging_dir.empty()) {
+        ::rmdir(staging_dir.c_str());
+      }
+#endif
       errno = err;
       return nullptr;
     }
@@ -370,11 +481,30 @@ namespace http {
 #endif
   }
 
+  void cleanup_staging_file(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+#if defined(__APPLE__)
+    const std::filesystem::path staging_dir = std::filesystem::path(path).parent_path();
+    if (!staging_dir.empty() &&
+        staging_dir.filename().string().rfind(MACOS_STAGING_DIR_PREFIX, 0) == 0) {
+      std::filesystem::remove(staging_dir, ec);
+    }
+#endif
+  }
+
   bool replace_file(const std::string &temp_file, const std::string &file) {
 #ifdef _WIN32
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {file};
-    if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      if (!ReplaceFileW(target_path.c_str(), temp_path.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
+        return false;
+      }
+      return true;
+    }
+    if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
       return false;
     }
@@ -458,6 +588,17 @@ namespace http {
         BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
         return false;
       }
+#if defined(__APPLE__)
+      // Staging lives in a cleared-ACL directory, while the placeholder inherited
+      // the destination directory's ACL. Copy that policy onto staging before
+      // publishing the brand-new file.
+      if (!copy_posix_acl(-1, -1, file, temp_file)) {
+        ::close(temp_fd);
+        ::unlink(file.c_str());
+        created_placeholder = false;
+        return false;
+      }
+#endif
       ::close(temp_fd);
     }
 
@@ -470,6 +611,9 @@ namespace http {
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
       return false;
     }
+#if defined(__APPLE__)
+    cleanup_staging_file(temp_file);
+#endif
     return true;
 #endif
   }
@@ -534,13 +678,11 @@ namespace http {
     }
 
     if (!success) {
-      std::error_code ec;
-      std::filesystem::remove(temp_file, ec);
+      cleanup_staging_file(temp_file);
       return false;
     }
     if (!replace_file(temp_file, file)) {
-      std::error_code ec;
-      std::filesystem::remove(temp_file, ec);
+      cleanup_staging_file(temp_file);
       return false;
     }
     return true;

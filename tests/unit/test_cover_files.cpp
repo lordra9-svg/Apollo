@@ -22,7 +22,9 @@
   #if defined(__linux__)
     #include <sys/xattr.h>
   #elif defined(__APPLE__)
+    #include <membership.h>
     #include <sys/acl.h>
+    #include <uuid/uuid.h>
   #endif
 #endif
 
@@ -30,6 +32,14 @@ namespace {
   std::string read_contents(const std::string &path) {
     std::ifstream input(path, std::ios::binary);
     return std::string {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  }
+
+  void ensure_parent_directory(const std::string &path) {
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(parent, ec);
+    }
   }
 
 #if defined(__APPLE__)
@@ -43,9 +53,17 @@ namespace {
     if (::acl_create_entry(&acl, &entry) == 0 &&
         ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0) {
       uid_t uid = 65534;
+      uuid_t uid_uuid {};
+      if (::mbr_uid_to_uuid(uid, uid_uuid) != 0) {
+        uid = ::getuid();
+        if (::mbr_uid_to_uuid(uid, uid_uuid) != 0) {
+          ::acl_free(acl);
+          return false;
+        }
+      }
       acl_permset_t permset {};
       acl_flagset_t flags {};
-      if (::acl_set_qualifier(entry, &uid) == 0 &&
+      if (::acl_set_qualifier(entry, uid_uuid) == 0 &&
           ::acl_get_permset(entry, &permset) == 0 &&
           ::acl_add_perm(permset, ACL_READ_DATA) == 0 &&
           ::acl_set_permset(entry, permset) == 0 &&
@@ -72,6 +90,7 @@ TEST(CoverFileReplaceTest, ReplacesTargetAndPreservesOldOnFailure) {
     std::ofstream out(target, std::ios::binary | std::ios::trunc);
     out << "old";
   }
+  ensure_parent_directory(temp);
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     out << "new";
@@ -94,16 +113,28 @@ TEST(CoverFileReplaceTest, ReplacesTargetAndPreservesOldOnFailure) {
 TEST(CoverFileReplaceTest, TempPathUsesShortNameInSameParent) {
   const auto dir = std::filesystem::temp_directory_path() / "sunshine_cover_path_test";
   const auto temp = std::filesystem::path(http::make_temp_file_path((dir / "cover.png").string()));
+#if defined(__APPLE__)
+  EXPECT_EQ(temp.parent_path().parent_path(), dir);
+#else
   EXPECT_EQ(temp.parent_path(), dir);
+#endif
   EXPECT_LT(temp.filename().string().size(), 64u);
 
   const auto long_target = (dir / std::string(224, 'x')).string();
   const auto long_temp = std::filesystem::path(http::make_temp_file_path(long_target));
+#if defined(__APPLE__)
+  EXPECT_EQ(long_temp.parent_path().parent_path(), dir);
+#else
   EXPECT_EQ(long_temp.parent_path(), dir);
+#endif
   EXPECT_EQ(long_temp.filename().string().size(), temp.filename().string().size());
 
   const auto relative_temp = std::filesystem::path(http::make_temp_file_path("cover.png"));
+#if defined(__APPLE__)
+  EXPECT_EQ(relative_temp.parent_path().parent_path(), std::filesystem::path {});
+#else
   EXPECT_TRUE(relative_temp.parent_path().empty());
+#endif
   EXPECT_LT(relative_temp.filename().string().size(), 64u);
 }
 
@@ -123,6 +154,7 @@ TEST(CoverFileReplaceTest, RejectsNonWritableExistingTarget) {
     std::ofstream out(target, std::ios::binary | std::ios::trunc);
     out << "old";
   }
+  ensure_parent_directory(temp);
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     out << "new";
@@ -151,6 +183,7 @@ TEST(CoverFileReplaceTest, PreservesExistingModeAndOwnership) {
     std::ofstream out(target, std::ios::binary | std::ios::trunc);
     out << "old";
   }
+  ensure_parent_directory(temp);
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     out << "new";
@@ -226,6 +259,7 @@ TEST(CoverFileReplaceTest, PreservesPosixAcl) {
     std::ofstream out(target, std::ios::binary | std::ios::trunc);
     out << "old";
   }
+  ensure_parent_directory(temp);
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     out << "new";
@@ -311,6 +345,14 @@ TEST(CoverFileReplaceTest, StagingClearsInheritedAcl) {
   }
   EXPECT_EQ(staged_acl, nullptr);
   EXPECT_EQ(errno, ENOENT);
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  acl_t target_acl = ::acl_get_file(target.c_str(), ACL_TYPE_EXTENDED);
+  EXPECT_NE(target_acl, nullptr);
+  if (target_acl) {
+    ::acl_free(target_acl);
+  }
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(temp).parent_path()));
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

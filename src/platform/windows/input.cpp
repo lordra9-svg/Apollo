@@ -742,6 +742,7 @@ namespace platf {
 
     HSYNTHETICPOINTERDEVICE pen {};
     POINTER_TYPE_INFO penInfo {};
+    bool penCancellationPending {};
     thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
 
     HSYNTHETICPOINTERDEVICE touch {};
@@ -1253,6 +1254,7 @@ namespace platf {
 
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
     if (cancel_all &&
+        !raw->penCancellationPending &&
         raw->penInfo.penInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE &&
         (raw->penInfo.penInfo.penFlags & PEN_FLAG_BARREL) == 0) {
       // Pen is already idle; no cancellation injection is needed.
@@ -1330,16 +1332,22 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
       const bool pen_button_release =
         (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0 && pen.penButtons == 0;
-      if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
+      if (pen_button_release) {
+        raw->penCancellationPending = true;
+      }
+      if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE && !pen_button_release) {
         // Drop the exited hover instead of restoring it so a later refresh
         // cannot re-assert a hover the client already left.
         raw->penInfo = POINTER_TYPE_INFO {};
       } else {
         // Retain the last accepted pen state so later updates/cancellation are correct.
+        // A failed hover-leave that released the barrel keeps cancellation-only
+        // state (barrel cleared) rather than going idle before CANCEL_ALL runs.
         raw->penInfo = previous_pen_info;
         if (pen_button_release) {
           // Do not restore a previously pressed barrel button for a failed
-          // release; the core recovers through CANCEL_ALL.
+          // release; the core recovers through CANCEL_ALL. Refresh also stays
+          // stopped because this failure is terminal/release-suppressed.
           raw->penInfo.penInfo.penFlags &= ~PEN_FLAG_BARREL;
         }
       }
@@ -1354,6 +1362,9 @@ namespace platf {
 
     // Clear pointer flags that should only remain set for one frame
     penInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+    if (cancel_all) {
+      raw->penCancellationPending = false;
+    }
 
     // If we still have an active pen interaction, refresh the pen state periodically
     if (penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {

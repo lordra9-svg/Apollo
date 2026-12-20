@@ -1154,8 +1154,7 @@ namespace confighttp {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
         const std::string temp_path = http::make_temp_file_path(path);
         auto cleanup_temp = util::fail_guard([&]() {
-          std::error_code ec;
-          fs::remove(temp_path, ec);
+          http::cleanup_staging_file(temp_path);
         });
         {
           std::FILE *imgfile = http::open_staging_file(temp_path);
