@@ -71,22 +71,38 @@ namespace platf {
     platf::mouse::hscroll(raw, high_res_distance);
   }
 
+  namespace {
+    /**
+     * @brief Normalize generic modifier VKEYs to the key inputtino tracks for them.
+     * @details inputtino maps generic Shift/Ctrl/Alt and their left variants to the
+     *          same Linux key, so press/release and ownership identity must agree.
+     */
+    uint16_t canonical_keyboard_key(uint16_t modcode) {
+      switch (modcode) {
+        case 0x10:  // VK_SHIFT -> VK_LSHIFT
+          return 0xA0;
+        case 0x11:  // VK_CONTROL -> VK_LCONTROL
+          return 0xA2;
+        case 0x12:  // VK_MENU -> VK_LMENU
+          return 0xA4;
+        default:
+          return modcode;
+      }
+    }
+  }  // namespace
+
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto raw = (input_raw_t *) input.get();
     if (!raw->keyboard) {
       return false;
     }
-    platf::keyboard::update(raw, modcode, release, flags);
+    platf::keyboard::update(raw, canonical_keyboard_key(modcode), release, flags);
     return true;
   }
 
   std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
     (void) flags;
-    // Generic Shift and Left Shift both emit KEY_LEFTSHIFT on Linux.
-    if (modcode == 0x10) {
-      return 0xA0;
-    }
-    return modcode;
+    return canonical_keyboard_key(modcode);
   }
 
   uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {

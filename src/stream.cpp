@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <span>
@@ -2181,13 +2182,27 @@ namespace stream {
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
-      auto task = []() {
+      struct watchdog_state_t {
+        std::mutex mutex;
+        bool completed {};
+      };
+      auto watchdog = std::make_shared<watchdog_state_t>();
+      auto task = [watchdog]() {
+        std::lock_guard<std::mutex> lg(watchdog->mutex);
+        if (watchdog->completed) {
+          // Join already completed; never kill the service from a stale watchdog.
+          return;
+        }
         BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds."sv;
         logging::log_flush();
         lifetime::debug_trap();
       };
       auto force_kill = task_pool.pushDelayed(task, 10s).task_id;
-      auto fg = util::fail_guard([&force_kill]() {
+      auto fg = util::fail_guard([&force_kill, watchdog]() {
+        {
+          std::lock_guard<std::mutex> lg(watchdog->mutex);
+          watchdog->completed = true;
+        }
         // Cancel the kill task if we manage to return from this function
         task_pool.cancel(force_kill);
       });

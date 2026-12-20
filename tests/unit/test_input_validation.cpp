@@ -146,6 +146,23 @@ TEST(PlatformKeyboardIdentityTest, SharesEquivalentModifierKeys) {
   EXPECT_EQ(*generic_shift, *left_shift);
   EXPECT_NE(*left_shift, *right_shift);
 
+  const auto generic_ctrl = platf::keyboard_key_identity(0x11);
+  const auto left_ctrl = platf::keyboard_key_identity(0xA2);
+  const auto right_ctrl = platf::keyboard_key_identity(0xA3);
+  const auto generic_alt = platf::keyboard_key_identity(0x12);
+  const auto left_alt = platf::keyboard_key_identity(0xA4);
+  const auto right_alt = platf::keyboard_key_identity(0xA5);
+  ASSERT_TRUE(generic_ctrl.has_value());
+  ASSERT_TRUE(left_ctrl.has_value());
+  ASSERT_TRUE(right_ctrl.has_value());
+  ASSERT_TRUE(generic_alt.has_value());
+  ASSERT_TRUE(left_alt.has_value());
+  ASSERT_TRUE(right_alt.has_value());
+  EXPECT_EQ(*generic_ctrl, *left_ctrl);
+  EXPECT_NE(*left_ctrl, *right_ctrl);
+  EXPECT_EQ(*generic_alt, *left_alt);
+  EXPECT_NE(*left_alt, *right_alt);
+
 #ifdef _WIN32
   // Virtual-key events must remain distinct from scan-code events.
   const auto pause_vk = platf::keyboard_key_identity(0x13);
@@ -156,7 +173,7 @@ TEST(PlatformKeyboardIdentityTest, SharesEquivalentModifierKeys) {
 
   // Extended and non-extended scan codes must remain distinct.
   const auto up_extended = platf::keyboard_key_identity(0x26);
-  const auto keypad8 = platf::keyboard_key_identity(0x60);
+  const auto keypad8 = platf::keyboard_key_identity(0x68);
   ASSERT_TRUE(up_extended.has_value());
   ASSERT_TRUE(keypad8.has_value());
   EXPECT_NE(*up_extended, *keypad8);
@@ -181,6 +198,27 @@ TEST(TaskPoolFairPromotionTest, ReadyTasksRunBeforeDueTimersWithoutStarvation) {
   EXPECT_EQ(order[0], 1);
   EXPECT_EQ(order[1], 2);
   EXPECT_EQ(order[2], 3);
+}
+
+TEST(TaskPoolPromotedTimerTest, CancelsPromotedTimer) {
+  task_pool_util::TaskPool pool;
+  bool ready_ran = false;
+  bool timer_ran = false;
+
+  pool.push([&]() { ready_ran = true; });
+  auto timer = pool.pushDelayed([&]() { timer_ran = true; }, std::chrono::milliseconds(-1));
+
+  auto ready = pool.pop();  // Promotes the overdue timer into the ready queue.
+  ASSERT_TRUE(ready.has_value());
+  (*ready)->run();
+  EXPECT_TRUE(ready_ran);
+
+  EXPECT_TRUE(pool.cancel(timer.task_id));
+
+  while (auto task = pool.pop()) {
+    (*task)->run();
+  }
+  EXPECT_FALSE(timer_ran);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {

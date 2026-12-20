@@ -152,6 +152,7 @@ namespace input {
   static const input_t* key_press_repeat_owner {};
   static key_press_id_t key_press_repeat_client_kpid {};
   static std::uint8_t key_press_repeat_synthetic_modifiers {};
+  static std::uint64_t key_press_repeat_generation {};
   static std::mutex key_press_mutex;
   static std::uint64_t key_release_epoch_counter {};
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
@@ -310,21 +311,48 @@ namespace input {
 
   bool is_pointer_motion(std::uint32_t magic);
   short map_keycode(short keycode);
-  void repeat_key(key_press_id_t host_kpid, key_press_id_t backend_kpid);
+  void repeat_key(const input_t *owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid);
   platf::touch_port_t platform_display_port(const touch_port_t &port);
 
+  // Requires key_press_mutex to be held.
   void clear_key_repeat_tracking() {
     key_press_repeat_id = nullptr;
     key_press_repeat_owner = nullptr;
     key_press_repeat_client_kpid = 0;
     key_press_repeat_synthetic_modifiers = 0;
+    ++key_press_repeat_generation;
   }
 
   void cancel_key_repeat() {
-    if (key_press_repeat_id) {
-      task_pool.cancel(key_press_repeat_id);
+    task_pool_util::TaskPool::task_id_t task_id {};
+    {
+      std::lock_guard<std::mutex> lg(key_press_mutex);
+      task_id = key_press_repeat_id;
+      clear_key_repeat_tracking();
     }
-    clear_key_repeat_tracking();
+    if (task_id) {
+      task_pool.cancel(task_id);
+    }
+  }
+
+  void cancel_key_repeat_for_owner(const input_t *owner) {
+    task_pool_util::TaskPool::task_id_t task_id {};
+    {
+      std::lock_guard<std::mutex> lg(key_press_mutex);
+      if (key_press_repeat_owner != owner) {
+        return;
+      }
+      task_id = key_press_repeat_id;
+      clear_key_repeat_tracking();
+    }
+    if (task_id) {
+      task_pool.cancel(task_id);
+    }
+  }
+
+  bool key_repeat_owned_by(const input_t *owner, key_press_id_t client_kpid) {
+    std::lock_guard<std::mutex> lg(key_press_mutex);
+    return key_press_repeat_owner == owner && key_press_repeat_client_kpid == client_kpid;
   }
 
   void schedule_key_repeat(
@@ -339,12 +367,17 @@ namespace input {
       return;
     }
 
+    std::lock_guard<std::mutex> lg(key_press_mutex);
     key_press_repeat_owner = input.get();
     key_press_repeat_client_kpid = client_kpid;
     key_press_repeat_synthetic_modifiers = synthetic_modifiers;
+    const auto generation = ++key_press_repeat_generation;
     key_press_repeat_id = task_pool.pushDelayed(
       repeat_key,
       config::input.key_repeat_delay,
+      input.get(),
+      generation,
+      client_kpid,
       host_kpid,
       backend_kpid
     ).task_id;
@@ -461,6 +494,26 @@ namespace input {
     return false;
   }
 
+  // Requires input_queue_lock to be held.
+  void discard_queued_contact_input_locked(input_t &input, bool touch, bool pen) {
+    if (!touch && !pen) {
+      return;
+    }
+    for (auto it = input.input_queue.begin(); it != input.input_queue.end();) {
+      bool discard = false;
+      if (it->data.size() >= sizeof(NV_INPUT_HEADER)) {
+        const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(it->data.data());
+        const auto magic = util::endian::little(header->magic);
+        discard = (touch && magic == SS_TOUCH_MAGIC) || (pen && magic == SS_PEN_MAGIC);
+      }
+      if (discard) {
+        it = input.input_queue.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   bool update_contact_cancellations(
     const std::shared_ptr<input_t> &input,
     bool attempt_touch,
@@ -508,6 +561,7 @@ namespace input {
       if (attempt_pen) {
         input->pen_cancel_pending = !pen_ok;
       }
+      discard_queued_contact_input_locked(*input, input->touch_cancel_pending, input->pen_cancel_pending);
     }
     return touch_ok && pen_ok;
   }
@@ -849,9 +903,7 @@ namespace input {
   }
 
   void release_owned_keys(const std::shared_ptr<input_t> &input) {
-    if (key_press_repeat_owner == input.get()) {
-      cancel_key_repeat();
-    }
+    cancel_key_repeat_for_owner(input.get());
 
     std::vector<key_press_id_t> release_attempts;
     {
@@ -1889,27 +1941,41 @@ namespace input {
     return delivered;
   }
 
-  void repeat_key(key_press_id_t host_kpid, key_press_id_t backend_kpid) {
-    {
-      std::lock_guard<std::mutex> lg(key_press_mutex);
-      // If the backend key no longer has an active hold, stop repeating.
-      auto it = key_press.find(backend_kpid);
-      if (it == key_press.end() || it->second.active_count == 0) {
-        clear_key_repeat_tracking();
-        return;
-      }
+  void repeat_key(const input_t *owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid) {
+    std::lock_guard<std::mutex> lg(key_press_mutex);
+
+    if (key_press_repeat_owner != owner ||
+        key_press_repeat_generation != generation ||
+        key_press_repeat_client_kpid != client_kpid) {
+      // A superseded repeat callback must not emit, reschedule, or touch the
+      // current owner's timer tracking.
+      return;
     }
 
+    // This callback has been dequeued; clear its handle until it reschedules itself.
+    key_press_repeat_id = nullptr;
+
+    // If the backend key no longer has an active hold, stop repeating.
+    auto it = key_press.find(backend_kpid);
+    if (it == key_press.end() || it->second.active_count == 0) {
+      clear_key_repeat_tracking();
+      return;
+    }
+
+    const auto synthetic_modifiers = key_press_repeat_synthetic_modifiers;
     send_key_and_modifiers(
       vk_from_kpid(host_kpid),
       false,
       flags_from_kpid(host_kpid),
-      key_press_repeat_synthetic_modifiers
+      synthetic_modifiers
     );
 
     key_press_repeat_id = task_pool.pushDelayed(
       repeat_key,
       config::input.key_repeat_period,
+      owner,
+      generation,
+      client_kpid,
       host_kpid,
       backend_kpid
     ).task_id;
@@ -2124,7 +2190,7 @@ namespace input {
         }
       }
 
-      if (key_press_repeat_owner == input.get() && key_press_repeat_client_kpid == client_kpid) {
+      if (key_repeat_owned_by(input.get(), client_kpid)) {
         if (has_alias_hold) {
           const auto modifier_it = input->held_key_synthetic_modifiers.find(alias_client_kpid);
           const std::uint8_t alias_synthetic_modifiers =
@@ -2320,6 +2386,7 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->touch_cancel_pending = true;
+        discard_queued_contact_input_locked(*input, true, false);
       }
       schedule_contact_cancel_retry(input);
     }
@@ -2379,6 +2446,7 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->pen_cancel_pending = true;
+        discard_queued_contact_input_locked(*input, false, true);
       }
       schedule_contact_cancel_retry(input);
     }
@@ -2988,6 +3056,7 @@ namespace input {
     PNV_INPUT_HEADER payload;
     bool more = false;
     bool reject_button_down = false;
+    bool skip_contact = false;
 
     // Lock the input queue while batching, but release it before sending
     // the input to the OS. This avoids potentially lengthy lock contention
@@ -3030,12 +3099,20 @@ namespace input {
         }
       }
 
-      if (util::endian::little(payload->magic) == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 &&
+      const auto payload_magic = util::endian::little(payload->magic);
+      if (payload_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 &&
           input->last_processed_pointer_motion_sequence > 0 &&
           input->last_processed_pointer_motion_sequence <= entry.pointer_motion_marker &&
           !input->last_processed_pointer_motion_delivered) {
         ++input->dropped_input_count;
         reject_button_down = true;
+      }
+
+      if ((payload_magic == SS_TOUCH_MAGIC && input->touch_cancel_pending) ||
+          (payload_magic == SS_PEN_MAGIC && input->pen_cancel_pending)) {
+        // The matching contact domain is awaiting cancellation; never dispatch
+        // queued contacts ahead of the retried CANCEL_ALL.
+        skip_contact = true;
       }
 
       more = !input->input_queue.empty();
@@ -3044,7 +3121,7 @@ namespace input {
       }
     }
 
-    if (!reject_button_down) {
+    if (!reject_button_down && !skip_contact) {
       // Print the final input packet
       input::print((void *) payload);
 

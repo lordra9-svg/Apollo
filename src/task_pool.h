@@ -158,29 +158,50 @@ namespace task_pool_util {
     void delay(task_id_t task_id, std::chrono::duration<X, Y> duration) {
       std::lock_guard<std::mutex> lg(_task_mutex);
 
+      const auto new_time = std::chrono::steady_clock::now() + duration;
       auto it = _timer_tasks.begin();
       for (; it < _timer_tasks.cend(); ++it) {
         const __task &task = std::get<1>(*it);
 
         if (&*task == task_id) {
-          std::get<0>(*it) = std::chrono::steady_clock::now() + duration;
+          std::get<0>(*it) = new_time;
 
           break;
         }
       }
 
       if (it == _timer_tasks.cend()) {
+        // A promoted timer lives in the ready FIFO; move it back to the delayed set.
+        auto ready_it = _tasks.begin();
+        for (; ready_it < _tasks.end(); ++ready_it) {
+          if (ready_it->get() == task_id) {
+            break;
+          }
+        }
+        if (ready_it == _tasks.end()) {
+          return;
+        }
+
+        __task task = std::move(*ready_it);
+        _tasks.erase(ready_it);
+
+        auto timer_it = _timer_tasks.cbegin();
+        for (; timer_it < _timer_tasks.cend(); ++timer_it) {
+          if (std::get<0>(*timer_it) < new_time) {
+            break;
+          }
+        }
+        _timer_tasks.emplace(timer_it, new_time, std::move(task));
         return;
       }
 
       // smaller time goes to the back
-      auto prev = it - 1;
       while (it > _timer_tasks.cbegin()) {
+        auto prev = it - 1;
         if (std::get<0>(*it) > std::get<0>(*prev)) {
           std::swap(*it, *prev);
         }
 
-        --prev;
         --it;
       }
     }
@@ -199,21 +220,42 @@ namespace task_pool_util {
         }
       }
 
+      // Overdue timers are promoted into _tasks before execution, so cancellation
+      // must also remove them there.
+      auto ready_it = _tasks.begin();
+      for (; ready_it < _tasks.end(); ++ready_it) {
+        if (ready_it->get() == task_id) {
+          _tasks.erase(ready_it);
+
+          return true;
+        }
+      }
+
       return false;
     }
 
     std::optional<std::pair<__time_point, __task>> pop(task_id_t task_id) {
       std::lock_guard lg(_task_mutex);
 
-      auto pos = std::find_if(std::begin(_timer_tasks), std::end(_timer_tasks), [&task_id](const auto &t) {
-        return t.second.get() == task_id;
-      });
-
-      if (pos == std::end(_timer_tasks)) {
-        return std::nullopt;
+      auto pos = _timer_tasks.begin();
+      for (; pos < _timer_tasks.end(); ++pos) {
+        if (std::get<1>(*pos).get() == task_id) {
+          auto task = std::move(*pos);
+          _timer_tasks.erase(pos);
+          return task;
+        }
       }
 
-      return std::move(*pos);
+      auto ready_pos = _tasks.begin();
+      for (; ready_pos < _tasks.end(); ++ready_pos) {
+        if (ready_pos->get() == task_id) {
+          __task task = std::move(*ready_pos);
+          _tasks.erase(ready_pos);
+          return std::pair<__time_point, __task> {__time_point {}, std::move(task)};
+        }
+      }
+
+      return std::nullopt;
     }
 
     std::optional<__task> pop() {
