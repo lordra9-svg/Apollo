@@ -4177,7 +4177,9 @@ namespace input {
       input->teardown = true;
       clear_deferred_right_click_locked(*input);
       collect_controller_lifecycle(*input, input->input_queue);
-      input->deferred_controller.fill(pending_controller_t {});
+      for (auto &deferred : input->deferred_controller) {
+        deferred = pending_controller_t {};
+      }
       input->right_button_down_in_flight = false;
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();
