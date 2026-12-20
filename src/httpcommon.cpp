@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio/ssl/context.hpp>
@@ -37,6 +38,9 @@
   #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
+  #if defined(__linux__)
+    #include <sys/xattr.h>
+  #endif
 #endif
 
 // local includes
@@ -92,6 +96,47 @@ namespace {
     ctx->written += written;
     return written;
   }
+
+#ifndef _WIN32
+  #if defined(__linux__)
+  bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file) {
+    constexpr const char *acl_xattr = "system.posix_acl_access";
+    const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
+    if (acl_size <= 0) {
+      if (acl_size < 0 && errno != ENODATA) {
+        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
+        return false;
+      }
+      if (::fremovexattr(temp_fd, acl_xattr) != 0 && errno != ENODATA) {
+        BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(errno);
+        return false;
+      }
+      return true;
+    }
+
+    std::vector<char> acl(static_cast<std::size_t>(acl_size));
+    const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
+    if (read_size < 0) {
+      BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(errno);
+      return false;
+    }
+    if (static_cast<std::size_t>(read_size) != acl.size()) {
+      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
+      return false;
+    }
+    if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
+      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(errno);
+      return false;
+    }
+    return true;
+  }
+  #else
+  bool copy_posix_acl(int, int, const std::string &file) {
+    BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
+    return false;
+  }
+  #endif
+#endif
 }  // namespace
 
 namespace http {
@@ -249,6 +294,26 @@ namespace http {
     return parent.empty() ? temp_name : (parent / temp_name).string();
   }
 
+  std::FILE *open_staging_file(const std::string &path) {
+#ifdef _WIN32
+    return std::fopen(path.c_str(), "wb");
+#else
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      return nullptr;
+    }
+    std::FILE *file = ::fdopen(fd, "wb");
+    if (!file) {
+      const int err = errno;
+      ::close(fd);
+      ::unlink(path.c_str());
+      errno = err;
+      return nullptr;
+    }
+    return file;
+#endif
+  }
+
   bool replace_file(const std::string &temp_file, const std::string &file) {
 #ifdef _WIN32
     const std::filesystem::path temp_path {temp_file};
@@ -268,31 +333,55 @@ namespace http {
         BOOST_LOG(error) << "Couldn't stat ["sv << file << "]: "sv << std::strerror(err);
         return false;
       }
-      ::close(target_fd);
 
+      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
+      if (temp_fd < 0) {
+        const int err = errno;
+        ::close(target_fd);
+        BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
+        return false;
+      }
+
+      bool metadata_ok = true;
+      if (::fchown(temp_fd, target_stat.st_uid, target_stat.st_gid) != 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
+        metadata_ok = false;
+      } else if (::fchmod(temp_fd, target_stat.st_mode & 07777) != 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
+        metadata_ok = false;
+      } else if (!copy_posix_acl(target_fd, temp_fd, file)) {
+        metadata_ok = false;
+      }
+      ::close(temp_fd);
+      ::close(target_fd);
+      if (!metadata_ok) {
+        return false;
+      }
+    } else if (errno != ENOENT) {
+      const int err = errno;
+      BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
+      return false;
+    } else {
+      // Staging files are created owner-only; a brand-new destination should
+      // retain normal new-file permissions (respecting the process umask).
       const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC);
       if (temp_fd < 0) {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
         return false;
       }
-      if (::fchown(temp_fd, target_stat.st_uid, target_stat.st_gid) != 0) {
+      const mode_t current_umask = ::umask(0);
+      ::umask(current_umask);
+      const mode_t new_mode = static_cast<mode_t>(0666) & ~current_umask;
+      if (::fchmod(temp_fd, new_mode) != 0) {
         const int err = errno;
         ::close(temp_fd);
-        BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      if (::fchmod(temp_fd, target_stat.st_mode & 07777) != 0) {
-        const int err = errno;
-        ::close(temp_fd);
-        BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
+        BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
         return false;
       }
       ::close(temp_fd);
-    } else if (errno != ENOENT) {
-      const int err = errno;
-      BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
-      return false;
     }
 
     std::error_code ec;
@@ -320,7 +409,7 @@ namespace http {
     }
 
     const std::string temp_file = make_temp_file_path(file);
-    FILE *fp = fopen(temp_file.c_str(), "wb");
+    std::FILE *fp = open_staging_file(temp_file);
     if (!fp) {
       BOOST_LOG(error) << "Couldn't open ["sv << temp_file << ']';
       curl_easy_cleanup(curl);

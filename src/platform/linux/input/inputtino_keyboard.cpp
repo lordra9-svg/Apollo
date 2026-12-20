@@ -207,13 +207,27 @@ namespace platf::keyboard {
       }
 
       // GTK's simple IM context commits an active Ctrl+Shift+U sequence on a
-      // following non-hex key event. When the client already holds both
-      // modifiers, neither release below can provide that commit trigger, so
-      // send Enter explicitly; GTK consumes the commit key without inserting
-      // stray input.
+      // following non-hex key event; it accepts Space or Enter as the sequence
+      // terminator and consumes that key without inserting stray input. When
+      // the client already holds both modifiers, neither release below can
+      // provide that commit trigger, so choose an unheld terminator key rather
+      // than releasing a client-held key (which would also clear its backend
+      // repeat entry).
       if (left_ctrl_held && left_shift_held) {
-        (*raw->keyboard).press(0x0D);  // ENTER
-        (*raw->keyboard).release(0x0D);  // ENTER
+        const std::uint16_t terminator_candidates[] = {0x0D, 0x20};  // ENTER, SPACE
+        std::uint16_t terminator = 0;
+        for (const auto candidate : terminator_candidates) {
+          if (raw->keyboard_pressed_keys.find(candidate) == raw->keyboard_pressed_keys.end()) {
+            terminator = candidate;
+            break;
+          }
+        }
+        if (terminator) {
+          (*raw->keyboard).press(terminator);
+          (*raw->keyboard).release(terminator);
+        } else {
+          BOOST_LOG(debug) << "Unicode, both Enter and Space are held; skipping commit terminator to preserve client-held keys"sv;
+        }
       }
 
       /* releasing <SHIFT> and <CTRL> */

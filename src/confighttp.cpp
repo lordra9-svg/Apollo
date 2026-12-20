@@ -7,6 +7,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1157,21 +1158,20 @@ namespace confighttp {
           fs::remove(temp_path, ec);
         });
         {
-          std::ofstream imgfile(temp_path, std::ios::binary | std::ios::trunc);
+          std::FILE *imgfile = http::open_staging_file(temp_path);
           if (!imgfile) {
             BOOST_LOG(warning) << "UploadCover: Couldn't open ["sv << temp_path << ']';
             bad_request(response, request, "Failed to save cover");
             return;
           }
-          imgfile.write(data.data(), static_cast<std::streamsize>(data.size()));
-          imgfile.flush();
-          if (!imgfile) {
+          if (std::fwrite(data.data(), 1, data.size(), imgfile) != data.size() ||
+              std::fflush(imgfile) != 0) {
             BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << temp_path << ']';
+            std::fclose(imgfile);
             bad_request(response, request, "Failed to save cover");
             return;
           }
-          imgfile.close();
-          if (!imgfile) {
+          if (std::fclose(imgfile) != 0) {
             BOOST_LOG(warning) << "UploadCover: Couldn't close ["sv << temp_path << ']';
             bad_request(response, request, "Failed to save cover");
             return;

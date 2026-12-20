@@ -297,6 +297,7 @@ namespace input {
     bool release_retry_scheduled {};
     bool touch_cancel_pending {};
     bool pen_cancel_pending {};
+    std::uint8_t accepted_pen_buttons {};
     bool contact_cancel_retry_scheduled {};
     bool teardown {};
     bool teardown_cleanup_done {};
@@ -413,6 +414,18 @@ namespace input {
     input.left_release_right_click_motion_marker = 0;
     input.left_release_right_click_motion_resolved = false;
     input.left_release_right_click_motion_delivered = false;
+  }
+
+  // Requires input_queue_lock to be held.
+  void restore_pointer_motion_freshness_after_reconcile_locked(input_t &input) {
+    if (input.teardown) {
+      return;
+    }
+    if (input.last_processed_pointer_motion_delivered &&
+        !input.last_processed_pointer_motion_stale &&
+        input.last_processed_pointer_motion_sequence > input.latest_dropped_pointer_motion_sequence) {
+      input.pointer_motion_stale = false;
+    }
   }
 
   void record_pointer_motion_result(
@@ -1391,6 +1404,7 @@ namespace input {
         if (!has_pending_controller_lifecycle_locked(*input) && !contact_pending &&
             !teardown_work_pending && !(input->teardown && any_attached)) {
           input->shortcutFlags = 0;
+          restore_pointer_motion_freshness_after_reconcile_locked(*input);
           input->reconcile_pending = false;
           input->reconcile_task_pending = false;
           done = true;
@@ -1408,6 +1422,7 @@ namespace input {
             const bool teardown = input->teardown;
             if (!teardown && !lifecycle_pending) {
               input->shortcutFlags = 0;
+              restore_pointer_motion_freshness_after_reconcile_locked(*input);
               input->reconcile_pending = false;
               input->reconcile_task_pending = false;
               clear_recovery = true;
@@ -2971,8 +2986,15 @@ namespace input {
       contact_area.second,
     };
 
+    const std::uint8_t previously_accepted_pen_buttons = input->accepted_pen_buttons;
     const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
-    const bool pen_button_release = pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && pen.penButtons == 0;
+    if (delivered) {
+      input->accepted_pen_buttons = pen.penButtons;
+    }
+    // Any event (including motion/hover) that drops a previously accepted
+    // button is a release that must be recovered if the platform delivery fails.
+    const bool pen_button_release =
+      (previously_accepted_pen_buttons & ~pen.penButtons) != 0;
     const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||

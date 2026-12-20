@@ -1328,7 +1328,8 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
-      const bool pen_button_release = pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && pen.penButtons == 0;
+      const bool pen_button_release =
+        (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0 && pen.penButtons == 0;
       if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
         // Drop the exited hover instead of restoring it so a later refresh
         // cannot re-assert a hover the client already left.

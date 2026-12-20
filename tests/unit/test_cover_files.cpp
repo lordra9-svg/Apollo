@@ -5,14 +5,22 @@
 #include "../tests_common.h"
 
 #include <chrono>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <src/httpcommon.h>
 #include <string>
+#include <vector>
 
 #ifndef _WIN32
   #include <sys/stat.h>
   #include <unistd.h>
+  #if defined(__linux__)
+    #include <sys/xattr.h>
+  #endif
 #endif
 
 namespace {
@@ -134,5 +142,99 @@ TEST(CoverFileReplaceTest, PreservesExistingModeAndOwnership) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "POSIX-only permission check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, StagingIsOwnerOnlyAndNewDestinationUsesUmask) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "new-cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  std::FILE *staged = http::open_staging_file(temp);
+  ASSERT_NE(staged, nullptr);
+  ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+  ASSERT_EQ(std::fclose(staged), 0);
+
+  struct stat staged_stat {};
+  ASSERT_EQ(::stat(temp.c_str(), &staged_stat), 0);
+  EXPECT_EQ(staged_stat.st_mode & 07777, 0600);
+
+  const mode_t current_umask = ::umask(0);
+  ::umask(current_umask);
+  ASSERT_TRUE(http::replace_file(temp, target));
+
+  struct stat target_stat {};
+  ASSERT_EQ(::stat(target.c_str(), &target_stat), 0);
+  EXPECT_EQ(target_stat.st_mode & 07777, static_cast<mode_t>(0666) & ~current_umask & 07777);
+  EXPECT_EQ(read_contents(target), "new");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only staging permission check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, PreservesPosixAcl) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  std::vector<char> acl(4 + 5 * 8);
+  const std::uint32_t version = 2;
+  std::memcpy(acl.data(), &version, sizeof(version));
+  auto put_entry = [&](std::size_t index, std::uint16_t tag, std::uint16_t perm, std::uint32_t id) {
+    const std::size_t offset = 4 + index * 8;
+    std::memcpy(acl.data() + offset, &tag, sizeof(tag));
+    std::memcpy(acl.data() + offset + 2, &perm, sizeof(perm));
+    std::memcpy(acl.data() + offset + 4, &id, sizeof(id));
+  };
+  constexpr std::uint32_t ACL_UNDEFINED_ID = 0xFFFFFFFFu;
+  put_entry(0, 0x01, 7, ACL_UNDEFINED_ID);  // ACL_USER_OBJ
+  put_entry(1, 0x02, 4, 65534u);            // ACL_USER
+  put_entry(2, 0x04, 7, ACL_UNDEFINED_ID);  // ACL_GROUP_OBJ
+  put_entry(3, 0x10, 7, ACL_UNDEFINED_ID);  // ACL_MASK
+  put_entry(4, 0x20, 0, ACL_UNDEFINED_ID);  // ACL_OTHER
+
+  if (::setxattr(target.c_str(), "system.posix_acl_access", acl.data(), acl.size(), 0) != 0) {
+    const int err = errno;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Filesystem does not support POSIX ACL xattrs: " << std::strerror(err);
+  }
+
+  const ssize_t before_size = ::getxattr(target.c_str(), "system.posix_acl_access", nullptr, 0);
+  ASSERT_GT(before_size, 0);
+  std::vector<char> before_acl(static_cast<std::size_t>(before_size));
+  ASSERT_EQ(::getxattr(target.c_str(), "system.posix_acl_access", before_acl.data(), before_acl.size()), before_size);
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  EXPECT_EQ(read_contents(target), "new");
+
+  const ssize_t after_size = ::getxattr(target.c_str(), "system.posix_acl_access", nullptr, 0);
+  ASSERT_EQ(after_size, before_size);
+  std::vector<char> after_acl(static_cast<std::size_t>(after_size));
+  ASSERT_EQ(::getxattr(target.c_str(), "system.posix_acl_access", after_acl.data(), after_acl.size()), after_size);
+  EXPECT_EQ(after_acl, before_acl);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only POSIX ACL check";
 #endif
 }
