@@ -5,6 +5,7 @@
 // lib includes
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
+#include <inputtino/keyboard.hpp>
 #include <libevdev/libevdev.h>
 
 // local includes
@@ -147,6 +148,11 @@ namespace platf::keyboard {
     {KEY_APOSTROPHE, 0xDE},
     {KEY_102ND, 0xE2}
   };
+
+  bool key_supported(uint16_t modcode) {
+    return inputtino::keyboard::key_mappings.find(static_cast<short>(modcode)) !=
+           inputtino::keyboard::key_mappings.end();
+  }
 
   void update(input_raw_t *raw, uint16_t modcode, bool release, uint8_t flags) {
     if (raw->keyboard) {

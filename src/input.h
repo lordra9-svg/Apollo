@@ -34,6 +34,17 @@ namespace input {
    */
   bool is_replaceable_motion(std::uint32_t magic);
 
+  /**
+   * @brief Whether an incoming controller state may replace a queued packet.
+   * @details Replacement is only allowed for a compatible state report for the
+   *          same controller so newer analog values cannot cross an intervening
+   *          input packet and reorder host-visible events.
+   * @param queued Raw queued input packet bytes.
+   * @param incoming Raw incoming controller-state packet bytes.
+   * @return True if `incoming` may replace `queued` in place.
+   */
+  bool can_replace_controller_state(const std::vector<std::uint8_t> &queued, const std::vector<std::uint8_t> &incoming);
+
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission);
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();

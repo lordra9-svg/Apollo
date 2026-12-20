@@ -106,7 +106,11 @@ namespace platf {
 
   std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
     (void) flags;
-    return canonical_keyboard_key(modcode);
+    const auto canonical = canonical_keyboard_key(modcode);
+    if (!platf::keyboard::key_supported(canonical)) {
+      return std::nullopt;
+    }
+    return canonical;
   }
 
   uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {

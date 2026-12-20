@@ -2174,6 +2174,67 @@ namespace input {
     }
   }
 
+  // Requires input_queue_lock to be held.
+  int pending_shortcut_flags_locked(const input_t &input) {
+    int flags = input.shortcutFlags;
+    std::unordered_set<key_press_id_t> held_modifier_keys;
+    int modifier_counts[3] {};
+    auto modifier_index = [](int flag) {
+      switch (flag) {
+        case input_t::SHIFT:
+          return 0;
+        case input_t::CTRL:
+          return 1;
+        case input_t::ALT:
+          return 2;
+        default:
+          return -1;
+      }
+    };
+    auto add_held_modifier = [&](key_press_id_t client_kpid, uint16_t host_key) {
+      const int index = modifier_index(shortcut_flag_for_key(host_key));
+      if (index >= 0 && held_modifier_keys.insert(client_kpid).second) {
+        ++modifier_counts[index];
+      }
+    };
+    for (const auto &[client_kpid, hold] : input.held_keys) {
+      add_held_modifier(client_kpid, vk_from_kpid(hold.host_kpid));
+    }
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(NV_KEYBOARD_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      const auto magic = util::endian::little(header->magic);
+      if (magic != KEY_DOWN_EVENT_MAGIC && magic != KEY_UP_EVENT_MAGIC) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(queued.data.data());
+      const auto keyCode = packet->keyCode & 0x00FF;
+      const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
+      const int index = modifier_index(shortcut_flag_for_key(host_key));
+      if (index < 0) {
+        continue;
+      }
+      const auto client_kpid = make_kpid(keyCode, packet->flags);
+      if (magic == KEY_UP_EVENT_MAGIC) {
+        if (held_modifier_keys.erase(client_kpid) == 0) {
+          continue;
+        }
+        if (--modifier_counts[index] == 0) {
+          update_shortcutFlags(&flags, host_key, true);
+        }
+      } else {
+        if (!held_modifier_keys.insert(client_kpid).second) {
+          continue;
+        }
+        ++modifier_counts[index];
+        update_shortcutFlags(&flags, host_key, false);
+      }
+    }
+    return flags;
+  }
+
   bool is_modifier(uint16_t keyCode) {
     switch (keyCode) {
       case VKEY_SHIFT:
@@ -3380,6 +3441,28 @@ namespace input {
     return compacted;
   }
 
+  bool can_replace_controller_state(const std::vector<std::uint8_t> &queued, const std::vector<std::uint8_t> &incoming) {
+    if (queued.size() < sizeof(NV_MULTI_CONTROLLER_PACKET) ||
+        incoming.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+      return false;
+    }
+
+    const auto *queued_header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data());
+    const auto *incoming_header = reinterpret_cast<const NV_INPUT_HEADER *>(incoming.data());
+    if (util::endian::little(queued_header->magic) != MULTI_CONTROLLER_MAGIC_GEN5 ||
+        util::endian::little(incoming_header->magic) != MULTI_CONTROLLER_MAGIC_GEN5) {
+      return false;
+    }
+
+    const auto *queued_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(queued.data());
+    const auto *incoming_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(incoming.data());
+    // Differing identity or button state must be preserved as separate transitions.
+    return queued_payload->controllerNumber == incoming_payload->controllerNumber &&
+           queued_payload->activeGamepadMask == incoming_payload->activeGamepadMask &&
+           queued_payload->buttonFlags == incoming_payload->buttonFlags &&
+           queued_payload->buttonFlags2 == incoming_payload->buttonFlags2;
+  }
+
   /**
    * @brief Replace the newest queued controller state for the same controller.
    * @param queue The pending input packets.
@@ -3387,46 +3470,15 @@ namespace input {
    * @return True if a queued report was replaced.
    */
   bool replace_controller_state(std::list<queued_input_t> &queue, std::vector<uint8_t> &incoming) {
-    if (incoming.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+    if (queue.empty() || !can_replace_controller_state(queue.back().data, incoming)) {
       return false;
     }
 
-    const auto *incoming_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(incoming.data());
-    for (auto it = queue.rbegin(); it != queue.rend(); ++it) {
-      if (it->data.size() < sizeof(NV_INPUT_HEADER)) {
-        continue;
-      }
-      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(it->data.data());
-      const auto magic = util::endian::little(header->magic);
-      if (magic == SS_CONTROLLER_ARRIVAL_MAGIC) {
-        if (it->data.size() >= sizeof(SS_CONTROLLER_ARRIVAL_PACKET)) {
-          const auto *arrival = reinterpret_cast<const SS_CONTROLLER_ARRIVAL_PACKET *>(it->data.data());
-          if (arrival->controllerNumber == incoming_payload->controllerNumber) {
-            return false;
-          }
-        }
-        continue;
-      }
-      if (magic != MULTI_CONTROLLER_MAGIC_GEN5 || it->data.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
-        continue;
-      }
-      const auto *queued_payload = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(it->data.data());
-      if (queued_payload->controllerNumber != incoming_payload->controllerNumber) {
-        continue;
-      }
-      // Stop at the newest queued report for this controller: differing identity
-      // or button state must be preserved as separate transitions.
-      if (queued_payload->activeGamepadMask != incoming_payload->activeGamepadMask ||
-          queued_payload->buttonFlags != incoming_payload->buttonFlags ||
-          queued_payload->buttonFlags2 != incoming_payload->buttonFlags2) {
-        return false;
-      }
-      it->data = std::move(incoming);
-      it->pointer_motion_sequence = 0;
-      classify_queued_input(*it);
-      return true;
-    }
-    return false;
+    auto &newest = queue.back();
+    newest.data = std::move(incoming);
+    newest.pointer_motion_sequence = 0;
+    classify_queued_input(newest);
+    return true;
   }
 
   /**
@@ -3793,9 +3845,14 @@ namespace input {
       if (!platf::keyboard_key_identity(host_key, keyboard->flags)) {
         // A key-down for a client shortcut key can still be consumed by
         // apply_shortcut() using the incoming keyCode even when the mapped host
-        // key is unavailable; keep it so shortcuts keep working.
-        const bool shortcut_key_down = incoming_magic == KEY_DOWN_EVENT_MAGIC &&
-          is_shortcut_key(static_cast<short>(keyCode));
+        // key is unavailable. Keep it only when the shortcut modifiers will be
+        // active at dispatch; otherwise it is ignored and safe to drop.
+        bool shortcut_key_down = false;
+        if (incoming_magic == KEY_DOWN_EVENT_MAGIC &&
+            is_shortcut_key(static_cast<short>(keyCode))) {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          shortcut_key_down = pending_shortcut_flags_locked(*input) == input_t::SHORTCUT;
+        }
         if (!shortcut_key_down) {
           BOOST_LOG(debug) << "Dropping keyboard packet unsupported by platform backend ["sv
                            << util::hex(static_cast<std::uint8_t>(keyCode)).to_string_view() << ']';

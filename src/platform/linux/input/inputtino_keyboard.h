@@ -15,6 +15,13 @@
 using namespace std::literals;
 
 namespace platf::keyboard {
+  /**
+   * @brief Check whether the inputtino keyboard map supports a key code.
+   * @param modcode Moonlight keyboard code passed to press()/release().
+   * @return True if inputtino maps the key to a Linux key code.
+   */
+  bool key_supported(uint16_t modcode);
+
   void update(input_raw_t *raw, uint16_t modcode, bool release, uint8_t flags);
 
   void unicode(input_raw_t *raw, char *utf8, int size);

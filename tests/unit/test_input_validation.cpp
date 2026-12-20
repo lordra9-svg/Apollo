@@ -38,6 +38,17 @@ namespace {
     packet->height = util::endian::big(static_cast<decltype(packet->height)>(height));
     return data;
   }
+
+  std::vector<std::uint8_t> controller_state_packet(short controller, short active_mask, short buttons, std::uint8_t left_trigger = 0, short buttons2 = 0) {
+    auto data = fixed_packet<NV_MULTI_CONTROLLER_PACKET>(MULTI_CONTROLLER_MAGIC_GEN5);
+    auto *packet = reinterpret_cast<NV_MULTI_CONTROLLER_PACKET *>(data.data());
+    packet->controllerNumber = controller;
+    packet->activeGamepadMask = active_mask;
+    packet->buttonFlags = buttons;
+    packet->buttonFlags2 = buttons2;
+    packet->leftTrigger = left_trigger;
+    return data;
+  }
 }  // namespace
 
 TEST(InputPacketValidationTest, AcceptsValidTypedPackets) {
@@ -193,6 +204,12 @@ TEST(PlatformKeyboardIdentityTest, SharesEquivalentModifierKeys) {
   ASSERT_TRUE(keypad8.has_value());
   EXPECT_NE(*up_extended, *keypad8);
 #endif
+
+#ifdef __linux__
+  // Keys absent from the Linux inputtino keyboard map must not be reported as supported.
+  EXPECT_TRUE(platf::keyboard_key_identity(0x41).has_value());
+  EXPECT_FALSE(platf::keyboard_key_identity(0xAF).has_value());
+#endif
 }
 
 TEST(TaskPoolFairPromotionTest, ReadyTasksRunBeforeDueTimersWithoutStarvation) {
@@ -274,6 +291,24 @@ TEST(TaskPoolStableHandleTest, LiveAndNewTimerHandlesRemainDistinctAndCancellabl
   EXPECT_FALSE(pool.cancel(first.task_id));
   EXPECT_FALSE(pool.cancel(second.task_id));
   EXPECT_FALSE(pool.pop().has_value());
+}
+
+TEST(InputOverflowPriorityTest, ReplacesOnlyNewestCompatibleControllerState) {
+  const auto controller_state = controller_state_packet(0, 1, 0, 1);
+  const auto newer_trigger = controller_state_packet(0, 1, 0, 2);
+  EXPECT_TRUE(input::can_replace_controller_state(controller_state, newer_trigger));
+
+  // Differing identity or button state must stay distinct.
+  EXPECT_FALSE(input::can_replace_controller_state(controller_state_packet(0, 1, 0x1000, 1), newer_trigger));
+  EXPECT_FALSE(input::can_replace_controller_state(controller_state_packet(0, 2, 0, 1), newer_trigger));
+  EXPECT_FALSE(input::can_replace_controller_state(controller_state_packet(1, 1, 0, 1), newer_trigger));
+  EXPECT_FALSE(input::can_replace_controller_state(controller_state_packet(0, 1, 0, 1, 0x4000), newer_trigger));
+
+  // Intervening non-controller-state packets must block replacement to preserve ordering.
+  const auto mouse_move = fixed_packet<NV_REL_MOUSE_MOVE_PACKET>(MOUSE_MOVE_REL_MAGIC_GEN5);
+  EXPECT_FALSE(input::can_replace_controller_state(mouse_move, newer_trigger));
+  const auto arrival = fixed_packet<SS_CONTROLLER_ARRIVAL_PACKET>(SS_CONTROLLER_ARRIVAL_MAGIC);
+  EXPECT_FALSE(input::can_replace_controller_state(arrival, newer_trigger));
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
