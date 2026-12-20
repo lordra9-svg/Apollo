@@ -335,6 +335,29 @@ namespace http {
     if (fd < 0) {
       return nullptr;
     }
+#if defined(__APPLE__)
+    // Mode 0600 does not remove an inherited macOS allow ACL from the parent
+    // directory. Clear it before returning the file for writing any content.
+    acl_t empty_acl = ::acl_init(0);
+    if (!empty_acl) {
+      const int err = errno;
+      ::close(fd);
+      ::unlink(path.c_str());
+      errno = err;
+      BOOST_LOG(error) << "Couldn't create empty ACL for ["sv << path << "]: "sv << std::strerror(err);
+      return nullptr;
+    }
+    const int acl_result = ::acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED);
+    const int acl_err = acl_result == 0 ? 0 : errno;
+    ::acl_free(empty_acl);
+    if (acl_result != 0) {
+      ::close(fd);
+      ::unlink(path.c_str());
+      errno = acl_err;
+      BOOST_LOG(error) << "Couldn't clear inherited ACL for ["sv << path << "]: "sv << std::strerror(acl_err);
+      return nullptr;
+    }
+#endif
     std::FILE *file = ::fdopen(fd, "wb");
     if (!file) {
       const int err = errno;

@@ -226,6 +226,9 @@ namespace platf::keyboard {
           (*raw->keyboard).press(terminator);
           (*raw->keyboard).release(terminator);
         } else {
+          // Both GTK-accepted terminators are client-held and inputtino's
+          // mapping has no other safe one, so skip to preserve held state and
+          // repeat ownership.
           BOOST_LOG(debug) << "Unicode, both Enter and Space are held; skipping commit terminator to preserve client-held keys"sv;
         }
       }

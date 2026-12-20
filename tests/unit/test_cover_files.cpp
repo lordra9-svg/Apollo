@@ -21,6 +21,8 @@
   #include <unistd.h>
   #if defined(__linux__)
     #include <sys/xattr.h>
+  #elif defined(__APPLE__)
+    #include <sys/acl.h>
   #endif
 #endif
 
@@ -29,6 +31,34 @@ namespace {
     std::ifstream input(path, std::ios::binary);
     return std::string {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
   }
+
+#if defined(__APPLE__)
+  bool install_inherited_acl(const std::string &dir) {
+    acl_t acl = ::acl_init(1);
+    if (!acl) {
+      return false;
+    }
+    bool ok = false;
+    acl_entry_t entry {};
+    if (::acl_create_entry(&acl, &entry) == 0 &&
+        ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0) {
+      uid_t uid = 65534;
+      acl_permset_t permset {};
+      acl_flagset_t flags {};
+      if (::acl_set_qualifier(entry, &uid) == 0 &&
+          ::acl_get_permset(entry, &permset) == 0 &&
+          ::acl_add_perm(permset, ACL_READ_DATA) == 0 &&
+          ::acl_set_permset(entry, permset) == 0 &&
+          ::acl_get_flagset_np(entry, &flags) == 0 &&
+          ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT) == 0 &&
+          ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) == 0) {
+        ok = ::acl_set_file(dir.c_str(), ACL_TYPE_EXTENDED, acl) == 0;
+      }
+    }
+    ::acl_free(acl);
+    return ok;
+  }
+#endif
 }  // namespace
 
 TEST(CoverFileReplaceTest, ReplacesTargetAndPreservesOldOnFailure) {
@@ -242,5 +272,49 @@ TEST(CoverFileReplaceTest, PreservesPosixAcl) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "Linux-only POSIX ACL check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, StagingClearsInheritedAcl) {
+#if defined(__APPLE__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  if (!install_inherited_acl(dir.string())) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Filesystem or ACL APIs cannot install an inherited ACL";
+  }
+
+  const std::string reference = (dir / "reference.png").string();
+  const int reference_fd = ::open(reference.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  ASSERT_GE(reference_fd, 0);
+  ::close(reference_fd);
+  acl_t inherited_acl = ::acl_get_file(reference.c_str(), ACL_TYPE_EXTENDED);
+  if (!inherited_acl) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Filesystem did not inherit the directory ACL";
+  }
+  ::acl_free(inherited_acl);
+
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  std::FILE *staged = http::open_staging_file(temp);
+  ASSERT_NE(staged, nullptr);
+  ASSERT_EQ(std::fclose(staged), 0);
+
+  errno = 0;
+  acl_t staged_acl = ::acl_get_file(temp.c_str(), ACL_TYPE_EXTENDED);
+  if (staged_acl) {
+    ::acl_free(staged_acl);
+  }
+  EXPECT_EQ(staged_acl, nullptr);
+  EXPECT_EQ(errno, ENOENT);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "macOS-only inherited ACL staging check";
 #endif
 }
