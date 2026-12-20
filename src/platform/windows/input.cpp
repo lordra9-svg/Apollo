@@ -979,6 +979,40 @@ namespace platf {
   }
 
   /**
+   * @brief Restore the last accepted touch state after a failed update.
+   * @param raw The raw client-specific input context.
+   * @param previousTouchInfo The accepted touch state to restore.
+   * @param previousActiveTouchSlots The accepted active slot count.
+   * @param eventType The failed LI_TOUCH_EVENT value.
+   * @param pointerId The pointer ID targeted by the failed event.
+   */
+  void restore_failed_touch_state(
+    client_input_raw_t *raw,
+    const POINTER_TYPE_INFO *previousTouchInfo,
+    UINT32 previousActiveTouchSlots,
+    uint8_t eventType,
+    std::uint32_t pointerId
+  ) {
+    std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(raw->touchInfo));
+    raw->activeTouchSlots = previousActiveTouchSlots;
+    if (eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
+      // The client withdrew this pointer's hover. Remove its restored slot so
+      // a later refresh of another pointer cannot re-submit the stale hover.
+      for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
+        if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+            raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId) {
+          std::memset(&raw->touchInfo[i], 0, sizeof(raw->touchInfo[i]));
+          break;
+        }
+      }
+      perform_touch_compaction(raw);
+    }
+    if (!suppresses_refresh_restart(eventType)) {
+      restart_touch_repeat_if_active(raw);
+    }
+  }
+
+  /**
    * @brief Cancels all active touches.
    * @param raw The raw client-specific input context.
    * @return True if there were no active touches or cancellation was injected successfully.
@@ -1073,11 +1107,7 @@ namespace platf {
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
       if (!cancel_all_active_touches(raw)) {
-        std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
-        raw->activeTouchSlots = previousActiveTouchSlots;
-        if (!suppresses_refresh_restart(touch.eventType)) {
-          restart_touch_repeat_if_active(raw);
-        }
+        restore_failed_touch_state(raw, previousTouchInfo, previousActiveTouchSlots, touch.eventType, touch.pointerId);
         return false;
       }
       std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
@@ -1162,15 +1192,9 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
-      std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
-      raw->activeTouchSlots = previousActiveTouchSlots;
-      if (!suppresses_refresh_restart(touch.eventType)) {
-        // Refresh-suppressing failures keep refresh off for the restored state.
-        // A failed UP/CANCEL is recovered by the core's CANCEL_ALL retry and
-        // refreshing the contact would re-assert the failed release; refreshing
-        // a failed HOVER_LEAVE would keep the exited hover alive.
-        restart_touch_repeat_if_active(raw);
-      }
+      // Restore the accepted state, removing a failed HOVER_LEAVE pointer
+      // instead of letting a later refresh re-submit its stale hover.
+      restore_failed_touch_state(raw, previousTouchInfo, previousActiveTouchSlots, touch.eventType, touch.pointerId);
       return false;
     }
 
@@ -1300,13 +1324,18 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
-      // Retain the last accepted pen state so later updates/cancellation are correct.
-      raw->penInfo = previous_pen_info;
+      if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        // Drop the exited hover instead of restoring it so a later refresh
+        // cannot re-assert a hover the client already left.
+        raw->penInfo = POINTER_TYPE_INFO {};
+      } else {
+        // Retain the last accepted pen state so later updates/cancellation are correct.
+        raw->penInfo = previous_pen_info;
+      }
       if (!suppresses_refresh_restart(pen.eventType)) {
         // Refresh-suppressing failures keep refresh off for the restored state.
         // A failed UP/CANCEL is recovered by the core's CANCEL_ALL retry and
-        // refreshing the contact would re-assert the failed release; refreshing
-        // a failed HOVER_LEAVE would keep the exited hover alive.
+        // refreshing the contact would re-assert the failed release.
         restart_pen_repeat_if_active(raw);
       }
       return false;

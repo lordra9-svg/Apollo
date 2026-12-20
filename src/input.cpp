@@ -274,6 +274,8 @@ namespace input {
     std::array<bool, MAX_GAMEPADS> controller_attached {};
     std::array<bool, MAX_GAMEPADS> controller_attach_in_flight {};
     std::array<bool, MAX_GAMEPADS> controller_detach_in_flight {};
+    // Worker snapshot copied an attach request that is not yet published or aborted.
+    std::array<bool, MAX_GAMEPADS> controller_snapshot_attach {};
     std::unique_ptr<platf::client_input_t> client_context;
 
     // Session-owned host input state for scoped release/reconciliation.
@@ -500,13 +502,14 @@ namespace input {
       }
     } else if (!input.teardown &&
                (input.controller_attached[index] || input.controller_attach_in_flight[index] ||
-                input.controller_detach_in_flight[index] ||
+                input.controller_detach_in_flight[index] || input.controller_snapshot_attach[index] ||
                 pending.attach || pending.has_arrival)) {
-      // An inactive report during recovery allocation or detach must cancel any
-      // queued attach without requesting another detach for the in-flight one.
+      // An inactive report cancels any queued or copied snapshot attach. A new
+      // detach is only needed when none is in flight, or when the worker's copied
+      // replacement attach still has to be aborted before publication.
       pending.attach = false;
       pending.has_arrival = false;
-      if (!input.controller_detach_in_flight[index]) {
+      if (!input.controller_detach_in_flight[index] || input.controller_snapshot_attach[index]) {
         pending.detach = true;
       }
     }
@@ -1159,6 +1162,11 @@ namespace input {
         }
       }
 
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->controller_snapshot_attach[index] = false;
+      }
+
       if (gamepad.id >= 0 && platf_input.get()) {
         cancel_gamepad_touch(gamepad.id, index);
         platf::gamepad_update(platf_input, gamepad.id, platf::gamepad_state_t {});
@@ -1218,6 +1226,10 @@ namespace input {
             // Active reports arriving while the worker frees the old device must
             // queue a replacement attach rather than observing the stale slot.
             input->controller_detach_in_flight[index] = true;
+          }
+          if (input->pending_controller[index].attach ||
+              input->pending_controller[index].has_arrival) {
+            input->controller_snapshot_attach[index] = true;
           }
           input->pending_controller[index] = pending_controller_t {};
         }
@@ -3500,6 +3512,38 @@ namespace input {
   }
 
   /**
+   * @brief Validate a validated controller packet's controller number bounds.
+   * @param input The input context whose gamepad slots define the valid range.
+   * @param incoming_magic Host-order input magic.
+   * @param input_data Raw input packet bytes already accepted by valid_packet().
+   * @return True if the packet is not a controller packet or its controller number is in range.
+   */
+  bool valid_controller_packet(const input_t &input, std::uint32_t incoming_magic, const std::vector<std::uint8_t> &input_data) {
+    int controller_number = -1;
+    switch (incoming_magic) {
+      case MULTI_CONTROLLER_MAGIC_GEN5:
+        controller_number = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(input_data.data())->controllerNumber;
+        break;
+      case SS_CONTROLLER_ARRIVAL_MAGIC:
+        controller_number = reinterpret_cast<const SS_CONTROLLER_ARRIVAL_PACKET *>(input_data.data())->controllerNumber;
+        break;
+      case SS_CONTROLLER_TOUCH_MAGIC:
+        controller_number = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data())->controllerNumber;
+        break;
+      case SS_CONTROLLER_MOTION_MAGIC:
+        controller_number = reinterpret_cast<const SS_CONTROLLER_MOTION_PACKET *>(input_data.data())->controllerNumber;
+        break;
+      case SS_CONTROLLER_BATTERY_MAGIC:
+        controller_number = reinterpret_cast<const SS_CONTROLLER_BATTERY_PACKET *>(input_data.data())->controllerNumber;
+        break;
+      default:
+        return true;
+    }
+    return controller_number >= 0 &&
+           static_cast<std::size_t>(controller_number) < input.gamepads.size();
+  }
+
+  /**
    * @brief Called on the control stream thread to queue an input message.
    * @param input The input context pointer.
    * @param input_data The input message.
@@ -3526,6 +3570,11 @@ namespace input {
         BOOST_LOG(warning) << "Dropping input packet with invalid mouse button ["sv << button << ']';
         return;
       }
+    }
+
+    if (!valid_controller_packet(*input, incoming_magic, input_data)) {
+      BOOST_LOG(warning) << "Dropping controller input packet with invalid controller number"sv;
+      return;
     }
 
     // Filter disabled input before admission so ignored packets cannot trigger
@@ -3716,9 +3765,11 @@ namespace input {
             mark_pointer_motion_dropped();
           } else if (incoming_magic == SS_CONTROLLER_BATTERY_MAGIC ||
                      incoming_magic == SCROLL_MAGIC_GEN5 ||
-                     incoming_magic == SS_HSCROLL_MAGIC) {
-            // Standalone battery and scroll events are safe to drop when the queue
-            // is full; they must not clear queued input or trigger reconciliation.
+                     incoming_magic == SS_HSCROLL_MAGIC ||
+                     incoming_magic == UTF8_TEXT_EVENT_MAGIC) {
+            // Standalone battery, scroll, and Unicode events create no session-owned
+            // holds and are safe to drop when the queue is full; they must not clear
+            // queued input or trigger reconciliation.
           } else {
             // A non-motion state transition was dropped. Preserve lifecycle state,
             // discard queued input, and reconcile all session-owned domains outside
