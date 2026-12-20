@@ -286,6 +286,9 @@ namespace input {
     std::array<std::uint64_t, BUTTON_X2 + 1> pending_button_release_epochs {};
     bool left_release_pending {};
     bool left_release_right_click_pending {};
+    std::uint64_t left_release_right_click_motion_marker {};
+    bool left_release_right_click_motion_resolved {};
+    bool left_release_right_click_motion_delivered {};
     std::uint64_t left_release_generation {};
     bool release_retry_scheduled {};
     bool touch_cancel_pending {};
@@ -322,7 +325,7 @@ namespace input {
   short map_keycode(short keycode);
   bool has_queued_key_release_locked(const input_t &input, key_press_id_t backend_kpid);
   bool has_queued_back_release_locked(const input_t &input, int controller);
-  bool has_queued_right_button_down_locked(const input_t &input);
+  std::optional<std::uint64_t> queued_right_button_down_motion_marker_locked(const input_t &input);
   void repeat_key(std::shared_ptr<input_t> owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid);
   platf::touch_port_t platform_display_port(const touch_port_t &port);
 
@@ -395,6 +398,14 @@ namespace input {
     ).task_id;
   }
 
+  // Requires input_queue_lock to be held.
+  void clear_deferred_right_click_locked(input_t &input) {
+    input.left_release_right_click_pending = false;
+    input.left_release_right_click_motion_marker = 0;
+    input.left_release_right_click_motion_resolved = false;
+    input.left_release_right_click_motion_delivered = false;
+  }
+
   void record_pointer_motion_result(const std::shared_ptr<input_t> &input, std::uint64_t motion_sequence, bool delivered) {
     std::lock_guard<std::mutex> lg(input->input_queue_lock);
     input->last_processed_pointer_motion_sequence = motion_sequence;
@@ -407,6 +418,13 @@ namespace input {
       input->latest_dropped_pointer_motion_sequence =
         std::max(input->latest_dropped_pointer_motion_sequence, motion_sequence);
       input->pointer_motion_stale = true;
+    }
+    if (input->left_release_right_click_pending &&
+        !input->left_release_right_click_motion_resolved &&
+        input->left_release_right_click_motion_marker > 0 &&
+        motion_sequence == input->left_release_right_click_motion_marker) {
+      input->left_release_right_click_motion_resolved = true;
+      input->left_release_right_click_motion_delivered = delivered;
     }
   }
 
@@ -422,6 +440,13 @@ namespace input {
       input->latest_dropped_pointer_motion_sequence =
         std::max(input->latest_dropped_pointer_motion_sequence, queued.pointer_motion_sequence);
       input->pointer_motion_stale = true;
+      if (input->left_release_right_click_pending &&
+          !input->left_release_right_click_motion_resolved &&
+          input->left_release_right_click_motion_marker > 0 &&
+          queued.pointer_motion_sequence <= input->left_release_right_click_motion_marker) {
+        input->left_release_right_click_motion_resolved = true;
+        input->left_release_right_click_motion_delivered = false;
+      }
     }
   }
 
@@ -865,23 +890,61 @@ namespace input {
     if (!platf_input.get()) {
       return;
     }
-    if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false)) {
-      return;
-    }
-    if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
-      return;
-    }
 
+    bool attempt_superseded_release = false;
+    bool schedule_retry = false;
     {
+      // Apply the same shared right-button ownership rules as normal temporary
+      // right-click dispatch. Keep ownership serialized across the synthetic
+      // down/up pair so another session cannot join or release in between.
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
       auto &state = mouse_press[BUTTON_RIGHT];
-      state.release_epoch = ++mouse_release_epoch_counter;
-      state.active_count = 0;
-      state.pending_release_count = 1;
-      input->pending_button_releases[BUTTON_RIGHT] = true;
-      input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+      if (state.active_count > 0 || input->held_buttons[BUTTON_RIGHT]) {
+        // Another session already holds right down; skip the synthetic pair
+        // rather than releasing that other session's hold.
+        return;
+      }
+
+      const bool superseded_pending = state.pending_release_count > 0;
+      std::uint64_t superseded_epoch = state.release_epoch;
+      if (superseded_pending) {
+        state.release_epoch = ++mouse_release_epoch_counter;
+        state.pending_release_count = 0;
+        superseded_epoch = state.release_epoch;
+        input->pending_button_releases[BUTTON_RIGHT] = false;
+      }
+
+      if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false)) {
+        if (superseded_pending && state.release_epoch == superseded_epoch && state.active_count == 0) {
+          if (state.pending_release_count == 0) {
+            state.pending_release_count = 1;
+          }
+          input->pending_button_releases[BUTTON_RIGHT] = true;
+          input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+          attempt_superseded_release = true;
+        }
+      } else if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
+        if (state.active_count == 0) {
+          prune_mouse_press_state_locked(BUTTON_RIGHT);
+        }
+      } else if (state.active_count == 0) {
+        if (!(superseded_pending && state.release_epoch == superseded_epoch)) {
+          state.release_epoch = ++mouse_release_epoch_counter;
+        }
+        state.pending_release_count = 1;
+        input->pending_button_releases[BUTTON_RIGHT] = true;
+        input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+        schedule_retry = true;
+      }
     }
-    schedule_release_retry(input);
+
+    if (attempt_superseded_release) {
+      if (!attempt_button_release(input, BUTTON_RIGHT)) {
+        schedule_release_retry(input);
+      }
+    } else if (schedule_retry) {
+      schedule_release_retry(input);
+    }
   }
 
   bool complete_delayed_left_release(
@@ -893,7 +956,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!input->left_release_pending) {
-        input->left_release_right_click_pending = false;
+        clear_deferred_right_click_locked(*input);
         return false;
       }
       if (expected_generation && *expected_generation != input->left_release_generation) {
@@ -901,7 +964,7 @@ namespace input {
       }
       if (expected_generation &&
           input->mouse_left_button_timeout != DISABLE_LEFT_BUTTON_DELAY &&
-          has_queued_right_button_down_locked(*input)) {
+          queued_right_button_down_motion_marker_locked(*input)) {
         // Keep the delayed left release behind any already-admitted right-button
         // down so right-click still takes the temporary-click workaround path.
         // Never replace the relative-mode sentinel with a timer handle.
@@ -911,8 +974,13 @@ namespace input {
         return false;
       }
       if (input->left_release_right_click_pending) {
-        input->left_release_right_click_pending = false;
-        inject_right_click = !input->teardown &&
+        // Replay only when the deferred right-down's required pointer motion was
+        // actually delivered. A discarded/failed/stale or still-unresolved motion
+        // suppresses the synthetic click instead of clicking at a stale position.
+        const bool motion_ready = input->left_release_right_click_motion_resolved &&
+          input->left_release_right_click_motion_delivered;
+        clear_deferred_right_click_locked(*input);
+        inject_right_click = motion_ready && !input->teardown &&
           input->mouse_left_button_timeout != DISABLE_LEFT_BUTTON_DELAY &&
           !input->held_buttons[BUTTON_RIGHT];
       }
@@ -1714,7 +1782,7 @@ namespace input {
               const bool had_pending_left_release = input->left_release_pending;
               ++input->left_release_generation;
               input->left_release_pending = false;
-              input->left_release_right_click_pending = false;
+              clear_deferred_right_click_locked(*input);
               if (had_pending_left_release && input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
                 input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
               }
@@ -1748,7 +1816,7 @@ namespace input {
             delayed_epoch = local_epoch;
           }
           input->left_release_pending = false;
-          input->left_release_right_click_pending = false;
+          clear_deferred_right_click_locked(*input);
           ++input->left_release_generation;
           if (input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
             input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
@@ -1858,19 +1926,24 @@ namespace input {
         }
         const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
         if (!up_ok) {
+          bool schedule_retry = false;
           {
             std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
             auto &state = mouse_press[BUTTON_RIGHT];
-            if (action != mouse_press_action_e::RESUMED_AFTER_PENDING ||
-                state.release_epoch != superseded_epoch || state.active_count != 0) {
-              state.release_epoch = ++mouse_release_epoch_counter;
+            if (state.active_count == 0) {
+              if (action != mouse_press_action_e::RESUMED_AFTER_PENDING ||
+                  state.release_epoch != superseded_epoch) {
+                state.release_epoch = ++mouse_release_epoch_counter;
+              }
+              state.pending_release_count = 1;
+              input->pending_button_releases[BUTTON_RIGHT] = true;
+              input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+              schedule_retry = true;
             }
-            state.active_count = 0;
-            state.pending_release_count = 1;
-            input->pending_button_releases[BUTTON_RIGHT] = true;
-            input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
           }
-          schedule_release_retry(input);
+          if (schedule_retry) {
+            schedule_release_retry(input);
+          }
         } else {
           std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
           prune_mouse_press_state_locked(BUTTON_RIGHT);
@@ -1988,13 +2061,13 @@ namespace input {
   }
 
   // Requires input_queue_lock to be held.
-  bool has_queued_right_button_down_locked(const input_t &input) {
+  std::optional<std::uint64_t> queued_right_button_down_motion_marker_locked(const input_t &input) {
     for (const auto &queued : input.input_queue) {
       if (queued.right_button_down) {
-        return true;
+        return queued.pointer_motion_marker;
       }
     }
-    return false;
+    return std::nullopt;
   }
 
   /**
@@ -2614,7 +2687,14 @@ namespace input {
     };
 
     const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
-    if (!delivered && pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+    const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
+      pen.eventType == LI_TOUCH_EVENT_CANCEL ||
+      pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    if (!delivered && terminal_event) {
+      // A failed UP or per-pointer CANCEL is terminal just like CANCEL_ALL: the
+      // host may still hold the old pen contact, so recover through CANCEL_ALL
+      // before admitting new pen input. Ordinary nonterminal failures are left to
+      // the platform backend's refresh path.
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->pen_cancel_pending = true;
@@ -3645,12 +3725,26 @@ namespace input {
             // the lock so a dropped release cannot leave stuck or repeating input.
             if (input->left_release_pending &&
                 input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY &&
-                !input->held_buttons[BUTTON_RIGHT] &&
-                has_queued_right_button_down_locked(*input)) {
-              // The queued right-button down would have run the temporary-click
-              // workaround before the deferred left release. Preserve that ordering
-              // across overflow cleanup even though this queue is discarded.
-              input->left_release_right_click_pending = true;
+                !input->held_buttons[BUTTON_RIGHT]) {
+              const auto right_click_marker = queued_right_button_down_motion_marker_locked(*input);
+              if (right_click_marker) {
+                // The queued right-button down would have run the temporary-click
+                // workaround before the deferred left release. Preserve that ordering
+                // and its pointer-motion dependency across overflow cleanup even
+                // though this queue is discarded.
+                clear_deferred_right_click_locked(*input);
+                input->left_release_right_click_pending = true;
+                input->left_release_right_click_motion_marker = *right_click_marker;
+                input->left_release_right_click_motion_resolved = (*right_click_marker == 0);
+                input->left_release_right_click_motion_delivered = (*right_click_marker == 0);
+                if (*right_click_marker != 0 &&
+                    input->last_processed_pointer_motion_sequence >= *right_click_marker) {
+                  input->left_release_right_click_motion_resolved = true;
+                  input->left_release_right_click_motion_delivered =
+                    input->last_processed_pointer_motion_sequence > *right_click_marker ||
+                    input->last_processed_pointer_motion_delivered;
+                }
+              }
             }
             collect_controller_lifecycle(*input, input->input_queue, &input_data);
             mark_discarded_pointer_motion(input, input->input_queue);
@@ -3689,7 +3783,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->teardown = true;
-      input->left_release_right_click_pending = false;
+      clear_deferred_right_click_locked(*input);
       collect_controller_lifecycle(*input, input->input_queue);
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();

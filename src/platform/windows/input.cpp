@@ -938,11 +938,11 @@ namespace platf {
   }
 
   /**
-   * @brief Whether a touch event terminates an existing contact.
+   * @brief Whether a pen/touch event terminates an existing contact.
    * @param eventType The LI_TOUCH_EVENT value from the client.
    * @return True for UP, per-pointer CANCEL, or CANCEL_ALL events.
    */
-  bool is_terminal_touch_event(uint8_t eventType) {
+  bool is_terminal_contact_event(uint8_t eventType) {
     return eventType == LI_TOUCH_EVENT_UP ||
            eventType == LI_TOUCH_EVENT_CANCEL ||
            eventType == LI_TOUCH_EVENT_CANCEL_ALL;
@@ -961,6 +961,19 @@ namespace platf {
         raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
         return;
       }
+    }
+  }
+
+  /**
+   * @brief Restarts periodic pen refresh after a restored active pen state.
+   * @param raw The raw client-specific input context.
+   */
+  void restart_pen_repeat_if_active(client_input_raw_t *raw) {
+    if (!raw->pen || raw->penRepeatTask) {
+      return;
+    }
+    if (raw->penInfo.penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
     }
   }
 
@@ -1061,7 +1074,7 @@ namespace platf {
       if (!cancel_all_active_touches(raw)) {
         std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
         raw->activeTouchSlots = previousActiveTouchSlots;
-        if (!is_terminal_touch_event(touch.eventType)) {
+        if (!is_terminal_contact_event(touch.eventType)) {
           restart_touch_repeat_if_active(raw);
         }
         return false;
@@ -1150,7 +1163,7 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
       raw->activeTouchSlots = previousActiveTouchSlots;
-      if (!is_terminal_touch_event(touch.eventType)) {
+      if (!is_terminal_contact_event(touch.eventType)) {
         // Nonterminal failures restore refresh for the accepted state. A failed
         // UP/CANCEL is recovered by the core's CANCEL_ALL retry; refreshing the
         // restored contact would re-assert the release that just failed.
@@ -1287,6 +1300,12 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
       // Retain the last accepted pen state so later updates/cancellation are correct.
       raw->penInfo = previous_pen_info;
+      if (!is_terminal_contact_event(pen.eventType)) {
+        // Nonterminal failures restore refresh for the accepted state. A failed
+        // UP/CANCEL is recovered by the core's CANCEL_ALL retry; refreshing the
+        // restored contact would re-assert the release that just failed.
+        restart_pen_repeat_if_active(raw);
+      }
       return false;
     }
 
