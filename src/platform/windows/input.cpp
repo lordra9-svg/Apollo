@@ -293,7 +293,7 @@ namespace platf {
 
       if (gamepad.repeat_task) {
         task_pool.cancel(gamepad.repeat_task);
-        gamepad.repeat_task = nullptr;
+        gamepad.repeat_task = 0;
       }
 
       if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
@@ -946,7 +946,7 @@ namespace platf {
     // Cancel touch repeat callbacks
     if (raw->touchRepeatTask) {
       task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
+      raw->touchRepeatTask = 0;
     }
 
     // Compact touches to update activeTouchSlots
@@ -1013,7 +1013,7 @@ namespace platf {
     // Cancel touch repeat callbacks
     if (raw->touchRepeatTask) {
       task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
+      raw->touchRepeatTask = 0;
     }
 
     // If this is a special request to cancel all touches, do that and return
@@ -1169,7 +1169,7 @@ namespace platf {
     // Cancel pen repeat callbacks
     if (raw->penRepeatTask) {
       task_pool.cancel(raw->penRepeatTask);
-      raw->penRepeatTask = nullptr;
+      raw->penRepeatTask = 0;
     }
 
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
@@ -1577,7 +1577,7 @@ namespace platf {
     // Cancel any pending updates. We will requeue one here when we're finished.
     if (gamepad.repeat_task) {
       task_pool.cancel(gamepad.repeat_task);
-      gamepad.repeat_task = nullptr;
+      gamepad.repeat_task = 0;
     }
 
     if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {

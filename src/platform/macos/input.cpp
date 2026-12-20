@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 
@@ -38,6 +39,9 @@ namespace platf {
     // keyboard related stuff
     CGEventRef kb_event {};
     CGEventFlags kb_flags {};
+    // One bit per held modifier variant (left/right Shift, Control, Option, Command)
+    // so releasing one variant cannot clear a group flag still held by its sibling.
+    std::uint8_t held_modifiers {};
 
     // mouse related stuff
     CGEventRef mouse_event {};  // mouse event source
@@ -277,33 +281,70 @@ const KeyCodeMap kKeyCodesMap[] = {
         key == kVK_Command || key == kVK_RightCommand ||
         key == kVK_Option || key == kVK_RightOption ||
         key == kVK_Control || key == kVK_RightControl) {
-      CGEventFlags mask;
+      CGEventFlags mask {};
+      std::uint8_t variant {};
+      std::uint8_t group_mask {};
 
       switch (key) {
         case kVK_Shift:
+          mask = kCGEventFlagMaskShift;
+          variant = 1u << 0;
+          group_mask = (1u << 0) | (1u << 1);
+          break;
         case kVK_RightShift:
           mask = kCGEventFlagMaskShift;
+          variant = 1u << 1;
+          group_mask = (1u << 0) | (1u << 1);
           break;
         case kVK_Command:
+          mask = kCGEventFlagMaskCommand;
+          variant = 1u << 2;
+          group_mask = (1u << 2) | (1u << 3);
+          break;
         case kVK_RightCommand:
           mask = kCGEventFlagMaskCommand;
+          variant = 1u << 3;
+          group_mask = (1u << 2) | (1u << 3);
           break;
         case kVK_Option:
+          mask = kCGEventFlagMaskAlternate;
+          variant = 1u << 4;
+          group_mask = (1u << 4) | (1u << 5);
+          break;
         case kVK_RightOption:
           mask = kCGEventFlagMaskAlternate;
+          variant = 1u << 5;
+          group_mask = (1u << 4) | (1u << 5);
           break;
         case kVK_Control:
+          mask = kCGEventFlagMaskControl;
+          variant = 1u << 6;
+          group_mask = (1u << 6) | (1u << 7);
+          break;
         case kVK_RightControl:
           mask = kCGEventFlagMaskControl;
+          variant = 1u << 7;
+          group_mask = (1u << 6) | (1u << 7);
           break;
       }
 
-      macos_input->kb_flags = release ? macos_input->kb_flags & ~mask : macos_input->kb_flags | mask;
+      if (release) {
+        macos_input->held_modifiers &= static_cast<std::uint8_t>(~variant);
+        if ((macos_input->held_modifiers & group_mask) == 0) {
+          macos_input->kb_flags &= ~mask;
+        } else {
+          macos_input->kb_flags |= mask;
+        }
+      } else {
+        macos_input->held_modifiers |= variant;
+        macos_input->kb_flags |= mask;
+      }
       CGEventSetType(event, kCGEventFlagsChanged);
       CGEventSetFlags(event, macos_input->kb_flags);
     } else {
       CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, key);
       CGEventSetType(event, release ? kCGEventKeyUp : kCGEventKeyDown);
+      CGEventSetFlags(event, macos_input->kb_flags);
     }
 
     CGEventPost(kCGHIDEventTap, event);
@@ -577,6 +618,7 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     macos_input->kb_event = CGEventCreate(macos_input->source);
     macos_input->kb_flags = 0;
+    macos_input->held_modifiers = 0;
 
     macos_input->mouse_event = CGEventCreate(macos_input->source);
     macos_input->mouse_down[0] = false;

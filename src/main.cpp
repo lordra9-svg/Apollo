@@ -139,7 +139,7 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 int main(int argc, char *argv[]) {
   lifetime::argv = argv;
 
-  task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;
+  task_pool_util::TaskPool::task_id_t force_shutdown {};
 
 #ifdef _WIN32
   // Avoid searching the PATH in case a user has configured their system insecurely

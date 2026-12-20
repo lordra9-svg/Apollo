@@ -221,6 +221,46 @@ TEST(TaskPoolPromotedTimerTest, CancelsPromotedTimer) {
   EXPECT_FALSE(timer_ran);
 }
 
+TEST(TaskPoolStableHandleTest, StaleHandleDoesNotCancelUnrelatedReadyTask) {
+  task_pool_util::TaskPool pool;
+  bool timer_ran = false;
+  bool ready_ran = false;
+
+  auto timer = pool.pushDelayed([&]() { timer_ran = true; }, std::chrono::milliseconds(-1));
+  auto completed = pool.pop();
+  ASSERT_TRUE(completed.has_value());
+  (*completed)->run();
+  EXPECT_TRUE(timer_ran);
+
+  pool.push([&]() { ready_ran = true; });
+  pool.delay(timer.task_id, std::chrono::seconds(60));
+  EXPECT_FALSE(pool.cancel(timer.task_id));
+  EXPECT_FALSE(pool.pop(timer.task_id).has_value());
+
+  auto ready = pool.pop();
+  ASSERT_TRUE(ready.has_value());
+  (*ready)->run();
+  EXPECT_TRUE(ready_ran);
+}
+
+TEST(TaskPoolStableHandleTest, LiveAndNewTimerHandlesRemainDistinctAndCancellable) {
+  task_pool_util::TaskPool pool;
+  int ran = 0;
+
+  auto first = pool.pushDelayed([&]() { ++ran; }, std::chrono::milliseconds(-1));
+  auto completed = pool.pop();
+  ASSERT_TRUE(completed.has_value());
+  (*completed)->run();
+  EXPECT_EQ(ran, 1);
+
+  auto second = pool.pushDelayed([&]() { ++ran; }, std::chrono::seconds(60));
+  EXPECT_NE(first.task_id, second.task_id);
+  EXPECT_TRUE(pool.cancel(second.task_id));
+  EXPECT_FALSE(pool.cancel(first.task_id));
+  EXPECT_FALSE(pool.cancel(second.task_id));
+  EXPECT_FALSE(pool.pop().has_value());
+}
+
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
   EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_ABS_MAGIC));
   EXPECT_TRUE(input::is_replaceable_motion(SS_CONTROLLER_MOTION_MAGIC));

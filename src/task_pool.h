@@ -6,6 +6,7 @@
 
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <future>
@@ -47,7 +48,8 @@ namespace task_pool_util {
   class TaskPool {
   public:
     typedef std::unique_ptr<_ImplBase> __task;
-    typedef _ImplBase *task_id_t;
+    // Stable task handles; 0 is the null handle and 1 is reserved by callers as a sentinel.
+    typedef std::uint64_t task_id_t;
 
     typedef std::chrono::steady_clock::time_point __time_point;
 
@@ -64,8 +66,20 @@ namespace task_pool_util {
     };
 
   protected:
-    std::deque<__task> _tasks;
-    std::vector<std::pair<__time_point, __task>> _timer_tasks;
+    struct task_entry_t {
+      task_id_t id {};
+      __task task;
+    };
+
+    struct timer_task_entry_t {
+      __time_point time_point {};
+      task_id_t id {};
+      __task task;
+    };
+
+    std::deque<task_entry_t> _tasks;
+    std::vector<timer_task_entry_t> _timer_tasks;
+    task_id_t _next_task_id {2};
     std::mutex _task_mutex;
 
   public:
@@ -73,12 +87,14 @@ namespace task_pool_util {
 
     TaskPool(TaskPool &&other) noexcept:
         _tasks {std::move(other._tasks)},
-        _timer_tasks {std::move(other._timer_tasks)} {
+        _timer_tasks {std::move(other._timer_tasks)},
+        _next_task_id {other._next_task_id} {
     }
 
     TaskPool &operator=(TaskPool &&other) noexcept {
       std::swap(_tasks, other._tasks);
       std::swap(_timer_tasks, other._timer_tasks);
+      std::swap(_next_task_id, other._next_task_id);
 
       return *this;
     }
@@ -99,7 +115,8 @@ namespace task_pool_util {
       auto future = task.get_future();
 
       std::lock_guard<std::mutex> lg(_task_mutex);
-      _tasks.emplace_back(toRunnable(std::move(task)));
+      const auto task_id = next_task_id_locked();
+      _tasks.push_back(task_entry_t {task_id, toRunnable(std::move(task))});
 
       return future;
     }
@@ -107,14 +124,8 @@ namespace task_pool_util {
     void pushDelayed(std::pair<__time_point, __task> &&task) {
       std::lock_guard lg(_task_mutex);
 
-      auto it = _timer_tasks.cbegin();
-      for (; it < _timer_tasks.cend(); ++it) {
-        if (std::get<0>(*it) < task.first) {
-          break;
-        }
-      }
-
-      _timer_tasks.emplace(it, task.first, std::move(task.second));
+      const auto task_id = next_task_id_locked();
+      push_delayed_locked(task.first, task_id, std::move(task.second));
     }
 
     /**
@@ -143,9 +154,12 @@ namespace task_pool_util {
       auto future = task.get_future();
       auto runnable = toRunnable(std::move(task));
 
-      task_id_t task_id = &*runnable;
-
-      pushDelayed(std::pair {time_point, std::move(runnable)});
+      task_id_t task_id {};
+      {
+        std::lock_guard<std::mutex> lg(_task_mutex);
+        task_id = next_task_id_locked();
+        push_delayed_locked(time_point, task_id, std::move(runnable));
+      }
 
       return timer_task_t<__return> {task_id, future};
     }
@@ -161,10 +175,8 @@ namespace task_pool_util {
       const auto new_time = std::chrono::steady_clock::now() + duration;
       auto it = _timer_tasks.begin();
       for (; it < _timer_tasks.cend(); ++it) {
-        const __task &task = std::get<1>(*it);
-
-        if (&*task == task_id) {
-          std::get<0>(*it) = new_time;
+        if (it->id == task_id) {
+          it->time_point = new_time;
 
           break;
         }
@@ -174,7 +186,7 @@ namespace task_pool_util {
         // A promoted timer lives in the ready FIFO; move it back to the delayed set.
         auto ready_it = _tasks.begin();
         for (; ready_it < _tasks.end(); ++ready_it) {
-          if (ready_it->get() == task_id) {
+          if (ready_it->id == task_id) {
             break;
           }
         }
@@ -182,23 +194,17 @@ namespace task_pool_util {
           return;
         }
 
-        __task task = std::move(*ready_it);
+        __task task = std::move(ready_it->task);
         _tasks.erase(ready_it);
 
-        auto timer_it = _timer_tasks.cbegin();
-        for (; timer_it < _timer_tasks.cend(); ++timer_it) {
-          if (std::get<0>(*timer_it) < new_time) {
-            break;
-          }
-        }
-        _timer_tasks.emplace(timer_it, new_time, std::move(task));
+        push_delayed_locked(new_time, task_id, std::move(task));
         return;
       }
 
       // smaller time goes to the back
       while (it > _timer_tasks.cbegin()) {
         auto prev = it - 1;
-        if (std::get<0>(*it) > std::get<0>(*prev)) {
+        if (it->time_point > prev->time_point) {
           std::swap(*it, *prev);
         }
 
@@ -211,9 +217,7 @@ namespace task_pool_util {
 
       auto it = _timer_tasks.begin();
       for (; it < _timer_tasks.cend(); ++it) {
-        const __task &task = std::get<1>(*it);
-
-        if (&*task == task_id) {
+        if (it->id == task_id) {
           _timer_tasks.erase(it);
 
           return true;
@@ -221,10 +225,11 @@ namespace task_pool_util {
       }
 
       // Overdue timers are promoted into _tasks before execution, so cancellation
-      // must also remove them there.
+      // must also remove them there. Stable ids prevent a stale handle from
+      // matching an unrelated ready task that reused the old runnable address.
       auto ready_it = _tasks.begin();
       for (; ready_it < _tasks.end(); ++ready_it) {
-        if (ready_it->get() == task_id) {
+        if (ready_it->id == task_id) {
           _tasks.erase(ready_it);
 
           return true;
@@ -239,17 +244,17 @@ namespace task_pool_util {
 
       auto pos = _timer_tasks.begin();
       for (; pos < _timer_tasks.end(); ++pos) {
-        if (std::get<1>(*pos).get() == task_id) {
+        if (pos->id == task_id) {
           auto task = std::move(*pos);
           _timer_tasks.erase(pos);
-          return task;
+          return std::pair<__time_point, __task> {task.time_point, std::move(task.task)};
         }
       }
 
       auto ready_pos = _tasks.begin();
       for (; ready_pos < _tasks.end(); ++ready_pos) {
-        if (ready_pos->get() == task_id) {
-          __task task = std::move(*ready_pos);
+        if (ready_pos->id == task_id) {
+          __task task = std::move(ready_pos->task);
           _tasks.erase(ready_pos);
           return std::pair<__time_point, __task> {__time_point {}, std::move(task)};
         }
@@ -265,16 +270,17 @@ namespace task_pool_util {
       // tasks (such as an admitted release) run first, while self-requeueing ready
       // work queued afterward cannot starve due retries.
       const auto now = std::chrono::steady_clock::now();
-      while (!_timer_tasks.empty() && std::get<0>(_timer_tasks.back()) <= now) {
-        _tasks.push_back(std::move(std::get<1>(_timer_tasks.back())));
+      while (!_timer_tasks.empty() && _timer_tasks.back().time_point <= now) {
+        auto timer = std::move(_timer_tasks.back());
         _timer_tasks.pop_back();
+        _tasks.push_back(task_entry_t {timer.id, std::move(timer.task)});
       }
 
       if (_tasks.empty()) {
         return std::nullopt;
       }
 
-      __task task = std::move(_tasks.front());
+      __task task = std::move(_tasks.front().task);
       _tasks.pop_front();
       return task;
     }
@@ -282,7 +288,7 @@ namespace task_pool_util {
     bool ready() {
       std::lock_guard<std::mutex> lg(_task_mutex);
 
-      return !_tasks.empty() || (!_timer_tasks.empty() && std::get<0>(_timer_tasks.back()) <= std::chrono::steady_clock::now());
+      return !_tasks.empty() || (!_timer_tasks.empty() && _timer_tasks.back().time_point <= std::chrono::steady_clock::now());
     }
 
     std::optional<__time_point> next() {
@@ -292,10 +298,31 @@ namespace task_pool_util {
         return std::nullopt;
       }
 
-      return std::get<0>(_timer_tasks.back());
+      return _timer_tasks.back().time_point;
     }
 
   private:
+    // Requires _task_mutex to be held.
+    task_id_t next_task_id_locked() {
+      const auto task_id = _next_task_id++;
+      if (_next_task_id < 2) {
+        _next_task_id = 2;
+      }
+      return task_id;
+    }
+
+    // Requires _task_mutex to be held.
+    void push_delayed_locked(__time_point time_point, task_id_t task_id, __task task) {
+      auto it = _timer_tasks.cbegin();
+      for (; it < _timer_tasks.cend(); ++it) {
+        if (it->time_point < time_point) {
+          break;
+        }
+      }
+
+      _timer_tasks.insert(it, timer_task_entry_t {time_point, task_id, std::move(task)});
+    }
+
     template<class Function>
     std::unique_ptr<_ImplBase> toRunnable(Function &&f) {
       return std::make_unique<_Impl<Function>>(std::forward<Function &&>(f));
