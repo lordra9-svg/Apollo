@@ -938,6 +938,22 @@ namespace platf {
   }
 
   /**
+   * @brief Restarts periodic touch refresh after restored active contacts.
+   * @param raw The raw client-specific input context.
+   */
+  void restart_touch_repeat_if_active(client_input_raw_t *raw) {
+    if (!raw->touch || raw->touchRepeatTask) {
+      return;
+    }
+    for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
+      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+        raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+        return;
+      }
+    }
+  }
+
+  /**
    * @brief Cancels all active touches.
    * @param raw The raw client-specific input context.
    * @return True if there were no active touches or cancellation was injected successfully.
@@ -1034,6 +1050,7 @@ namespace platf {
       if (!cancel_all_active_touches(raw)) {
         std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
         raw->activeTouchSlots = previousActiveTouchSlots;
+        restart_touch_repeat_if_active(raw);
         return false;
       }
       std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
@@ -1120,6 +1137,7 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(previousTouchInfo));
       raw->activeTouchSlots = previousActiveTouchSlots;
+      restart_touch_repeat_if_active(raw);
       return false;
     }
 

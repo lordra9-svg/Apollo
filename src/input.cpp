@@ -224,7 +224,13 @@ namespace input {
     std::vector<uint8_t> data;
     std::uint64_t pointer_motion_sequence {};
     std::uint64_t pointer_motion_marker {};
-    std::uint64_t queue_sequence {};
+    // Release/click metadata for synthetic timer ordering. Keeping it on the
+    // queued entry means batching, replacement, erasure, and queue clears cannot
+    // leave stale release state behind.
+    key_press_id_t released_key_kpid {};
+    bool has_released_key {};
+    int released_back_controller {-1};
+    bool right_button_down {};
   };
 
   struct pending_controller_t {
@@ -302,13 +308,6 @@ namespace input {
     std::uint64_t last_processed_pointer_motion_sequence {};
     bool last_processed_pointer_motion_delivered {true};
 
-    // FIFO admission/processing sequence for synthetic timers (key repeat and
-    // emulated Back->Home) that must not overtake already-admitted releases.
-    std::uint64_t next_input_sequence {};
-    std::uint64_t processed_input_sequence {};
-    std::unordered_map<key_press_id_t, std::uint64_t> queued_key_releases;
-    std::array<std::uint64_t, MAX_GAMEPADS> queued_back_releases {};
-
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
     input::touch_port_t touch_port;
@@ -319,6 +318,9 @@ namespace input {
 
   bool is_pointer_motion(std::uint32_t magic);
   short map_keycode(short keycode);
+  bool has_queued_key_release_locked(const input_t &input, key_press_id_t backend_kpid);
+  bool has_queued_back_release_locked(const input_t &input, int controller);
+  bool has_queued_right_button_down_locked(const input_t &input);
   void repeat_key(std::shared_ptr<input_t> owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid);
   platf::touch_port_t platform_display_port(const touch_port_t &port);
 
@@ -865,6 +867,14 @@ namespace input {
         return false;
       }
       if (expected_generation && *expected_generation != input->left_release_generation) {
+        return false;
+      }
+      if (expected_generation && has_queued_right_button_down_locked(*input)) {
+        // Keep the delayed left release behind any already-admitted right-button
+        // down so right-click still takes the temporary-click workaround path.
+        input->mouse_left_button_timeout = task_pool.pushDelayed([input, generation = *expected_generation]() {
+          complete_delayed_left_release(input, generation);
+        }, 10ms).task_id;
         return false;
       }
       input->left_release_pending = false;
@@ -1844,48 +1854,87 @@ namespace input {
     return keycode;
   }
 
-  // Requires input_queue_lock to be held.
-  void record_queued_release_locked(input_t &input, const std::vector<std::uint8_t> &data, std::uint64_t sequence) {
-    if (data.size() < sizeof(NV_INPUT_HEADER)) {
+  void classify_queued_input(queued_input_t &entry) {
+    entry.released_key_kpid = 0;
+    entry.has_released_key = false;
+    entry.released_back_controller = -1;
+    entry.right_button_down = false;
+    if (entry.data.size() < sizeof(NV_INPUT_HEADER)) {
       return;
     }
-    const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(data.data());
+    const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(entry.data.data());
     switch (util::endian::little(header->magic)) {
       case KEY_UP_EVENT_MAGIC: {
-        if (data.size() < sizeof(NV_KEYBOARD_PACKET)) {
+        if (entry.data.size() < sizeof(NV_KEYBOARD_PACKET)) {
           return;
         }
-        const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(data.data());
+        const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(entry.data.data());
         const auto keyCode = packet->keyCode & 0x00FF;
         const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
         const auto backend_key = platf::keyboard_key_identity(host_key, packet->flags);
         if (!backend_key) {
           return;
         }
-        const auto backend_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(host_key, packet->flags));
-        auto &release_sequence = input.queued_key_releases[backend_kpid];
-        release_sequence = std::max(release_sequence, sequence);
+        entry.released_key_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(host_key, packet->flags));
+        entry.has_released_key = true;
         break;
       }
       case MULTI_CONTROLLER_MAGIC_GEN5: {
-        if (data.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+        if (entry.data.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
           return;
         }
-        const auto *packet = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(data.data());
+        const auto *packet = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(entry.data.data());
         if (packet->controllerNumber < 0 ||
-            static_cast<std::size_t>(packet->controllerNumber) >= input.queued_back_releases.size()) {
+            static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
           return;
         }
         if (packet->buttonFlags & platf::BACK) {
           return;
         }
-        auto &release_sequence = input.queued_back_releases[static_cast<std::size_t>(packet->controllerNumber)];
-        release_sequence = std::max(release_sequence, sequence);
+        entry.released_back_controller = packet->controllerNumber;
+        break;
+      }
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5: {
+        if (entry.data.size() < sizeof(NV_MOUSE_BUTTON_PACKET)) {
+          return;
+        }
+        const auto *packet = reinterpret_cast<const NV_MOUSE_BUTTON_PACKET *>(entry.data.data());
+        entry.right_button_down = util::endian::big(packet->button) == BUTTON_RIGHT;
         break;
       }
       default:
         break;
     }
+  }
+
+  // Requires input_queue_lock to be held.
+  bool has_queued_key_release_locked(const input_t &input, key_press_id_t backend_kpid) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.has_released_key && queued.released_key_kpid == backend_kpid) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Requires input_queue_lock to be held.
+  bool has_queued_back_release_locked(const input_t &input, int controller) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.released_back_controller >= 0 && queued.released_back_controller == controller) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Requires input_queue_lock to be held.
+  bool has_queued_right_button_down_locked(const input_t &input) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.right_button_down) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -2014,9 +2063,7 @@ namespace input {
       return;
     }
 
-    const auto release_it = owner->queued_key_releases.find(backend_kpid);
-    const bool release_pending = release_it != owner->queued_key_releases.end() &&
-      release_it->second > owner->processed_input_sequence;
+    const bool release_pending = has_queued_key_release_locked(*owner, backend_kpid);
     if (!owner->reconcile_pending && !release_pending) {
       const auto synthetic_modifiers = key_press_repeat_synthetic_modifiers;
       send_key_and_modifiers(
@@ -2711,10 +2758,8 @@ namespace input {
             {
               std::lock_guard<std::mutex> lg(input->input_queue_lock);
               bool abort_timer = input->reconcile_pending;
-              if (!abort_timer && controller >= 0 &&
-                  static_cast<std::size_t>(controller) < input->queued_back_releases.size()) {
-                abort_timer =
-                  input->queued_back_releases[static_cast<std::size_t>(controller)] > input->processed_input_sequence;
+              if (!abort_timer && controller >= 0) {
+                abort_timer = has_queued_back_release_locked(*input, controller);
               }
               if (abort_timer || !platf_input.get()) {
                 return;
@@ -3069,10 +3114,9 @@ namespace input {
    * @brief Replace the newest queued controller state for the same controller.
    * @param queue The pending input packets.
    * @param incoming The newest full controller state packet.
-   * @param queue_sequence Admission sequence of the newest state.
    * @return True if a queued report was replaced.
    */
-  bool replace_controller_state(std::list<queued_input_t> &queue, std::vector<uint8_t> &incoming, std::uint64_t queue_sequence) {
+  bool replace_controller_state(std::list<queued_input_t> &queue, std::vector<uint8_t> &incoming) {
     if (incoming.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
       return false;
     }
@@ -3109,7 +3153,7 @@ namespace input {
       }
       it->data = std::move(incoming);
       it->pointer_motion_sequence = 0;
-      it->queue_sequence = std::max(it->queue_sequence, queue_sequence);
+      classify_queued_input(*it);
       return true;
     }
     return false;
@@ -3158,9 +3202,8 @@ namespace input {
           // Stop batching
           break;
         } else if (batch_result == batch_result_e::batched) {
-          // Keep the newest motion sequence and admission sequence when coalescing.
+          // Keep the newest motion sequence when coalescing.
           entry.pointer_motion_sequence = std::max(entry.pointer_motion_sequence, batchable_entry.pointer_motion_sequence);
-          entry.queue_sequence = std::max(entry.queue_sequence, batchable_entry.queue_sequence);
           // Erase this entry since it was batched
           i = input->input_queue.erase(i);
         } else {
@@ -3185,7 +3228,6 @@ namespace input {
         skip_contact = true;
       }
 
-      input->processed_input_sequence = std::max(input->processed_input_sequence, entry.queue_sequence);
       more = !input->input_queue.empty();
       if (!more) {
         input->drain_scheduled = false;
@@ -3463,18 +3505,16 @@ namespace input {
         }
       };
 
-      auto make_queued_input = [&](std::vector<uint8_t> &&data, std::uint64_t queue_sequence) {
+      auto make_queued_input = [&](std::vector<uint8_t> &&data) {
         queued_input_t entry {std::move(data), pointer_motion_sequence};
-        entry.queue_sequence = queue_sequence;
         if (incoming_magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5) {
           entry.pointer_motion_marker = input->next_pointer_motion_sequence;
         }
+        classify_queued_input(entry);
         return entry;
       };
       auto admit_input = [&](std::vector<uint8_t> &&data) {
-        const auto sequence = ++input->next_input_sequence;
-        record_queued_release_locked(*input, data, sequence);
-        input->input_queue.push_back(make_queued_input(std::move(data), sequence));
+        input->input_queue.push_back(make_queued_input(std::move(data)));
       };
 
       if ((incoming_magic == SS_TOUCH_MAGIC && input->touch_cancel_pending) ||
@@ -3516,25 +3556,9 @@ namespace input {
           admitted = true;
         }
 
-        if (!admitted && incoming_magic == MULTI_CONTROLLER_MAGIC_GEN5) {
-          const auto sequence = ++input->next_input_sequence;
-          bool controller_back_release = false;
-          std::size_t controller_index = 0;
-          if (input_data.size() >= sizeof(NV_MULTI_CONTROLLER_PACKET)) {
-            const auto *packet = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(input_data.data());
-            if (packet->controllerNumber >= 0 &&
-                static_cast<std::size_t>(packet->controllerNumber) < input->queued_back_releases.size()) {
-              controller_index = static_cast<std::size_t>(packet->controllerNumber);
-              controller_back_release = !(packet->buttonFlags & platf::BACK);
-            }
-          }
-          if (replace_controller_state(input->input_queue, input_data, sequence)) {
-            if (controller_back_release) {
-              auto &release_sequence = input->queued_back_releases[controller_index];
-              release_sequence = std::max(release_sequence, sequence);
-            }
-            admitted = true;
-          }
+        if (!admitted && incoming_magic == MULTI_CONTROLLER_MAGIC_GEN5 &&
+            replace_controller_state(input->input_queue, input_data)) {
+          admitted = true;
         }
 
         if (admitted) {
@@ -3556,9 +3580,6 @@ namespace input {
             collect_controller_lifecycle(*input, input->input_queue, &input_data);
             mark_discarded_pointer_motion(input, input->input_queue);
             input->input_queue.clear();
-            input->queued_key_releases.clear();
-            input->queued_back_releases.fill(0);
-            input->processed_input_sequence = input->next_input_sequence;
             input->reconcile_pending = true;
             reconcile = true;
           }
@@ -3596,9 +3617,6 @@ namespace input {
       collect_controller_lifecycle(*input, input->input_queue);
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();
-      input->queued_key_releases.clear();
-      input->queued_back_releases.fill(0);
-      input->processed_input_sequence = input->next_input_sequence;
       input->reconcile_pending = true;
       // Leave drain_scheduled for the pending drain task to clear after it
       // observes the empty queue; clearing it here could duplicate ownership.
