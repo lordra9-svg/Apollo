@@ -1324,6 +1324,7 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
+      const bool pen_button_release = pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && pen.penButtons == 0;
       if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
         // Drop the exited hover instead of restoring it so a later refresh
         // cannot re-assert a hover the client already left.
@@ -1331,11 +1332,16 @@ namespace platf {
       } else {
         // Retain the last accepted pen state so later updates/cancellation are correct.
         raw->penInfo = previous_pen_info;
+        if (pen_button_release) {
+          // Do not restore a previously pressed barrel button for a failed
+          // release; the core recovers through CANCEL_ALL.
+          raw->penInfo.penInfo.penFlags &= ~PEN_FLAG_BARREL;
+        }
       }
-      if (!suppresses_refresh_restart(pen.eventType)) {
+      if (!suppresses_refresh_restart(pen.eventType) && !pen_button_release) {
         // Refresh-suppressing failures keep refresh off for the restored state.
-        // A failed UP/CANCEL is recovered by the core's CANCEL_ALL retry and
-        // refreshing the contact would re-assert the failed release.
+        // A failed UP/CANCEL/button release is recovered by the core's CANCEL_ALL
+        // retry and refreshing the contact would re-assert the failed release.
         restart_pen_repeat_if_active(raw);
       }
       return false;

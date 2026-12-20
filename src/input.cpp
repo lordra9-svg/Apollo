@@ -1220,8 +1220,14 @@ namespace input {
       std::array<pending_controller_t, MAX_GAMEPADS> pending {};
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        pending = input->pending_controller;
         for (std::size_t index = 0; index < input->pending_controller.size(); ++index) {
+          if (input->controller_attach_in_flight[index]) {
+            // An ordinary allocation is still in flight. Keep its pending
+            // lifecycle intact so the allocation can observe a detach before
+            // publishing instead of recovery consuming it first.
+            continue;
+          }
+          pending[index] = input->pending_controller[index];
           if (input->pending_controller[index].detach) {
             // Active reports arriving while the worker frees the old device must
             // queue a replacement attach rather than observing the stale slot.
@@ -1284,9 +1290,25 @@ namespace input {
             reconcile_task_run(input, false);
           }, 50ms);
         } else {
-          task_pool.push([input]() {
-            reconcile_task_run(input, false);
-          });
+          bool attach_in_flight = false;
+          {
+            std::lock_guard<std::mutex> lg(input->input_queue_lock);
+            for (const bool in_flight : input->controller_attach_in_flight) {
+              if (in_flight) {
+                attach_in_flight = true;
+                break;
+              }
+            }
+          }
+          if (attach_in_flight) {
+            task_pool.pushDelayed([input]() {
+              reconcile_task_run(input, false);
+            }, 50ms);
+          } else {
+            task_pool.push([input]() {
+              reconcile_task_run(input, false);
+            });
+          }
         }
         return;
       }
@@ -2572,16 +2594,47 @@ namespace input {
       return;
     }
 
-    // Allocate a new gamepad
-    if (platf::alloc_gamepad(platf_input, {id, packet->controllerNumber}, arrival, input->feedback_queue)) {
+    // Mark the ordinary allocation in flight so lifecycle collection sees it and
+    // active reports do not queue duplicate attach work.
+    bool allow_alloc = false;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      allow_alloc = !input->teardown;
+      if (allow_alloc) {
+        input->controller_attach_in_flight[packet->controllerNumber] = true;
+      }
+    }
+    if (!allow_alloc) {
       free_id(gamepadMask, id);
       return;
     }
 
+    // Allocate a new gamepad
+    if (platf::alloc_gamepad(platf_input, {id, packet->controllerNumber}, arrival, input->feedback_queue)) {
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->controller_attach_in_flight[packet->controllerNumber] = false;
+      }
+      free_id(gamepadMask, id);
+      return;
+    }
+
+    bool abort_alloc = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      input->gamepads[packet->controllerNumber].id = id;
-      input->controller_attached[packet->controllerNumber] = true;
+      input->controller_attach_in_flight[packet->controllerNumber] = false;
+      abort_alloc = input->teardown || input->pending_controller[packet->controllerNumber].detach;
+      if (!abort_alloc) {
+        input->gamepads[packet->controllerNumber].id = id;
+        input->controller_attached[packet->controllerNumber] = true;
+      }
+    }
+    if (abort_alloc) {
+      if (platf_input.get()) {
+        free_gamepad(platf_input, id);
+      } else {
+        free_id(gamepadMask, id);
+      }
     }
   }
 
@@ -2699,14 +2752,17 @@ namespace input {
     };
 
     const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
+    const bool pen_button_release = pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && pen.penButtons == 0;
     const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL ||
-      pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+      pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+      pen_button_release;
     if (!delivered && terminal_event) {
-      // A failed UP or per-pointer CANCEL is terminal just like CANCEL_ALL: the
-      // host may still hold the old pen contact, so recover through CANCEL_ALL
-      // before admitting new pen input. Ordinary nonterminal failures are left to
-      // the platform backend's refresh path.
+      // A failed UP, per-pointer CANCEL, or pen-button release is terminal just
+      // like CANCEL_ALL: the host may still hold the old pen contact or pressed
+      // button, so recover through CANCEL_ALL before admitting new pen input.
+      // Ordinary nonterminal failures are left to the platform backend's refresh
+      // path.
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->pen_cancel_pending = true;
@@ -2832,15 +2888,47 @@ namespace input {
         return;
       }
 
-      if (platf::alloc_gamepad(platf_input, {id, (uint8_t) packet->controllerNumber}, {}, input->feedback_queue)) {
+      // Mark the ordinary allocation in flight so lifecycle collection sees it and
+      // active reports do not queue duplicate attach work.
+      bool allow_alloc = false;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        allow_alloc = !input->teardown;
+        if (allow_alloc) {
+          input->controller_attach_in_flight[packet->controllerNumber] = true;
+        }
+      }
+      if (!allow_alloc) {
         free_id(gamepadMask, id);
         return;
       }
 
+      if (platf::alloc_gamepad(platf_input, {id, (uint8_t) packet->controllerNumber}, {}, input->feedback_queue)) {
+        {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          input->controller_attach_in_flight[packet->controllerNumber] = false;
+        }
+        free_id(gamepadMask, id);
+        return;
+      }
+
+      bool abort_alloc = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        gamepad.id = id;
-        input->controller_attached[packet->controllerNumber] = true;
+        input->controller_attach_in_flight[packet->controllerNumber] = false;
+        abort_alloc = input->teardown || input->pending_controller[packet->controllerNumber].detach;
+        if (!abort_alloc) {
+          gamepad.id = id;
+          input->controller_attached[packet->controllerNumber] = true;
+        }
+      }
+      if (abort_alloc) {
+        if (platf_input.get()) {
+          free_gamepad(platf_input, id);
+        } else {
+          free_id(gamepadMask, id);
+        }
+        return;
       }
     } else if (!(packet->activeGamepadMask & (1 << packet->controllerNumber)) && gamepad.id >= 0) {
       // If this is the final event for a gamepad being removed, free the gamepad and return.
