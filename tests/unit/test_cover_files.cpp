@@ -26,6 +26,16 @@
     #include <sys/acl.h>
     #include <uuid/uuid.h>
   #endif
+#else
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+  #include <aclapi.h>
+  #include <sddl.h>
 #endif
 
 namespace {
@@ -41,6 +51,40 @@ namespace {
       std::filesystem::create_directories(parent, ec);
     }
   }
+
+#if defined(_WIN32)
+  std::wstring read_dacl_sddl(const std::wstring &path) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(
+          path.c_str(),
+          SE_FILE_OBJECT,
+          DACL_SECURITY_INFORMATION,
+          nullptr,
+          nullptr,
+          &dacl,
+          nullptr,
+          &sd) != ERROR_SUCCESS) {
+      return {};
+    }
+
+    LPWSTR sddl = nullptr;
+    const BOOL converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+      sd,
+      SDDL_REVISION_1,
+      DACL_SECURITY_INFORMATION,
+      &sddl,
+      nullptr
+    );
+    std::wstring result;
+    if (converted && sddl) {
+      result = sddl;
+      LocalFree(sddl);
+    }
+    LocalFree(sd);
+    return result;
+  }
+#endif
 
 #if defined(__APPLE__)
   bool install_inherited_acl(const std::string &dir) {
@@ -358,5 +402,69 @@ TEST(CoverFileReplaceTest, StagingClearsInheritedAcl) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "macOS-only inherited ACL staging check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, ReplaceFilePreservesRestrictiveWindowsDacl) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  const std::wstring target_wide = std::filesystem::path(target).wstring();
+  const std::wstring temp_wide = std::filesystem::path(temp).wstring();
+
+  const wchar_t *restrictive_sddl = L"D:P(A;;FA;;;OW)(A;;FA;;;SY)";
+  PSECURITY_DESCRIPTOR restrictive_sd = nullptr;
+  ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    restrictive_sddl,
+    SDDL_REVISION_1,
+    &restrictive_sd,
+    nullptr
+  ));
+  PACL restrictive_dacl = nullptr;
+  BOOL dacl_present = FALSE;
+  BOOL dacl_defaulted = FALSE;
+  ASSERT_TRUE(GetSecurityDescriptorDacl(restrictive_sd, &dacl_present, &restrictive_dacl, &dacl_defaulted));
+  ASSERT_TRUE(dacl_present);
+
+  std::wstring mutable_target = target_wide;
+  const DWORD set_result = SetNamedSecurityInfoW(
+    mutable_target.data(),
+    SE_FILE_OBJECT,
+    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+    nullptr,
+    nullptr,
+    restrictive_dacl,
+    nullptr
+  );
+  LocalFree(restrictive_sd);
+  ASSERT_EQ(set_result, ERROR_SUCCESS);
+
+  const std::wstring target_dacl_before = read_dacl_sddl(target_wide);
+  const std::wstring temp_dacl_before = read_dacl_sddl(temp_wide);
+  ASSERT_FALSE(target_dacl_before.empty());
+  ASSERT_FALSE(temp_dacl_before.empty());
+  EXPECT_NE(target_dacl_before, temp_dacl_before);
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  EXPECT_EQ(read_contents(target), "new");
+  EXPECT_EQ(read_dacl_sddl(target_wide), target_dacl_before);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only DACL preservation check";
 #endif
 }
