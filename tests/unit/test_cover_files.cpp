@@ -996,7 +996,7 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #endif
 }
 
-TEST(CoverFileReplaceTest, WindowsFailedPlaceholderReplacementLeavesWriterFile) {
+TEST(CoverFileReplaceTest, WindowsFailedNewReplacementLeavesNoPlaceholder) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /
                    ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1023,14 +1023,15 @@ TEST(CoverFileReplaceTest, WindowsFailedPlaceholderReplacementLeavesWriterFile) 
   ASSERT_NE(locked, INVALID_HANDLE_VALUE);
 
   EXPECT_FALSE(http::replace_file(temp, target));
+  EXPECT_FALSE(std::filesystem::exists(target));
 
   const std::wstring target_wide = std::filesystem::path(target).wstring();
   HANDLE writer = CreateFileW(
     target_wide.c_str(),
     GENERIC_WRITE,
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    0,
     nullptr,
-    OPEN_EXISTING,
+    CREATE_NEW,
     FILE_ATTRIBUTE_NORMAL,
     nullptr
   );

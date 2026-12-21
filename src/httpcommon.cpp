@@ -33,6 +33,7 @@
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
+  #include <aclapi.h>
   #include <fcntl.h>
   #include <io.h>
   #include <sddl.h>
@@ -911,12 +912,58 @@ namespace http {
         BOOST_LOG(error) << "Couldn't open ["sv << file << "] for writing: "sv << open_error;
         return false;
       }
+      BY_HANDLE_FILE_INFORMATION target_info {};
+      if (!GetFileInformationByHandle(write_check, &target_info)) {
+        const DWORD info_error = GetLastError();
+        CloseHandle(write_check);
+        BOOST_LOG(error) << "Couldn't identify ["sv << file << "]: "sv << info_error;
+        return false;
+      }
       CloseHandle(write_check);
+
+      auto query_file_info = [](const std::filesystem::path &path, BY_HANDLE_FILE_INFORMATION &info) {
+        HANDLE handle = CreateFileW(
+          path.c_str(),
+          FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          nullptr,
+          OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+        );
+        if (handle == INVALID_HANDLE_VALUE) {
+          return false;
+        }
+        const bool ok = GetFileInformationByHandle(handle, &info);
+        CloseHandle(handle);
+        return ok;
+      };
+      auto matches_target_identity = [&](const std::filesystem::path &path) {
+        BY_HANDLE_FILE_INFORMATION info {};
+        return query_file_info(path, info) &&
+               info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
+               info.nFileIndexHigh == target_info.nFileIndexHigh &&
+               info.nFileIndexLow == target_info.nFileIndexLow;
+      };
+      auto is_unchanged_target = [&](const std::filesystem::path &path) {
+        BY_HANDLE_FILE_INFORMATION info {};
+        return query_file_info(path, info) &&
+               info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
+               info.nFileIndexHigh == target_info.nFileIndexHigh &&
+               info.nFileIndexLow == target_info.nFileIndexLow &&
+               info.nFileSizeHigh == target_info.nFileSizeHigh &&
+               info.nFileSizeLow == target_info.nFileSizeLow &&
+               CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
+      };
 
       const std::filesystem::path backup_path {make_temp_file_path(file)};
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        if (!DeleteFileW(backup_path.c_str())) {
-          BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        if (is_unchanged_target(backup_path)) {
+          if (!DeleteFileW(backup_path.c_str())) {
+            BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+          }
+        } else if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
         }
         return true;
       }
@@ -926,88 +973,83 @@ namespace http {
       const bool backup_present = GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES;
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
       if (!original_present && backup_present) {
-        if (!MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
-          BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        if (matches_target_identity(backup_path)) {
+          if (!MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+          }
+        } else {
+          BOOST_LOG(warning) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "]"sv;
         }
       } else if (original_present && backup_present) {
-        if (!DeleteFileW(backup_path.c_str())) {
-          BOOST_LOG(warning) << "Couldn't remove failed replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        if (matches_target_identity(backup_path) && is_unchanged_target(target_path)) {
+          if (!DeleteFileW(backup_path.c_str())) {
+            BOOST_LOG(warning) << "Couldn't remove failed replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+          }
+        } else {
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because target or backup changed"sv;
         }
       }
       return false;
     }
-    const HANDLE placeholder = CreateFileW(
-      target_path.c_str(),
-      GENERIC_WRITE,
+    const std::filesystem::path probe_path {make_temp_file_path(file)};
+    HANDLE probe = CreateFileW(
+      probe_path.c_str(),
+      GENERIC_READ | GENERIC_WRITE,
       0,
       nullptr,
       CREATE_NEW,
       FILE_ATTRIBUTE_NORMAL,
       nullptr
     );
-    if (placeholder == INVALID_HANDLE_VALUE) {
-      const DWORD placeholder_error = GetLastError();
-      BOOST_LOG(error) << "Couldn't create ["sv << file << "]: "sv << placeholder_error;
+    if (probe == INVALID_HANDLE_VALUE) {
+      const DWORD probe_error = GetLastError();
+      BOOST_LOG(error) << "Couldn't create ["sv << probe_path.string() << "]: "sv << probe_error;
       return false;
     }
-    BY_HANDLE_FILE_INFORMATION placeholder_info {};
-    if (!GetFileInformationByHandle(placeholder, &placeholder_info)) {
-      const DWORD info_error = GetLastError();
-      CloseHandle(placeholder);
-      BOOST_LOG(error) << "Couldn't identify ["sv << file << "]: "sv << info_error;
+    CloseHandle(probe);
+
+    PSECURITY_DESCRIPTOR probe_sd = nullptr;
+    PACL probe_dacl = nullptr;
+    const DWORD get_acl_result = GetNamedSecurityInfoW(
+      probe_path.c_str(),
+      SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION,
+      nullptr,
+      nullptr,
+      &probe_dacl,
+      nullptr,
+      &probe_sd
+    );
+    if (get_acl_result != ERROR_SUCCESS || !probe_dacl) {
+      BOOST_LOG(error) << "Couldn't read inherited policy for ["sv << file << "]: "sv << get_acl_result;
+      if (probe_sd) {
+        LocalFree(probe_sd);
+      }
+      DeleteFileW(probe_path.c_str());
       return false;
     }
-    CloseHandle(placeholder);
-
-    auto is_unchanged_placeholder = [&](const std::filesystem::path &path) {
-      HANDLE check = CreateFileW(
-        path.c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-      );
-      if (check == INVALID_HANDLE_VALUE) {
-        return false;
-      }
-      BY_HANDLE_FILE_INFORMATION info {};
-      const bool matches = GetFileInformationByHandle(check, &info) &&
-                           info.dwVolumeSerialNumber == placeholder_info.dwVolumeSerialNumber &&
-                           info.nFileIndexHigh == placeholder_info.nFileIndexHigh &&
-                           info.nFileIndexLow == placeholder_info.nFileIndexLow &&
-                           info.nFileSizeHigh == placeholder_info.nFileSizeHigh &&
-                           info.nFileSizeLow == placeholder_info.nFileSizeLow &&
-                           CompareFileTime(&info.ftLastWriteTime, &placeholder_info.ftLastWriteTime) == 0;
-      CloseHandle(check);
-      return matches;
-    };
-
-    const std::filesystem::path backup_path {make_temp_file_path(file)};
-    if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-      if (is_unchanged_placeholder(backup_path)) {
-        if (!DeleteFileW(backup_path.c_str())) {
-          BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-        }
-      } else {
-        BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
-      }
-      return true;
+    const DWORD set_acl_result = SetNamedSecurityInfoW(
+      const_cast<LPWSTR>(temp_path.c_str()),
+      SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION,
+      nullptr,
+      nullptr,
+      probe_dacl,
+      nullptr
+    );
+    LocalFree(probe_sd);
+    DeleteFileW(probe_path.c_str());
+    if (set_acl_result != ERROR_SUCCESS) {
+      BOOST_LOG(error) << "Couldn't apply inherited policy to ["sv << file << "]: "sv << set_acl_result;
+      return false;
     }
 
-    const DWORD replace_error = GetLastError();
-    BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
-    if (is_unchanged_placeholder(backup_path)) {
-      if (!DeleteFileW(backup_path.c_str())) {
-        BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-      }
-    } else if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-      BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
+    if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+      const DWORD move_error = GetLastError();
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << move_error;
+      return false;
     }
-    // Leave target_path untouched: it may be the placeholder modified in place or
-    // another writer's file after a race.
-    return false;
+    return true;
 #else
     std::string publish_path = file;
     bool target_is_symlink = false;
@@ -1324,30 +1366,11 @@ namespace http {
         return false;
       }
 
-      // Residual fallback for filesystems that do not support hard links: check
-      // absence immediately before rename; a racing creator can still be replaced.
-      struct stat existing_stat {};
-      if (::lstat(publish_path.c_str(), &existing_stat) == 0) {
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination appeared before publication"sv;
-        return false;
-      }
-      if (errno != ENOENT) {
-        const int err = errno;
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      std::error_code ec;
-      std::filesystem::rename(work_temp_file, publish_path, ec);
-      if (ec) {
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
-        return false;
-      }
-      cleanup_staging_inode(work_temp_file, staged_stat);
-      if (have_original_temp_stat) {
-        cleanup_staging_inode(temp_file, original_temp_stat);
-      }
-      cleanup_work_temp.disable();
-      return true;
+      // Fail closed for absent destinations when neither exclusive rename nor hard
+      // link publication is available: an ordinary rename could overwrite a
+      // concurrent creator after an absence check.
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: exclusive publication is unsupported (exclusive rename and hard link unavailable)"sv;
+      return false;
     }
 #endif
   }
