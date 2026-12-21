@@ -52,6 +52,27 @@ namespace {
     }
   }
 
+  struct current_path_restore_t {
+    explicit current_path_restore_t(const std::filesystem::path &previous):
+        previous {previous} {
+    }
+
+    void restore() {
+      if (!restored) {
+        std::error_code ec;
+        std::filesystem::current_path(previous, ec);
+        restored = true;
+      }
+    }
+
+    ~current_path_restore_t() {
+      restore();
+    }
+
+    std::filesystem::path previous;
+    bool restored {};
+  };
+
 #if defined(_WIN32)
   std::wstring read_dacl_sddl(const std::wstring &path) {
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -693,6 +714,55 @@ TEST(CoverFileReplaceTest, PosixSymlinkFollowLimitIsForty) {
   EXPECT_EQ(read_contents((dir / "rejected.png").string()), "old");
 
   std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, PosixRelativeSymlinkTargetResolvesFromCwd) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto subdir = dir / "subdir";
+  std::filesystem::create_directories(subdir);
+  const auto target = dir / "cover.png";
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink("../cover.png", subdir / "cover-link.png", ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+
+  const auto previous_cwd = std::filesystem::current_path(ec);
+  ASSERT_FALSE(ec);
+  current_path_restore_t restore_cwd {previous_cwd};
+  std::filesystem::current_path(subdir, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not change working directory: " << ec.message();
+  }
+
+  const std::string link_name = "cover-link.png";
+  const std::string temp = http::make_temp_file_path(link_name);
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  ASSERT_TRUE(http::replace_file(temp, link_name));
+  restore_cwd.restore();
+  EXPECT_TRUE(std::filesystem::is_symlink(subdir / link_name));
+  EXPECT_EQ(read_contents(target.string()), "new");
+  EXPECT_EQ(read_contents((subdir / link_name).string()), "new");
+  EXPECT_FALSE(std::filesystem::exists(subdir / "cover.png"));
+
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "POSIX-only symlink cover check";

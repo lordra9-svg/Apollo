@@ -392,6 +392,17 @@ namespace {
     std::deque<std::filesystem::path> pending;
     if (input.is_absolute()) {
       current = input.root_path();
+    } else {
+      std::size_t buffer_size = 4096;
+      std::vector<char> cwd_buffer(buffer_size);
+      while (::getcwd(cwd_buffer.data(), cwd_buffer.size()) == nullptr) {
+        if (errno != ERANGE || buffer_size >= (1u << 20)) {
+          return false;
+        }
+        buffer_size *= 2;
+        cwd_buffer.resize(buffer_size);
+      }
+      current = cwd_buffer.data();
     }
     for (const auto &part : input) {
       if (part.empty() || part == input.root_path() || part == ".") {
