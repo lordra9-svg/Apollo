@@ -1067,6 +1067,14 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
   EXPECT_NE(target_sddl.find(L";;;WD)"), std::wstring::npos);
   EXPECT_EQ(target_sddl.rfind(L"D:P", 0), std::wstring::npos);
 
+  // Removing the parent's inheritable read grant must propagate to the published
+  // cover now that its DACL is unprotected. SetNamedSecurityInfoW on a directory
+  // propagates inheritable ACE changes to existing unprotected children.
+  ASSERT_TRUE(apply_protected_dacl(dir_wide, L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)"));
+  const std::wstring target_sddl_after = read_dacl_sddl(std::filesystem::path(target).wstring());
+  ASSERT_FALSE(target_sddl_after.empty());
+  EXPECT_EQ(target_sddl_after.find(L";;;WD)"), std::wstring::npos);
+
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 #else
