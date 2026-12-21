@@ -995,3 +995,58 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
   GTEST_SKIP() << "Windows-only staging DACL check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, WindowsFailedPlaceholderReplacementLeavesWriterFile) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  const std::wstring temp_wide = std::filesystem::path(temp).wstring();
+  HANDLE locked = CreateFileW(
+    temp_wide.c_str(),
+    GENERIC_READ,
+    0,
+    nullptr,
+    OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL,
+    nullptr
+  );
+  ASSERT_NE(locked, INVALID_HANDLE_VALUE);
+
+  EXPECT_FALSE(http::replace_file(temp, target));
+
+  const std::wstring target_wide = std::filesystem::path(target).wstring();
+  HANDLE writer = CreateFileW(
+    target_wide.c_str(),
+    GENERIC_WRITE,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    nullptr,
+    OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL,
+    nullptr
+  );
+  ASSERT_NE(writer, INVALID_HANDLE_VALUE);
+  const char writer_data[] = "writer";
+  DWORD written = 0;
+  ASSERT_TRUE(WriteFile(writer, writer_data, sizeof(writer_data) - 1, &written, nullptr));
+  ASSERT_EQ(written, sizeof(writer_data) - 1);
+  CloseHandle(writer);
+
+  EXPECT_EQ(read_contents(target), "writer");
+
+  CloseHandle(locked);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only placeholder failure check";
+#endif
+}

@@ -959,7 +959,7 @@ namespace http {
     }
     CloseHandle(placeholder);
 
-    auto matches_placeholder = [&](const std::filesystem::path &path) {
+    auto is_unchanged_placeholder = [&](const std::filesystem::path &path) {
       HANDLE check = CreateFileW(
         path.c_str(),
         FILE_READ_ATTRIBUTES,
@@ -976,29 +976,37 @@ namespace http {
       const bool matches = GetFileInformationByHandle(check, &info) &&
                            info.dwVolumeSerialNumber == placeholder_info.dwVolumeSerialNumber &&
                            info.nFileIndexHigh == placeholder_info.nFileIndexHigh &&
-                           info.nFileIndexLow == placeholder_info.nFileIndexLow;
+                           info.nFileIndexLow == placeholder_info.nFileIndexLow &&
+                           info.nFileSizeHigh == placeholder_info.nFileSizeHigh &&
+                           info.nFileSizeLow == placeholder_info.nFileSizeLow &&
+                           CompareFileTime(&info.ftLastWriteTime, &placeholder_info.ftLastWriteTime) == 0;
       CloseHandle(check);
       return matches;
     };
 
     const std::filesystem::path backup_path {make_temp_file_path(file)};
     if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-      if (matches_placeholder(backup_path)) {
+      if (is_unchanged_placeholder(backup_path)) {
         if (!DeleteFileW(backup_path.c_str())) {
           BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
         }
+      } else {
+        BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
       }
       return true;
     }
 
     const DWORD replace_error = GetLastError();
     BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
-    if (matches_placeholder(backup_path) && !DeleteFileW(backup_path.c_str())) {
-      BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+    if (is_unchanged_placeholder(backup_path)) {
+      if (!DeleteFileW(backup_path.c_str())) {
+        BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+      }
+    } else if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
     }
-    if (matches_placeholder(target_path) && !DeleteFileW(target_path.c_str())) {
-      BOOST_LOG(warning) << "Couldn't remove placeholder ["sv << file << "]: "sv << GetLastError();
-    }
+    // Leave target_path untouched: it may be the placeholder modified in place or
+    // another writer's file after a race.
     return false;
 #else
     std::string publish_path = file;
