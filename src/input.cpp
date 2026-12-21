@@ -2646,6 +2646,7 @@ namespace input {
       };
       auto action = key_press_action_e::FRESH_DOWN;
       std::uint64_t superseded_epoch = 0;
+      bool same_session_alias = false;
 
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
@@ -2703,6 +2704,13 @@ namespace input {
         } else if (state_active) {
           erase_local_backend_pending();
           ++state_it->second.active_count;
+          same_session_alias = std::any_of(
+            input->held_keys.begin(),
+            input->held_keys.end(),
+            [backend_kpid](const auto &entry) {
+              return entry.second.backend_kpid == backend_kpid;
+            }
+          );
           action = key_press_action_e::SHARED_ACTIVE;
         } else if (state_pending) {
           // Only pending-release cleanup owners exist. Invalidate all of their
@@ -2729,8 +2737,12 @@ namespace input {
       if (action == key_press_action_e::SHARED_ACTIVE) {
         // Another session already holds this backend key; share ownership without
         // resending keydown or taking repeat ownership from the existing holder.
+        // A new same-session alias does hand repeat ownership to the new alias.
         input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid};
         input->held_key_synthetic_modifiers[client_kpid] = synthetic_modifiers;
+        if (same_session_alias) {
+          schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
+        }
         update_shortcutFlags(&input->shortcutFlags, host_key, false);
         return;
       }

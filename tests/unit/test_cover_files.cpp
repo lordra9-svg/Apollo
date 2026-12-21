@@ -968,7 +968,7 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
   const std::string temp = http::make_temp_file_path(target);
   const std::wstring dir_wide = dir.wstring();
 
-  if (!apply_protected_dacl(dir_wide, L"D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICI;FR;;;WD)")) {
+  if (!apply_protected_dacl(dir_wide, L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)")) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     GTEST_SKIP() << "Could not install permissive directory DACL";
@@ -983,6 +983,11 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
   ASSERT_FALSE(staging_sddl.empty());
   EXPECT_EQ(staging_sddl.rfind(L"D:P", 0), 0u);
   EXPECT_EQ(staging_sddl.find(L";;;WD)"), std::wstring::npos);
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  const std::wstring target_sddl = read_dacl_sddl(std::filesystem::path(target).wstring());
+  ASSERT_FALSE(target_sddl.empty());
+  EXPECT_NE(target_sddl.find(L";;;WD)"), std::wstring::npos);
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

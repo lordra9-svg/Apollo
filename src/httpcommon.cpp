@@ -932,11 +932,35 @@ namespace http {
       }
       return false;
     }
-    if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
-      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << GetLastError();
+    const HANDLE placeholder = CreateFileW(
+      target_path.c_str(),
+      GENERIC_WRITE,
+      0,
+      nullptr,
+      CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr
+    );
+    if (placeholder == INVALID_HANDLE_VALUE) {
+      const DWORD placeholder_error = GetLastError();
+      BOOST_LOG(error) << "Couldn't create ["sv << file << "]: "sv << placeholder_error;
       return false;
     }
-    return true;
+    CloseHandle(placeholder);
+
+    const std::filesystem::path backup_path {make_temp_file_path(file)};
+    if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
+      if (!DeleteFileW(backup_path.c_str())) {
+        BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+      }
+      return true;
+    }
+
+    const DWORD replace_error = GetLastError();
+    BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
+    DeleteFileW(backup_path.c_str());
+    DeleteFileW(target_path.c_str());
+    return false;
 #else
     std::string publish_path = file;
     bool target_is_symlink = false;
@@ -1104,28 +1128,24 @@ namespace http {
         if (!path_matches_fd(work_temp_file, target_fd)) {
           bool restored = false;
           if (path_matches_stat(publish_path, staged_stat)) {
-            int restore_error = 0;
-            if (exchange_paths(work_temp_file, publish_path, restore_error) == 1) {
-              restored = true;
-              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
-            } else {
-              struct stat displaced_stat {};
-              const bool displaced_valid =
-                ::lstat(work_temp_file.c_str(), &displaced_stat) == 0 &&
-                path_matches_stat(work_temp_file, displaced_stat) &&
-                path_matches_stat(publish_path, staged_stat);
-              if (displaced_valid) {
-                std::error_code fallback_error;
-                std::filesystem::rename(work_temp_file, publish_path, fallback_error);
-                if (!fallback_error) {
+            struct stat displaced_stat {};
+            const bool displaced_valid =
+              ::lstat(work_temp_file.c_str(), &displaced_stat) == 0 &&
+              !path_matches_stat(work_temp_file, staged_stat);
+            if (displaced_valid) {
+              int restore_error = 0;
+              if (exchange_paths(work_temp_file, publish_path, restore_error) == 1) {
+                if (path_matches_stat(work_temp_file, staged_stat) && path_matches_stat(publish_path, displaced_stat)) {
                   restored = true;
-                  BOOST_LOG(warning) << "Couldn't replace ["sv << file << "]: destination changed before publication; replaced file restored via fallback rename"sv;
+                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
                 } else {
-                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; fallback restore failed: "sv << fallback_error.message();
+                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back verification failed; live path may contain unexpected content"sv;
                 }
               } else {
-                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; fallback restore unavailable"sv;
+                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; live path may still contain staged content and displaced file is retained"sv;
               }
+            } else {
+              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back skipped because displaced staging identity changed"sv;
             }
           } else {
             BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication; rollback skipped"sv;
@@ -1321,7 +1341,7 @@ namespace http {
       return false;
     }
 
-    download_write_ctx_t write_ctx { fp, 0, false, false };
+    download_write_ctx_t write_ctx {fp, 0, false, false};
 
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, ssl_version);  // NOSONAR
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());

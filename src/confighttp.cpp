@@ -7,15 +7,15 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <thread>
-#include <numeric>
-#include <algorithm>
 
 // lib includes
 #include <boost/algorithm/string.hpp>
