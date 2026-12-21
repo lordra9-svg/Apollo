@@ -1082,6 +1082,44 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, WindowsSymlinkCreatesMissingReferentAndPreservesLink) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const auto link_path = dir / "cover-link.png";
+  const auto referent_path = dir / "referent.png";
+
+  std::error_code ec;
+  std::filesystem::create_symlink(std::filesystem::path("referent.png"), link_path, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create Windows symlink: " << ec.message();
+  }
+
+  const std::string target = link_path.string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  EXPECT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(link_path, ec)));
+  ASSERT_FALSE(ec);
+  EXPECT_EQ(std::filesystem::read_symlink(link_path, ec), std::filesystem::path("referent.png"));
+  ASSERT_FALSE(ec);
+  EXPECT_TRUE(std::filesystem::exists(referent_path));
+  EXPECT_EQ(read_contents(referent_path.string()), "new");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only cover symlink check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsFailedNewReplacementLeavesNoPlaceholder) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

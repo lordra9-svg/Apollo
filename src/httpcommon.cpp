@@ -110,6 +110,70 @@ namespace {
     return written;
   }
 
+#ifdef _WIN32
+  bool normalize_windows_full_path(const std::filesystem::path &input, std::filesystem::path &normalized) {
+    std::wstring text = input.native();
+    if (text.rfind(L"\\??\\UNC\\", 0) == 0) {
+      text = L"\\\\" + text.substr(8);
+    } else if (text.rfind(L"\\??\\", 0) == 0) {
+      text = text.substr(4);
+    }
+    const DWORD needed = GetFullPathNameW(text.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) {
+      return false;
+    }
+    std::wstring buffer(needed, L'\0');
+    const DWORD written = GetFullPathNameW(text.c_str(), static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+    if (written == 0 || written >= buffer.size()) {
+      return false;
+    }
+    buffer.resize(written);
+    normalized = std::filesystem::path(buffer);
+    return true;
+  }
+
+  bool resolve_windows_symlink_path(const std::string &link, std::string &resolved) {
+    constexpr int max_symlink_hops = 40;
+    std::filesystem::path candidate;
+    if (!normalize_windows_full_path(std::filesystem::path {link}, candidate)) {
+      errno = EIO;
+      return false;
+    }
+    for (int followed = 0; followed <= max_symlink_hops; ++followed) {
+      std::error_code ec;
+      const auto status = std::filesystem::symlink_status(candidate, ec);
+      if (ec == std::errc::no_such_file_or_directory || status.type() == std::filesystem::file_type::not_found) {
+        resolved = candidate.string();
+        return true;
+      }
+      if (ec) {
+        errno = EIO;
+        return false;
+      }
+      if (!std::filesystem::is_symlink(status)) {
+        resolved = candidate.string();
+        return true;
+      }
+      if (followed == max_symlink_hops) {
+        errno = ELOOP;
+        return false;
+      }
+      const auto target = std::filesystem::read_symlink(candidate, ec);
+      if (ec) {
+        errno = EIO;
+        return false;
+      }
+      const std::filesystem::path next = target.is_absolute() ? target : candidate.parent_path() / target;
+      if (!normalize_windows_full_path(next, candidate)) {
+        errno = EIO;
+        return false;
+      }
+    }
+    errno = ELOOP;
+    return false;
+  }
+#endif
+
 #ifndef _WIN32
   #if defined(__linux__)
   bool read_linux_acl(int target_fd, const std::string &file, std::vector<char> &acl, bool &present) {
@@ -895,8 +959,20 @@ namespace http {
       *retained_temp_path = false;
     }
 #ifdef _WIN32
+    std::string publish_file = file;
+    {
+      std::error_code link_ec;
+      const auto link_status = std::filesystem::symlink_status(std::filesystem::path {file}, link_ec);
+      if (!link_ec && std::filesystem::is_symlink(link_status)) {
+        if (!resolve_windows_symlink_path(file, publish_file)) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't resolve cover symlink ["sv << file << "]: "sv << std::strerror(err);
+          return false;
+        }
+      }
+    }
     const std::filesystem::path temp_path {temp_file};
-    const std::filesystem::path target_path {file};
+    const std::filesystem::path target_path {publish_file};
     if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
       const HANDLE write_check = CreateFileW(
         target_path.c_str(),
