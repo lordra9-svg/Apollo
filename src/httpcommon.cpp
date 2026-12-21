@@ -39,6 +39,7 @@
   #include <sys/stat.h>
   #include <unistd.h>
   #if defined(__linux__)
+    #include <sys/syscall.h>
     #include <sys/xattr.h>
   #elif defined(__APPLE__)
     #include <sys/acl.h>
@@ -287,6 +288,67 @@ namespace {
       return true;
     }
   #endif
+
+  bool rename_flag_unsupported(int err) {
+    return err == ENOSYS || err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP;
+  }
+
+  // Returns 1 on success, 0 when atomic exchange is unsupported, -1 on error.
+  int exchange_paths(const std::string &a, const std::string &b, int &error_out) {
+    error_out = 0;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned int RENAME_EXCHANGE_FLAG = 0x2;
+    if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE_FLAG) == 0) {
+      return 1;
+    }
+    error_out = errno;
+    return rename_flag_unsupported(error_out) ? 0 : -1;
+#elif defined(__APPLE__)
+    constexpr unsigned int RENAME_SWAP_FLAG = 0x2;
+    if (::renamex_np(a.c_str(), b.c_str(), RENAME_SWAP_FLAG) == 0) {
+      return 1;
+    }
+    error_out = errno;
+    return rename_flag_unsupported(error_out) ? 0 : -1;
+#else
+    (void) a;
+    (void) b;
+    return 0;
+#endif
+  }
+
+  // Returns 1 on success, 0 when exclusive rename is unsupported, -1 on error.
+  int rename_exclusive_path(const std::string &from, const std::string &to, int &error_out) {
+    error_out = 0;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned int RENAME_NOREPLACE_FLAG = 0x1;
+    if (::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE_FLAG) == 0) {
+      return 1;
+    }
+    error_out = errno;
+    return rename_flag_unsupported(error_out) ? 0 : -1;
+#elif defined(__APPLE__)
+    constexpr unsigned int RENAME_EXCL_FLAG = 0x4;
+    if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL_FLAG) == 0) {
+      return 1;
+    }
+    error_out = errno;
+    return rename_flag_unsupported(error_out) ? 0 : -1;
+#else
+    (void) from;
+    (void) to;
+    return 0;
+#endif
+  }
+
+  bool path_matches_fd(const std::string &path, int fd) {
+    struct stat path_stat {};
+    struct stat fd_stat {};
+    if (::lstat(path.c_str(), &path_stat) != 0 || ::fstat(fd, &fd_stat) != 0) {
+      return false;
+    }
+    return path_stat.st_dev == fd_stat.st_dev && path_stat.st_ino == fd_stat.st_ino;
+  }
 #endif
 }  // namespace
 
@@ -698,12 +760,55 @@ namespace http {
         BOOST_LOG(error) << "Couldn't synchronize metadata for ["sv << file << "]: destination policy changed during replacement"sv;
       }
       ::close(temp_fd);
-      ::close(target_fd);
       if (!synced) {
+        ::close(target_fd);
         return false;
       }
-      // A policy change racing after this final sample and before rename cannot be
-      // observed through the pinned old inode; this residual micro-race remains.
+
+      int publish_error = 0;
+      const int published = exchange_paths(temp_file, file, publish_error);
+      if (published == 1) {
+        if (!path_matches_fd(temp_file, target_fd)) {
+          int restore_error = 0;
+          const int restored = exchange_paths(temp_file, file, restore_error);
+          if (restored == 1) {
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
+          } else {
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed and swap-back failed: "sv << std::strerror(restore_error);
+          }
+          ::close(target_fd);
+          return false;
+        }
+        cleanup_staging_file(temp_file);
+        ::close(target_fd);
+        return true;
+      }
+      if (published < 0) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: atomic exchange failed: "sv << std::strerror(publish_error);
+        ::close(target_fd);
+        return false;
+      }
+
+      // Fallback for platforms/filesystems without atomic exchange. Verify the
+      // destination entry still matches the pinned target immediately before rename.
+      if (!path_matches_fd(file, target_fd)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
+        ::close(target_fd);
+        return false;
+      }
+      // Residual micro-race after this check when no atomic exchange is available.
+      std::error_code ec;
+      std::filesystem::rename(temp_file, file, ec);
+      if (ec) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
+        ::close(target_fd);
+        return false;
+      }
+#if defined(__APPLE__)
+      cleanup_staging_file(temp_file);
+#endif
+      ::close(target_fd);
+      return true;
     } else if (errno != ENOENT) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
@@ -761,18 +866,44 @@ namespace http {
       if (!new_ok) {
         return false;
       }
-    }
 
-    std::error_code ec;
-    std::filesystem::rename(temp_file, file, ec);
-    if (ec) {
-      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
-      return false;
-    }
+      int publish_error = 0;
+      const int renamed = rename_exclusive_path(temp_file, file, publish_error);
+      if (renamed == 1) {
 #if defined(__APPLE__)
-    cleanup_staging_file(temp_file);
+        cleanup_staging_file(temp_file);
 #endif
-    return true;
+        return true;
+      }
+      if (renamed < 0) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: exclusive rename failed: "sv << std::strerror(publish_error);
+        return false;
+      }
+
+      // Fallback for platforms/filesystems without exclusive rename. Never replace
+      // a destination that appeared after authorization.
+      struct stat existing_stat {};
+      if (::lstat(file.c_str(), &existing_stat) == 0) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination appeared before publication"sv;
+        return false;
+      }
+      if (errno != ENOENT) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      // Residual micro-race after this absence check without atomic exclusive rename.
+      std::error_code ec;
+      std::filesystem::rename(temp_file, file, ec);
+      if (ec) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
+        return false;
+      }
+#if defined(__APPLE__)
+      cleanup_staging_file(temp_file);
+#endif
+      return true;
+    }
 #endif
   }
 

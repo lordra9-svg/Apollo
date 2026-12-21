@@ -2408,19 +2408,34 @@ namespace input {
     }
   }
 
-  bool send_key_and_modifiers(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers) {
+  // Requires key_press_mutex to be held.
+  bool modifier_held_locked(uint16_t modcode, uint8_t flags) {
+    const auto backend_key = platf::keyboard_key_identity(modcode, flags);
+    if (!backend_key) {
+      return false;
+    }
+    const auto backend_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(modcode, flags));
+    auto it = key_press.find(backend_kpid);
+    return it != key_press.end() &&
+           (it->second.active_count > 0 || it->second.pending_release_count > 0);
+  }
+
+  // Requires key_press_mutex to be held.
+  bool send_key_and_modifiers_locked(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers) {
     bool sent_shift = false;
     bool sent_ctrl = false;
     bool sent_alt = false;
     if (!release) {
-      // Press any synthetic modifiers required for this key
-      if (synthetic_modifiers & MODIFIER_SHIFT) {
+      // Press synthetic modifiers only when no session already owns that backend
+      // modifier identity, so the matching temporary release cannot clear another
+      // session's shared hold (including generic vs left/right normalization).
+      if ((synthetic_modifiers & MODIFIER_SHIFT) && !modifier_held_locked(VKEY_SHIFT, flags)) {
         sent_shift = platf_input.get() && platf::keyboard_update(platf_input, VKEY_SHIFT, false, flags);
       }
-      if (synthetic_modifiers & MODIFIER_CTRL) {
+      if ((synthetic_modifiers & MODIFIER_CTRL) && !modifier_held_locked(VKEY_CONTROL, flags)) {
         sent_ctrl = platf_input.get() && platf::keyboard_update(platf_input, VKEY_CONTROL, false, flags);
       }
-      if (synthetic_modifiers & MODIFIER_ALT) {
+      if ((synthetic_modifiers & MODIFIER_ALT) && !modifier_held_locked(VKEY_MENU, flags)) {
         sent_alt = platf_input.get() && platf::keyboard_update(platf_input, VKEY_MENU, false, flags);
       }
     }
@@ -2440,6 +2455,11 @@ namespace input {
       }
     }
     return delivered;
+  }
+
+  bool send_key_and_modifiers(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers) {
+    std::lock_guard<std::mutex> lg(key_press_mutex);
+    return send_key_and_modifiers_locked(host_key, release, flags, synthetic_modifiers);
   }
 
   void repeat_key(std::shared_ptr<input_t> owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid) {
@@ -2466,7 +2486,7 @@ namespace input {
     const bool release_pending = has_queued_key_release_locked(*owner, backend_kpid);
     if (!owner->reconcile_pending && !release_pending) {
       const auto synthetic_modifiers = key_press_repeat_synthetic_modifiers;
-      send_key_and_modifiers(
+      send_key_and_modifiers_locked(
         vk_from_kpid(host_kpid),
         false,
         flags_from_kpid(host_kpid),
