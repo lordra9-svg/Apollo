@@ -1097,17 +1097,25 @@ namespace input {
   void process_release_retry(std::shared_ptr<input_t> input) {
     bool platform_gone = false;
     bool teardown = false;
+    bool teardown_cleanup_done = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->release_retry_scheduled = false;
       platform_gone = !platf_input.get();
       teardown = input->teardown;
+      teardown_cleanup_done = input->teardown_cleanup_done;
     }
     if (platform_gone) {
       discard_pending_releases(*input);
       return;
     }
     if (teardown) {
+      if (!teardown_cleanup_done) {
+        // Cleanup may not have collected held keys into pending releases yet.
+        // Keep existing cleanup retries alive without consuming the teardown cutoff.
+        retry_pending_releases(input, true);
+        return;
+      }
       bool unattempted = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -2171,7 +2179,6 @@ namespace input {
       FRESH_DOWN,
     };
     auto action = mouse_press_action_e::FRESH_DOWN;
-    std::uint64_t superseded_epoch = 0;
 
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
@@ -2187,12 +2194,8 @@ namespace input {
         const bool same_known_desktop =
           saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
         if (!same_known_desktop) {
-          // Known different or unknown desktop identity must issue a fresh button-down.
-          state.release_epoch = ++mouse_release_epoch_counter;
-          state.pending_release_count = 0;
-          superseded_epoch = state.release_epoch;
-          input->pending_button_releases[button] = false;
-          input->pending_button_release_desktops[button] = 0;
+          // Keep the previous pending cleanup intact until the replacement down
+          // succeeds so a rejected press does not lose the release obligation.
           action = mouse_press_action_e::RESUMED_AFTER_PENDING;
         } else {
           // Reclaiming this session's own pending release keeps the backend button down.
@@ -2208,12 +2211,7 @@ namespace input {
         ++state.active_count;
         action = mouse_press_action_e::SHARED_ACTIVE;
       } else if (state_pending) {
-        // Only pending-release cleanup owners exist. Invalidate their retries and
-        // take ownership with a fresh host button-down.
-        state.release_epoch = ++mouse_release_epoch_counter;
-        state.pending_release_count = 0;
-        superseded_epoch = state.release_epoch;
-        input->pending_button_releases[button] = false;
+        // Keep pending-release cleanup intact until the replacement down succeeds.
         action = mouse_press_action_e::RESUMED_AFTER_PENDING;
       } else {
         input->pending_button_releases[button] = false;
@@ -2237,9 +2235,18 @@ namespace input {
       if (left_delay_pending) {
         const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false);
         if (!down_ok) {
-          // Do not synthesize an up after a failed fresh down when the superseded
-          // pending release belonged to a different or unknown desktop.
+          // Rejected replacement down: leave the previous pending cleanup intact.
           return;
+        }
+        {
+          std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+          auto &state = mouse_press[BUTTON_RIGHT];
+          // Replacement down was delivered: retire the previous pending cleanup.
+          state.release_epoch = ++mouse_release_epoch_counter;
+          state.pending_release_count = 0;
+          input->pending_button_releases[BUTTON_RIGHT] = false;
+          input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
+          input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
         }
         const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
         if (!up_ok) {
@@ -2248,10 +2255,6 @@ namespace input {
             std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
             auto &state = mouse_press[BUTTON_RIGHT];
             if (state.active_count == 0) {
-              if (action != mouse_press_action_e::RESUMED_AFTER_PENDING ||
-                  state.release_epoch != superseded_epoch) {
-                state.release_epoch = ++mouse_release_epoch_counter;
-              }
               state.pending_release_count = 1;
               input->pending_button_releases[BUTTON_RIGHT] = true;
               input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
@@ -2272,21 +2275,19 @@ namespace input {
 
     const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, button, false);
     if (!down_ok) {
-      // Do not synthesize an up after a failed fresh down when the superseded
-      // pending release belonged to a different or unknown desktop.
+      // Rejected replacement down: leave the previous pending cleanup intact.
       return;
     }
 
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
       auto &state = mouse_press[button];
-      if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
-        state.release_epoch = superseded_epoch;
-      } else {
-        state.release_epoch = ++mouse_release_epoch_counter;
-      }
+      state.release_epoch = ++mouse_release_epoch_counter;
       state.active_count = 1;
       state.pending_release_count = 0;
+      input->pending_button_releases[button] = false;
+      input->pending_button_release_desktops[button] = 0;
+      input->pending_button_release_epochs[button] = state.release_epoch;
       input->held_buttons[button] = true;
     }
   }
@@ -2714,10 +2715,8 @@ namespace input {
           const bool same_known_desktop =
             saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
           if (!same_known_desktop) {
-            // Known different or unknown desktop identity must issue a fresh keydown.
-            state_it->second.release_epoch = ++key_release_epoch_counter;
-            state_it->second.pending_release_count = 0;
-            erase_local_backend_pending();
+            // Keep the previous pending cleanup intact until the replacement
+            // keydown succeeds so a rejected press does not lose the release.
             action = key_press_action_e::RESUMED_AFTER_PENDING;
           } else {
             // Reclaiming this session's own pending release: the backend key is still down,
@@ -2740,11 +2739,7 @@ namespace input {
           );
           action = key_press_action_e::SHARED_ACTIVE;
         } else if (state_pending) {
-          // Only pending-release cleanup owners exist. Invalidate all of their
-          // retries and take fresh ownership with a new keydown.
-          state_it->second.release_epoch = ++key_release_epoch_counter;
-          state_it->second.pending_release_count = 0;
-          erase_local_backend_pending();
+          // Keep pending-release cleanup intact until the replacement keydown succeeds.
           action = key_press_action_e::RESUMED_AFTER_PENDING;
         } else {
           erase_local_backend_pending();
@@ -2774,23 +2769,27 @@ namespace input {
       }
 
       if (!send_key_and_modifiers(host_key, false, packet->flags, synthetic_modifiers)) {
-        // The fresh keydown was not delivered. The superseded pending release was
-        // tied to a different or unknown desktop, so conservatively discard it
-        // instead of synthesizing an up with an unset-identity pending record.
+        // Rejected replacement keydown: preserve the previous pending cleanup
+        // and do not record ownership for the rejected press.
+        if (action == key_press_action_e::RESUMED_AFTER_PENDING) {
+          schedule_release_retry(input);
+        }
         return;
       }
 
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
-        auto &state = key_press[backend_kpid];
-        if (action == key_press_action_e::RESUMED_AFTER_PENDING) {
-          state.active_count = 1;
-          state.pending_release_count = 0;
-        } else {
-          state.release_epoch = ++key_release_epoch_counter;
-          state.active_count = 1;
-          state.pending_release_count = 0;
+        for (auto it = input->pending_key_releases.begin(); it != input->pending_key_releases.end();) {
+          if (it->second.backend_kpid == backend_kpid) {
+            it = input->pending_key_releases.erase(it);
+          } else {
+            ++it;
+          }
         }
+        auto &state = key_press[backend_kpid];
+        state.release_epoch = ++key_release_epoch_counter;
+        state.active_count = 1;
+        state.pending_release_count = 0;
       }
 
       schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
