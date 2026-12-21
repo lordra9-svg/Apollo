@@ -33,6 +33,9 @@
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
+  #include <fcntl.h>
+  #include <io.h>
+  #include <sddl.h>
   #include <windows.h>
 #endif
 
@@ -45,6 +48,7 @@
     #include <sys/xattr.h>
   #elif defined(__APPLE__)
     #include <sys/acl.h>
+    #include <sys/param.h>
   #endif
 #endif
 
@@ -474,7 +478,16 @@ namespace {
       }
 
       if (S_ISLNK(st.st_mode)) {
-        if (++followed_symlinks > 40) {
+  #if defined(__APPLE__)
+    #if defined(MAXSYMLINKS)
+        constexpr int max_symlink_hops = MAXSYMLINKS;
+    #else
+        constexpr int max_symlink_hops = 32;
+    #endif
+  #else
+        constexpr int max_symlink_hops = 40;
+  #endif
+        if (++followed_symlinks > max_symlink_hops) {
           errno = ELOOP;
           return false;
         }
@@ -708,7 +721,46 @@ namespace http {
 
   std::FILE *open_staging_file(const std::string &path) {
 #ifdef _WIN32
-    return std::fopen(path.c_str(), "wb");
+    PSECURITY_DESCRIPTOR staging_sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;OW)(A;;FA;;;SY)",
+          SDDL_REVISION_1,
+          &staging_sd,
+          nullptr
+        )) {
+      return nullptr;
+    }
+    SECURITY_ATTRIBUTES sa {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = staging_sd;
+    sa.bInheritHandle = FALSE;
+    const std::filesystem::path wide_path {path};
+    HANDLE handle = CreateFileW(
+      wide_path.c_str(),
+      GENERIC_WRITE,
+      0,
+      &sa,
+      CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr
+    );
+    LocalFree(staging_sd);
+    if (handle == INVALID_HANDLE_VALUE) {
+      return nullptr;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+      CloseHandle(handle);
+      DeleteFileW(wide_path.c_str());
+      return nullptr;
+    }
+    std::FILE *file = _fdopen(fd, "wb");
+    if (!file) {
+      _close(fd);
+      DeleteFileW(wide_path.c_str());
+      return nullptr;
+    }
+    return file;
 #else
   #if defined(__APPLE__)
     // Create the private staging directory and clear its inherited ACL before
@@ -1050,21 +1102,37 @@ namespace http {
       const int published = exchange_paths(work_temp_file, publish_path, publish_error);
       if (published == 1) {
         if (!path_matches_fd(work_temp_file, target_fd)) {
-          int restore_error = 0;
-          int restored = 0;
+          bool restored = false;
           if (path_matches_stat(publish_path, staged_stat)) {
-            restored = exchange_paths(work_temp_file, publish_path, restore_error);
+            int restore_error = 0;
+            if (exchange_paths(work_temp_file, publish_path, restore_error) == 1) {
+              restored = true;
+              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
+            } else {
+              struct stat displaced_stat {};
+              const bool displaced_valid =
+                ::lstat(work_temp_file.c_str(), &displaced_stat) == 0 &&
+                path_matches_stat(work_temp_file, displaced_stat) &&
+                path_matches_stat(publish_path, staged_stat);
+              if (displaced_valid) {
+                std::error_code fallback_error;
+                std::filesystem::rename(work_temp_file, publish_path, fallback_error);
+                if (!fallback_error) {
+                  restored = true;
+                  BOOST_LOG(warning) << "Couldn't replace ["sv << file << "]: destination changed before publication; replaced file restored via fallback rename"sv;
+                } else {
+                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; fallback restore failed: "sv << fallback_error.message();
+                }
+              } else {
+                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; fallback restore unavailable"sv;
+              }
+            }
           } else {
-            restore_error = EBUSY;
-          }
-          if (restored == 1) {
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
-          } else if (restore_error == EBUSY) {
             BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication; rollback skipped"sv;
-          } else {
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed and swap-back failed: "sv << std::strerror(restore_error);
           }
-          rescue_displaced_staging_path(work_temp_file, staged_stat);
+          if (!restored) {
+            rescue_displaced_staging_path(work_temp_file, staged_stat);
+          }
           ::close(target_fd);
           return false;
         }

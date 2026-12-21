@@ -667,9 +667,9 @@ TEST(CoverFileReplaceTest, PosixSymlinkResolvesDotDotInFilesystemOrder) {
 #endif
 }
 
-TEST(CoverFileReplaceTest, PosixSymlinkFollowLimitIsForty) {
+TEST(CoverFileReplaceTest, PosixSymlinkFollowLimitMatchesPlatform) {
 #ifndef _WIN32
-  const auto dir = std::filesystem::temp_directory_path() /
+  const auto dir = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
                    ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   std::filesystem::create_directories(dir);
 
@@ -691,7 +691,12 @@ TEST(CoverFileReplaceTest, PosixSymlinkFollowLimitIsForty) {
     return (dir / (prefix + "0.png")).string();
   };
 
-  const std::string accepted_link = make_chain("accepted.png", 40, "a");
+  #if defined(__APPLE__)
+  constexpr int max_symlink_hops = 32;
+  #else
+  constexpr int max_symlink_hops = 40;
+  #endif
+  const std::string accepted_link = make_chain("accepted.png", max_symlink_hops, "a");
   ASSERT_FALSE(accepted_link.empty());
   const std::string accepted_temp = http::make_temp_file_path(accepted_link);
   ensure_parent_directory(accepted_temp);
@@ -951,5 +956,37 @@ TEST(CoverFileReplaceTest, StagingRemainsWritableWithRestrictiveDefaultAcl) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "Linux-only default ACL staging check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  const std::wstring dir_wide = dir.wstring();
+
+  if (!apply_protected_dacl(dir_wide, L"D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICI;FR;;;WD)")) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not install permissive directory DACL";
+  }
+
+  std::FILE *staged = http::open_staging_file(temp);
+  ASSERT_NE(staged, nullptr);
+  ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+  ASSERT_EQ(std::fclose(staged), 0);
+
+  const std::wstring staging_sddl = read_dacl_sddl(std::filesystem::path(temp).wstring());
+  ASSERT_FALSE(staging_sddl.empty());
+  EXPECT_EQ(staging_sddl.rfind(L"D:P", 0), 0u);
+  EXPECT_EQ(staging_sddl.find(L";;;WD)"), std::wstring::npos);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only staging DACL check";
 #endif
 }
