@@ -453,21 +453,25 @@ namespace input {
         if (!input->reconcile_pending && motion_newer_than_latest_drop) {
           input->pointer_motion_stale = false;
         }
-      } else if (motion_newer_than_latest_drop) {
-        // A successfully delivered relative move newer than every recorded
-        // drop/failure lets relative-only sessions recover instead of blocking
-        // button-down permanently. Clicks whose own motion was dropped or
-        // failed remain guarded before this recovery point.
-        input->last_processed_pointer_motion_stale = false;
-        input->last_pointer_motion_fresh_sequence =
-          std::max(input->last_pointer_motion_fresh_sequence, motion_sequence);
-        if (!input->reconcile_pending) {
-          input->pointer_motion_stale = false;
+      } else {
+        const bool prior_drop_taints_prefix =
+          pointer_motion_dropped_before > input->last_pointer_motion_fresh_sequence;
+        if (!prior_drop_taints_prefix || motion_newer_than_latest_drop) {
+          // Relative-motion prefix recovery is independent of global admission
+          // staleness: an untainted delivered motion restores an earlier click
+          // even if a later admission drop exists. A motion newer than every
+          // recorded drop/failure also lets relative-only sessions recover.
+          input->last_processed_pointer_motion_stale = false;
+          input->last_pointer_motion_fresh_sequence =
+            std::max(input->last_pointer_motion_fresh_sequence, motion_sequence);
+          if (motion_newer_than_latest_drop && !input->reconcile_pending) {
+            input->pointer_motion_stale = false;
+          }
+        } else {
+          // A relative move tainted by a prior drop/failure and not newer than
+          // the latest drop cannot restore a known position.
+          input->last_processed_pointer_motion_stale = true;
         }
-      } else if (pointer_motion_dropped_before > input->last_pointer_motion_fresh_sequence) {
-        // A relative move that is not newer than a drop/failure, with a tainting
-        // drop after the last fresh prefix, cannot restore a known position.
-        input->last_processed_pointer_motion_stale = true;
       }
     } else {
       input->latest_dropped_pointer_motion_sequence =

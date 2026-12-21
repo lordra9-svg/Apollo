@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -105,188 +106,182 @@ namespace {
 
 #ifndef _WIN32
   #if defined(__linux__)
-    bool read_linux_acl(int target_fd, const std::string &file, std::vector<char> &acl, bool &present) {
-      present = false;
-      acl.clear();
-      constexpr const char *acl_xattr = "system.posix_acl_access";
-      auto acl_supported = [](int err) {
-        return err == EOPNOTSUPP || err == ENOTSUP;
-      };
+  bool read_linux_acl(int target_fd, const std::string &file, std::vector<char> &acl, bool &present) {
+    present = false;
+    acl.clear();
+    constexpr const char *acl_xattr = "system.posix_acl_access";
+    auto acl_supported = [](int err) {
+      return err == EOPNOTSUPP || err == ENOTSUP;
+    };
 
-      const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
-      if (acl_size < 0) {
-        const int err = errno;
-        if (err == ENODATA || acl_supported(err)) {
-          return true;
-        }
-        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
-        return false;
-      }
-      if (acl_size == 0) {
+    const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
+    if (acl_size < 0) {
+      const int err = errno;
+      if (err == ENODATA || acl_supported(err)) {
         return true;
       }
-
-      acl.resize(static_cast<std::size_t>(acl_size));
-      const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
-      if (read_size < 0) {
-        const int err = errno;
-        if (acl_supported(err)) {
-          acl.clear();
-          return true;
-        }
-        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
-        return false;
-      }
-      if (static_cast<std::size_t>(read_size) != acl.size()) {
-        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
-        return false;
-      }
-      present = true;
+      BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
+      return false;
+    }
+    if (acl_size == 0) {
       return true;
     }
 
-    bool write_linux_acl(const std::vector<char> &acl, bool present, int temp_fd, const std::string &file) {
-      constexpr const char *acl_xattr = "system.posix_acl_access";
-      auto acl_supported = [](int err) {
-        return err == EOPNOTSUPP || err == ENOTSUP;
-      };
-
-      if (!present) {
-        if (::fremovexattr(temp_fd, acl_xattr) != 0) {
-          const int err = errno;
-          if (err != ENODATA && !acl_supported(err)) {
-            BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(err);
-            return false;
-          }
-        }
+    acl.resize(static_cast<std::size_t>(acl_size));
+    const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
+    if (read_size < 0) {
+      const int err = errno;
+      if (acl_supported(err)) {
+        acl.clear();
         return true;
       }
-      if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
+      BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
+      return false;
+    }
+    if (static_cast<std::size_t>(read_size) != acl.size()) {
+      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
+      return false;
+    }
+    present = true;
+    return true;
+  }
+
+  bool write_linux_acl(const std::vector<char> &acl, bool present, int temp_fd, const std::string &file) {
+    constexpr const char *acl_xattr = "system.posix_acl_access";
+    auto acl_supported = [](int err) {
+      return err == EOPNOTSUPP || err == ENOTSUP;
+    };
+
+    if (!present) {
+      if (::fremovexattr(temp_fd, acl_xattr) != 0) {
         const int err = errno;
-        if (acl_supported(err)) {
-          return true;
+        if (err != ENODATA && !acl_supported(err)) {
+          BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(err);
+          return false;
         }
-        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
-        return false;
       }
       return true;
     }
-
-    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
-      (void) temp_file;
-      std::vector<char> acl;
-      bool present = false;
-      if (!read_linux_acl(target_fd, file, acl, present)) {
-        return false;
+    if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
+      const int err = errno;
+      if (acl_supported(err)) {
+        return true;
       }
-      return write_linux_acl(acl, present, temp_fd, file);
+      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
+      return false;
     }
+    return true;
+  }
 
-    bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
-      signature.clear();
-      std::vector<char> acl;
-      bool present = false;
-      if (!read_linux_acl(target_fd, file, acl, present)) {
-        return false;
-      }
-      if (present) {
-        signature.assign(acl.data(), acl.size());
-      }
-      return true;
+  bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
+    (void) temp_file;
+    std::vector<char> acl;
+    bool present = false;
+    if (!read_linux_acl(target_fd, file, acl, present)) {
+      return false;
     }
+    return write_linux_acl(acl, present, temp_fd, file);
+  }
+
+  bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
+    signature.clear();
+    std::vector<char> acl;
+    bool present = false;
+    if (!read_linux_acl(target_fd, file, acl, present)) {
+      return false;
+    }
+    if (present) {
+      signature.assign(acl.data(), acl.size());
+    }
+    return true;
+  }
   #elif defined(__APPLE__)
-    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
-      auto acl_supported = [](int err) {
-        return err == EOPNOTSUPP || err == ENOTSUP;
-      };
+  bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
+    auto acl_supported = [](int err) {
+      return err == EOPNOTSUPP || err == ENOTSUP;
+    };
 
-      acl_t target_acl = target_fd >= 0
-        ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED)
-        : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
-      if (!target_acl) {
-        const int err = errno;
-        if (acl_supported(err)) {
-          return true;
-        }
-        if (err != ENOENT) {
-          BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
-          return false;
-        }
+    acl_t target_acl = target_fd >= 0 ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED) : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
+    if (!target_acl) {
+      const int err = errno;
+      if (acl_supported(err)) {
+        return true;
       }
-
-      acl_t acl_to_set = target_acl;
-      if (!acl_to_set) {
-        // macOS reports ENOENT when an existing file has no extended ACL.
-        // Install an empty ACL on the sibling so inherited directory default
-        // entries cannot widen access.
-        acl_to_set = ::acl_init(0);
-        if (!acl_to_set) {
-          BOOST_LOG(error) << "Couldn't create empty ACL for [" << file << "]: " << std::strerror(errno);
-          return false;
-        }
-      }
-
-      const int result = temp_fd >= 0
-        ? ::acl_set_fd_np(temp_fd, acl_to_set, ACL_TYPE_EXTENDED)
-        : ::acl_set_file(temp_file.c_str(), ACL_TYPE_EXTENDED, acl_to_set);
-      const int err = result == 0 ? 0 : errno;
-      ::acl_free(acl_to_set);
-      if (result != 0) {
-        if (acl_supported(err)) {
-          return true;
-        }
-        BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
-        return false;
-      }
-      return true;
-    }
-
-    bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
-      signature.clear();
-      auto acl_supported = [](int err) {
-        return err == EOPNOTSUPP || err == ENOTSUP;
-      };
-
-      acl_t acl = target_fd >= 0
-        ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED)
-        : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
-      if (!acl) {
-        const int err = errno;
-        if (err == ENOENT || acl_supported(err)) {
-          return true;
-        }
+      if (err != ENOENT) {
         BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
         return false;
       }
+    }
 
-      ssize_t text_len = 0;
-      char *text = ::acl_to_text(acl, &text_len);
-      const int err = text ? 0 : errno;
-      ::acl_free(acl);
-      if (!text) {
-        if (acl_supported(err)) {
-          return true;
-        }
-        BOOST_LOG(error) << "Couldn't serialize ACL for [" << file << "]: " << std::strerror(err);
+    acl_t acl_to_set = target_acl;
+    if (!acl_to_set) {
+      // macOS reports ENOENT when an existing file has no extended ACL.
+      // Install an empty ACL on the sibling so inherited directory default
+      // entries cannot widen access.
+      acl_to_set = ::acl_init(0);
+      if (!acl_to_set) {
+        BOOST_LOG(error) << "Couldn't create empty ACL for [" << file << "]: " << std::strerror(errno);
         return false;
       }
-      if (text_len > 0) {
-        signature.assign(text, static_cast<std::size_t>(text_len));
-      }
-      ::acl_free(text);
-      return true;
     }
-  #else
-    bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
-      (void) temp_file;
-      BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
+
+    const int result = temp_fd >= 0 ? ::acl_set_fd_np(temp_fd, acl_to_set, ACL_TYPE_EXTENDED) : ::acl_set_file(temp_file.c_str(), ACL_TYPE_EXTENDED, acl_to_set);
+    const int err = result == 0 ? 0 : errno;
+    ::acl_free(acl_to_set);
+    if (result != 0) {
+      if (acl_supported(err)) {
+        return true;
+      }
+      BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: " << std::strerror(err);
+      return false;
+    }
+    return true;
+  }
+
+  bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
+    signature.clear();
+    auto acl_supported = [](int err) {
+      return err == EOPNOTSUPP || err == ENOTSUP;
+    };
+
+    acl_t acl = target_fd >= 0 ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED) : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
+    if (!acl) {
+      const int err = errno;
+      if (err == ENOENT || acl_supported(err)) {
+        return true;
+      }
+      BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
       return false;
     }
 
-    bool read_posix_acl_signature(int, const std::string &, std::string &signature) {
-      signature.clear();
-      return true;
+    ssize_t text_len = 0;
+    char *text = ::acl_to_text(acl, &text_len);
+    const int err = text ? 0 : errno;
+    ::acl_free(acl);
+    if (!text) {
+      if (acl_supported(err)) {
+        return true;
+      }
+      BOOST_LOG(error) << "Couldn't serialize ACL for [" << file << "]: " << std::strerror(err);
+      return false;
     }
+    if (text_len > 0) {
+      signature.assign(text, static_cast<std::size_t>(text_len));
+    }
+    ::acl_free(text);
+    return true;
+  }
+  #else
+  bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
+    (void) temp_file;
+    BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
+    return false;
+  }
+
+  bool read_posix_acl_signature(int, const std::string &, std::string &signature) {
+    signature.clear();
+    return true;
+  }
   #endif
 
   bool rename_flag_unsupported(int err) {
@@ -296,49 +291,49 @@ namespace {
   // Returns 1 on success, 0 when atomic exchange is unsupported, -1 on error.
   int exchange_paths(const std::string &a, const std::string &b, int &error_out) {
     error_out = 0;
-#if defined(__linux__) && defined(SYS_renameat2)
+  #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned int RENAME_EXCHANGE_FLAG = 0x2;
     if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE_FLAG) == 0) {
       return 1;
     }
     error_out = errno;
     return rename_flag_unsupported(error_out) ? 0 : -1;
-#elif defined(__APPLE__)
+  #elif defined(__APPLE__)
     constexpr unsigned int RENAME_SWAP_FLAG = 0x2;
     if (::renamex_np(a.c_str(), b.c_str(), RENAME_SWAP_FLAG) == 0) {
       return 1;
     }
     error_out = errno;
     return rename_flag_unsupported(error_out) ? 0 : -1;
-#else
+  #else
     (void) a;
     (void) b;
     return 0;
-#endif
+  #endif
   }
 
   // Returns 1 on success, 0 when exclusive rename is unsupported, -1 on error.
   int rename_exclusive_path(const std::string &from, const std::string &to, int &error_out) {
     error_out = 0;
-#if defined(__linux__) && defined(SYS_renameat2)
+  #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned int RENAME_NOREPLACE_FLAG = 0x1;
     if (::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE_FLAG) == 0) {
       return 1;
     }
     error_out = errno;
     return rename_flag_unsupported(error_out) ? 0 : -1;
-#elif defined(__APPLE__)
+  #elif defined(__APPLE__)
     constexpr unsigned int RENAME_EXCL_FLAG = 0x4;
     if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL_FLAG) == 0) {
       return 1;
     }
     error_out = errno;
     return rename_flag_unsupported(error_out) ? 0 : -1;
-#else
+  #else
     (void) from;
     (void) to;
     return 0;
-#endif
+  #endif
   }
 
   bool path_matches_fd(const std::string &path, int fd) {
@@ -348,6 +343,54 @@ namespace {
       return false;
     }
     return path_stat.st_dev == fd_stat.st_dev && path_stat.st_ino == fd_stat.st_ino;
+  }
+
+  bool replace_file_in_place(const std::string &temp_file, int target_fd, const std::string &file) {
+    const int src_fd = ::open(temp_file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (src_fd < 0) {
+      const int err = errno;
+      BOOST_LOG(error) << "Couldn't open staging [" << temp_file << "] for fallback: " << std::strerror(err);
+      return false;
+    }
+    if (::ftruncate(target_fd, 0) != 0 || ::lseek(target_fd, 0, SEEK_SET) == static_cast<off_t>(-1)) {
+      const int err = errno;
+      ::close(src_fd);
+      BOOST_LOG(error) << "Couldn't reset [" << file << "] for fallback: " << std::strerror(err);
+      return false;
+    }
+
+    char buffer[65536];
+    for (;;) {
+      const ssize_t read_size = ::read(src_fd, buffer, sizeof(buffer));
+      if (read_size < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        const int err = errno;
+        ::close(src_fd);
+        BOOST_LOG(error) << "Couldn't read staging [" << temp_file << "]: " << std::strerror(err);
+        return false;
+      }
+      if (read_size == 0) {
+        break;
+      }
+      ssize_t offset = 0;
+      while (offset < read_size) {
+        const ssize_t written = ::write(target_fd, buffer + offset, static_cast<std::size_t>(read_size - offset));
+        if (written <= 0) {
+          if (written < 0 && errno == EINTR) {
+            continue;
+          }
+          const int err = written < 0 ? errno : EIO;
+          ::close(src_fd);
+          BOOST_LOG(error) << "Couldn't write [" << file << "]: " << std::strerror(err);
+          return false;
+        }
+        offset += written;
+      }
+    }
+    ::close(src_fd);
+    return true;
   }
 #endif
 }  // namespace
@@ -376,8 +419,7 @@ namespace http {
       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
     }
 
-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) &&
-        create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
     if (!user_creds_exist(config::sunshine.credentials_file)) {
@@ -517,7 +559,7 @@ namespace http {
 #ifdef _WIN32
     return std::fopen(path.c_str(), "wb");
 #else
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
     // Create the private staging directory and clear its inherited ACL before
     // any staging file exists, closing the open-to-ACL-clear race for readers.
     const std::filesystem::path staging_dir = std::filesystem::path(path).parent_path();
@@ -563,17 +605,17 @@ namespace http {
       }
       ::close(dir_fd);
     }
-#endif
+  #endif
     const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
       if (!staging_dir.empty()) {
         ::rmdir(staging_dir.c_str());
       }
-#endif
+  #endif
       return nullptr;
     }
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
     // Re-check the staging file itself before returning it for writing content;
     // EOPNOTSUPP/ENOTSUP means the filesystem has no ACL metadata to clear.
     acl_t empty_acl = ::acl_init(0);
@@ -601,17 +643,17 @@ namespace http {
       BOOST_LOG(error) << "Couldn't clear inherited ACL for ["sv << path << "]: "sv << std::strerror(acl_err);
       return nullptr;
     }
-#endif
+  #endif
     std::FILE *file = ::fdopen(fd, "wb");
     if (!file) {
       const int err = errno;
       ::close(fd);
       ::unlink(path.c_str());
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
       if (!staging_dir.empty()) {
         ::rmdir(staging_dir.c_str());
       }
-#endif
+  #endif
       errno = err;
       return nullptr;
     }
@@ -624,8 +666,7 @@ namespace http {
     std::filesystem::remove(path, ec);
 #if defined(__APPLE__)
     const std::filesystem::path staging_dir = std::filesystem::path(path).parent_path();
-    if (!staging_dir.empty() &&
-        staging_dir.filename().string().rfind(MACOS_STAGING_DIR_PREFIX, 0) == 0) {
+    if (!staging_dir.empty() && staging_dir.filename().string().rfind(MACOS_STAGING_DIR_PREFIX, 0) == 0) {
       std::filesystem::remove(staging_dir, ec);
     }
 #endif
@@ -643,7 +684,8 @@ namespace http {
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+        nullptr
+      );
       if (write_check == INVALID_HANDLE_VALUE) {
         const DWORD open_error = GetLastError();
         BOOST_LOG(error) << "Couldn't open ["sv << file << "] for writing: "sv << open_error;
@@ -652,13 +694,7 @@ namespace http {
       CloseHandle(write_check);
 
       const std::filesystem::path backup_path {make_temp_file_path(file)};
-      if (ReplaceFileW(
-            target_path.c_str(),
-            temp_path.c_str(),
-            backup_path.c_str(),
-            REPLACEFILE_WRITE_THROUGH,
-            nullptr,
-            nullptr)) {
+      if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
         if (!DeleteFileW(backup_path.c_str())) {
           BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
         }
@@ -686,7 +722,28 @@ namespace http {
     }
     return true;
 #else
-    const int target_fd = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
+    std::string publish_path = file;
+    bool target_is_symlink = false;
+    struct stat link_stat {};
+    if (::lstat(file.c_str(), &link_stat) == 0) {
+      if (S_ISLNK(link_stat.st_mode)) {
+        char *resolved = ::realpath(file.c_str(), nullptr);
+        if (!resolved) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't resolve cover symlink ["sv << file << "]: "sv << std::strerror(err);
+          return false;
+        }
+        publish_path = resolved;
+        ::free(resolved);
+        target_is_symlink = true;
+      }
+    } else if (errno != ENOENT) {
+      const int err = errno;
+      BOOST_LOG(error) << "Couldn't inspect ["sv << file << "]: "sv << std::strerror(err);
+      return false;
+    }
+
+    const int target_fd = ::open(publish_path.c_str(), O_WRONLY | O_CLOEXEC);
     if (target_fd >= 0) {
       struct stat target_stat {};
       if (::fstat(target_fd, &target_stat) != 0) {
@@ -766,11 +823,11 @@ namespace http {
       }
 
       int publish_error = 0;
-      const int published = exchange_paths(temp_file, file, publish_error);
+      const int published = exchange_paths(temp_file, publish_path, publish_error);
       if (published == 1) {
         if (!path_matches_fd(temp_file, target_fd)) {
           int restore_error = 0;
-          const int restored = exchange_paths(temp_file, file, restore_error);
+          const int restored = exchange_paths(temp_file, publish_path, restore_error);
           if (restored == 1) {
             BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
           } else {
@@ -784,6 +841,11 @@ namespace http {
         return true;
       }
       if (published < 0) {
+        if (target_is_symlink && path_matches_fd(publish_path, target_fd) && replace_file_in_place(temp_file, target_fd, file)) {
+          cleanup_staging_file(temp_file);
+          ::close(target_fd);
+          return true;
+        }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: atomic exchange failed: "sv << std::strerror(publish_error);
         ::close(target_fd);
         return false;
@@ -791,25 +853,30 @@ namespace http {
 
       // Fallback for platforms/filesystems without atomic exchange. Verify the
       // destination entry still matches the pinned target immediately before rename.
-      if (!path_matches_fd(file, target_fd)) {
+      if (!path_matches_fd(publish_path, target_fd)) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
         ::close(target_fd);
         return false;
       }
       // Residual micro-race after this check when no atomic exchange is available.
       std::error_code ec;
-      std::filesystem::rename(temp_file, file, ec);
+      std::filesystem::rename(temp_file, publish_path, ec);
       if (ec) {
+        if (target_is_symlink && path_matches_fd(publish_path, target_fd) && replace_file_in_place(temp_file, target_fd, file)) {
+          cleanup_staging_file(temp_file);
+          ::close(target_fd);
+          return true;
+        }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
         ::close(target_fd);
         return false;
       }
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
       cleanup_staging_file(temp_file);
-#endif
+  #endif
       ::close(target_fd);
       return true;
-    } else if (errno != ENOENT) {
+    } else if (errno != ENOENT || target_is_symlink) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
@@ -849,13 +916,13 @@ namespace http {
           BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
           new_ok = false;
         }
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
         else if (!copy_posix_acl(-1, -1, probe_path, temp_file)) {
           // Staging lives in a cleared-ACL directory, while the probe inherited
           // the destination directory's ACL. Copy that policy onto staging.
           new_ok = false;
         }
-#endif
+  #endif
         ::close(temp_fd);
       }
       if (::unlink(probe_path.c_str()) != 0) {
@@ -870,9 +937,9 @@ namespace http {
       int publish_error = 0;
       const int renamed = rename_exclusive_path(temp_file, file, publish_error);
       if (renamed == 1) {
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
         cleanup_staging_file(temp_file);
-#endif
+  #endif
         return true;
       }
       if (renamed < 0) {
@@ -899,9 +966,9 @@ namespace http {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
         return false;
       }
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
       cleanup_staging_file(temp_file);
-#endif
+  #endif
       return true;
     }
 #endif

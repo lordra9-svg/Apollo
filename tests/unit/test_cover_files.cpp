@@ -4,8 +4,8 @@
  */
 #include "../tests_common.h"
 
-#include <chrono>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,9 +33,9 @@
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
-  #include <windows.h>
   #include <aclapi.h>
   #include <sddl.h>
+  #include <windows.h>
 #endif
 
 namespace {
@@ -56,15 +56,7 @@ namespace {
   std::wstring read_dacl_sddl(const std::wstring &path) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL dacl = nullptr;
-    if (GetNamedSecurityInfoW(
-          path.c_str(),
-          SE_FILE_OBJECT,
-          DACL_SECURITY_INFORMATION,
-          nullptr,
-          nullptr,
-          &dacl,
-          nullptr,
-          &sd) != ERROR_SUCCESS) {
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
       return {};
     }
 
@@ -91,7 +83,8 @@ namespace {
           sddl_text,
           SDDL_REVISION_1,
           &sd,
-          nullptr)) {
+          nullptr
+        )) {
       return false;
     }
     PACL dacl = nullptr;
@@ -124,8 +117,7 @@ namespace {
     }
     bool ok = false;
     acl_entry_t entry {};
-    if (::acl_create_entry(&acl, &entry) == 0 &&
-        ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0) {
+    if (::acl_create_entry(&acl, &entry) == 0 && ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0) {
       uid_t uid = 65534;
       uuid_t uid_uuid {};
       if (::mbr_uid_to_uuid(uid, uid_uuid) != 0) {
@@ -137,13 +129,7 @@ namespace {
       }
       acl_permset_t permset {};
       acl_flagset_t flags {};
-      if (::acl_set_qualifier(entry, uid_uuid) == 0 &&
-          ::acl_get_permset(entry, &permset) == 0 &&
-          ::acl_add_perm(permset, ACL_READ_DATA) == 0 &&
-          ::acl_set_permset(entry, permset) == 0 &&
-          ::acl_get_flagset_np(entry, &flags) == 0 &&
-          ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT) == 0 &&
-          ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) == 0) {
+      if (::acl_set_qualifier(entry, uid_uuid) == 0 && ::acl_get_permset(entry, &permset) == 0 && ::acl_add_perm(permset, ACL_READ_DATA) == 0 && ::acl_set_permset(entry, permset) == 0 && ::acl_get_flagset_np(entry, &flags) == 0 && ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT) == 0 && ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) == 0) {
         ok = ::acl_set_file(dir.c_str(), ACL_TYPE_EXTENDED, acl) == 0;
       }
     }
@@ -350,7 +336,7 @@ TEST(CoverFileReplaceTest, PreservesPosixAcl) {
   };
   constexpr std::uint32_t ACL_UNDEFINED_ID = 0xFFFFFFFFu;
   put_entry(0, 0x01, 7, ACL_UNDEFINED_ID);  // ACL_USER_OBJ
-  put_entry(1, 0x02, 4, 65534u);            // ACL_USER
+  put_entry(1, 0x02, 4, 65534u);  // ACL_USER
   put_entry(2, 0x04, 7, ACL_UNDEFINED_ID);  // ACL_GROUP_OBJ
   put_entry(3, 0x10, 7, ACL_UNDEFINED_ID);  // ACL_MASK
   put_entry(4, 0x20, 0, ACL_UNDEFINED_ID);  // ACL_OTHER
@@ -537,5 +523,44 @@ TEST(CoverFileReplaceTest, ReplaceFileRejectsExistingTargetWithoutWriteAccess) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "Windows-only write-access check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, PosixSymlinkReplacesReferentAndPreservesLink) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto referent_dir = dir / "referents";
+  std::filesystem::create_directories(referent_dir);
+  const std::string target = (referent_dir / "cover.png").string();
+  const std::string link = (dir / "cover-link.png").string();
+  const std::string temp = http::make_temp_file_path(link);
+
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink(target, link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+  ASSERT_TRUE(std::filesystem::is_symlink(link));
+
+  ASSERT_TRUE(http::replace_file(temp, link));
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_EQ(read_contents(target), "new");
+  EXPECT_EQ(read_contents(link), "new");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
