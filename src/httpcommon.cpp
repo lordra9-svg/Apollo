@@ -386,6 +386,29 @@ namespace {
     }
   }
 
+  bool validate_directory_traversal(const std::string &path) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+      return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      errno = ENOTDIR;
+      return false;
+    }
+  #if defined(AT_EACCESS)
+    const int access_result = ::faccessat(AT_FDCWD, path.c_str(), X_OK, AT_EACCESS);
+  #else
+    const int access_result = ::access(path.c_str(), X_OK);
+  #endif
+    if (access_result != 0) {
+      if (errno != EACCES) {
+        errno = EACCES;
+      }
+      return false;
+    }
+    return true;
+  }
+
   bool resolve_symlink_path(const std::string &link, std::string &resolved) {
     const std::filesystem::path input {link};
     std::filesystem::path current;
@@ -405,7 +428,7 @@ namespace {
       current = cwd_buffer.data();
     }
     for (const auto &part : input) {
-      if (part.empty() || part == input.root_path() || part == ".") {
+      if (input.is_absolute() && part == input.root_path()) {
         continue;
       }
       pending.push_back(part);
@@ -415,22 +438,15 @@ namespace {
     while (!pending.empty()) {
       const auto part = pending.front();
       pending.pop_front();
+      if (!current.empty() && !validate_directory_traversal(current.string())) {
+        return false;
+      }
       if (part.empty() || part == ".") {
         continue;
       }
       if (part == "..") {
-        if (!current.empty()) {
-          struct stat current_stat {};
-          if (::lstat(current.c_str(), &current_stat) != 0) {
-            return false;
-          }
-          if (!S_ISDIR(current_stat.st_mode)) {
-            errno = ENOTDIR;
-            return false;
-          }
-          if (current != current.root_path()) {
-            current = current.parent_path();
-          }
+        if (!current.empty() && current != current.root_path()) {
+          current = current.parent_path();
         }
         continue;
       }
@@ -472,7 +488,7 @@ namespace {
         }
         std::vector<std::filesystem::path> target_parts;
         for (const auto &target_part : target) {
-          if (target_part.empty() || target_part == target.root_path() || target_part == ".") {
+          if (target.is_absolute() && target_part == target.root_path()) {
             continue;
           }
           target_parts.push_back(target_part);

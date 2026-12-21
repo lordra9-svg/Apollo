@@ -470,6 +470,30 @@ namespace platf {
     return result;
   }
 
+  std::uint64_t input_desktop_identity() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) {
+      return 0;
+    }
+    WCHAR name[256] {};
+    DWORD needed = 0;
+    std::uint64_t identity = 0;
+    if (GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed)) {
+      identity = 14695981039346656037ULL;
+      const DWORD max_chars = sizeof(name) / sizeof(name[0]);
+      const DWORD chars = needed / sizeof(WCHAR);
+      for (DWORD i = 0; i < chars && i < max_chars && name[i] != L'\0'; ++i) {
+        identity ^= static_cast<std::uint16_t>(name[i]);
+        identity *= 1099511628211ULL;
+      }
+      if (identity == 0) {
+        identity = 1;
+      }
+    }
+    CloseDesktop(desktop);
+    return identity;
+  }
+
   /**
    * @brief Calls SendInput() and switches input desktops if required.
    * @param i The `INPUT` struct to send.

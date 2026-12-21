@@ -821,6 +821,18 @@ namespace platf {
   bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
 
   /**
+   * @brief Identify the active input desktop for deferred-release retry safety.
+   * @return Opaque nonzero desktop identity on Windows, or zero where unsupported.
+   */
+  #ifdef _WIN32
+  std::uint64_t input_desktop_identity();
+  #else
+  inline std::uint64_t input_desktop_identity() {
+    return 0;
+  }
+  #endif
+
+  /**
    * @brief Map a Windows VKEY to the platform backend's key event identity.
    * @details Keys that inject the same backend key (for example macOS Right Windows
    *          and Apps both mapping to kVK_RightCommand, or generic/Left Shift on

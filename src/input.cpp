@@ -102,6 +102,7 @@ namespace input {
     key_press_id_t host_kpid {};
     key_press_id_t backend_kpid {};
     std::uint64_t epoch {};
+    std::uint64_t desktop_identity {};
   };
 
   struct key_press_state_t {
@@ -151,6 +152,7 @@ namespace input {
   static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
   static const input_t* key_press_repeat_owner {};
   static key_press_id_t key_press_repeat_client_kpid {};
+  static key_press_id_t key_press_repeat_backend_kpid {};
   static std::uint8_t key_press_repeat_synthetic_modifiers {};
   static std::uint64_t key_press_repeat_generation {};
   static std::mutex key_press_mutex;
@@ -288,6 +290,7 @@ namespace input {
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
     std::array<bool, BUTTON_X2 + 1> pending_button_releases {};
     std::array<std::uint64_t, BUTTON_X2 + 1> pending_button_release_epochs {};
+    std::array<std::uint64_t, BUTTON_X2 + 1> pending_button_release_desktops {};
     bool left_release_pending {};
     bool left_release_right_click_pending {};
     std::uint64_t left_release_right_click_motion_marker {};
@@ -344,6 +347,7 @@ namespace input {
     key_press_repeat_id = 0;
     key_press_repeat_owner = nullptr;
     key_press_repeat_client_kpid = 0;
+    key_press_repeat_backend_kpid = 0;
     key_press_repeat_synthetic_modifiers = 0;
     ++key_press_repeat_generation;
   }
@@ -352,21 +356,6 @@ namespace input {
     task_pool_util::TaskPool::task_id_t task_id {};
     {
       std::lock_guard<std::mutex> lg(key_press_mutex);
-      task_id = key_press_repeat_id;
-      clear_key_repeat_tracking();
-    }
-    if (task_id) {
-      task_pool.cancel(task_id);
-    }
-  }
-
-  void cancel_key_repeat_for_owner(const input_t *owner) {
-    task_pool_util::TaskPool::task_id_t task_id {};
-    {
-      std::lock_guard<std::mutex> lg(key_press_mutex);
-      if (key_press_repeat_owner != owner) {
-        return;
-      }
       task_id = key_press_repeat_id;
       clear_key_repeat_tracking();
     }
@@ -395,6 +384,7 @@ namespace input {
     std::lock_guard<std::mutex> lg(key_press_mutex);
     key_press_repeat_owner = input.get();
     key_press_repeat_client_kpid = client_kpid;
+    key_press_repeat_backend_kpid = backend_kpid;
     key_press_repeat_synthetic_modifiers = synthetic_modifiers;
     const auto generation = ++key_press_repeat_generation;
     key_press_repeat_id = task_pool.pushDelayed(
@@ -865,6 +855,18 @@ namespace input {
         prune_key_press_state_locked(backend_kpid);
         return true;
       }
+      if (pit->second.desktop_identity != 0) {
+        const auto current_desktop = platf::input_desktop_identity();
+        if (current_desktop != pit->second.desktop_identity) {
+          if (sit->second.release_epoch == epoch && sit->second.active_count == 0 &&
+              sit->second.pending_release_count > 0) {
+            --sit->second.pending_release_count;
+          }
+          input->pending_key_releases.erase(pit);
+          prune_key_press_state_locked(backend_kpid);
+          return true;
+        }
+      }
 
       const bool delivered = platf_input.get() &&
         platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid));
@@ -873,6 +875,9 @@ namespace input {
           if (sit->second.pending_release_count == 0) {
             sit->second.pending_release_count = 1;
           }
+        }
+        if (pit->second.desktop_identity == 0) {
+          pit->second.desktop_identity = platf::input_desktop_identity();
         }
         return false;
       }
@@ -924,11 +929,26 @@ namespace input {
       prune_mouse_press_state_locked(button);
       return true;
     }
+    if (input->pending_button_release_desktops[button] != 0) {
+      const auto current_desktop = platf::input_desktop_identity();
+      if (current_desktop != input->pending_button_release_desktops[button]) {
+        input->pending_button_releases[button] = false;
+        input->pending_button_release_desktops[button] = 0;
+        if (state.release_epoch == epoch && state.active_count == 0 && state.pending_release_count > 0) {
+          --state.pending_release_count;
+        }
+        prune_mouse_press_state_locked(button);
+        return true;
+      }
+    }
 
     const bool delivered = platf_input.get() && platf::button_mouse(platf_input, static_cast<int>(button), true);
     if (!delivered) {
       if (state.release_epoch == epoch && state.pending_release_count == 0) {
         state.pending_release_count = 1;
+      }
+      if (input->pending_button_release_desktops[button] == 0) {
+        input->pending_button_release_desktops[button] = platf::input_desktop_identity();
       }
       return false;
     }
@@ -945,17 +965,54 @@ namespace input {
     return true;
   }
 
+  void discard_pending_releases_on_teardown(input_t &input) {
+    std::scoped_lock lg(key_press_mutex, mouse_press_mutex, input.input_queue_lock);
+    for (const auto &[client_kpid, pending] : input.pending_key_releases) {
+      (void) client_kpid;
+      auto sit = key_press.find(pending.backend_kpid);
+      if (sit != key_press.end() && sit->second.release_epoch == pending.epoch &&
+          sit->second.active_count == 0 && sit->second.pending_release_count > 0) {
+        --sit->second.pending_release_count;
+      }
+      prune_key_press_state_locked(pending.backend_kpid);
+    }
+    input.pending_key_releases.clear();
+    input.pending_key_release_cursor = 0;
+    for (std::size_t button = 0; button < input.pending_button_releases.size(); ++button) {
+      if (!input.pending_button_releases[button]) {
+        continue;
+      }
+      auto &state = mouse_press[button];
+      if (state.release_epoch == input.pending_button_release_epochs[button] &&
+          state.active_count == 0 && state.pending_release_count > 0) {
+        --state.pending_release_count;
+      }
+      input.pending_button_releases[button] = false;
+      input.pending_button_release_desktops[button] = 0;
+      prune_mouse_press_state_locked(button);
+    }
+  }
+
   void process_release_retry(std::shared_ptr<input_t> input);
   void retry_pending_releases(const std::shared_ptr<input_t> &input);
   void schedule_release_retry(const std::shared_ptr<input_t> &input);
 
   void schedule_release_retry(const std::shared_ptr<input_t> &input) {
+    bool discard_teardown = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (!platf_input.get() || input->release_retry_scheduled || !has_pending_releases_locked(*input)) {
-        return;
+      if (input->teardown) {
+        discard_teardown = true;
+      } else {
+        if (!platf_input.get() || input->release_retry_scheduled || !has_pending_releases_locked(*input)) {
+          return;
+        }
+        input->release_retry_scheduled = true;
       }
-      input->release_retry_scheduled = true;
+    }
+    if (discard_teardown) {
+      discard_pending_releases_on_teardown(*input);
+      return;
     }
     task_pool.pushDelayed([input]() {
       process_release_retry(input);
@@ -1024,15 +1081,20 @@ namespace input {
   }
 
   void process_release_retry(std::shared_ptr<input_t> input) {
+    bool discard_teardown = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->release_retry_scheduled = false;
-      if (!platf_input.get()) {
+      if (input->teardown) {
+        discard_teardown = true;
+      } else if (!platf_input.get()) {
         return;
       }
     }
-    // Retries continue during teardown while the platform input exists; they stop
-    // only when platf_input is gone or the task pool stops.
+    if (discard_teardown) {
+      discard_pending_releases_on_teardown(*input);
+      return;
+    }
     retry_pending_releases(input);
   }
 
@@ -1070,6 +1132,7 @@ namespace input {
             state.pending_release_count = 1;
           }
           input->pending_button_releases[BUTTON_RIGHT] = true;
+          input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
           input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
           attempt_superseded_release = true;
         }
@@ -1083,6 +1146,7 @@ namespace input {
         }
         state.pending_release_count = 1;
         input->pending_button_releases[BUTTON_RIGHT] = true;
+        input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
         input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
         schedule_retry = true;
       }
@@ -1166,6 +1230,7 @@ namespace input {
             if (state.active_count == 0) {
               ++state.pending_release_count;
               input->pending_button_releases[x] = true;
+              input->pending_button_release_desktops[x] = 0;
               input->pending_button_release_epochs[x] = state.release_epoch;
             }
           }
@@ -1183,9 +1248,8 @@ namespace input {
   }
 
   void release_owned_keys(const std::shared_ptr<input_t> &input) {
-    cancel_key_repeat_for_owner(input.get());
-
     std::vector<key_press_id_t> release_attempts;
+    bool cancel_repeat = false;
     {
       std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
       for (const auto &[client_kpid, hold] : input->held_keys) {
@@ -1203,6 +1267,12 @@ namespace input {
           };
         }
       }
+      if (key_press_repeat_owner == input.get()) {
+        auto repeat_state = key_press.find(key_press_repeat_backend_kpid);
+        if (repeat_state == key_press.end() || repeat_state->second.active_count == 0) {
+          cancel_repeat = true;
+        }
+      }
       input->held_keys.clear();
       input->held_key_synthetic_modifiers.clear();
       release_attempts.reserve(std::min(input->pending_key_releases.size(), RELEASE_RETRY_BATCH_LIMIT));
@@ -1212,6 +1282,9 @@ namespace input {
           break;
         }
       }
+    }
+    if (cancel_repeat) {
+      cancel_key_repeat();
     }
     for (const auto client_kpid : release_attempts) {
       attempt_key_release(input, client_kpid);
@@ -1962,6 +2035,7 @@ namespace input {
         if (state.active_count == 0) {
           ++state.pending_release_count;
           input->pending_button_releases[button] = true;
+          input->pending_button_release_desktops[button] = 0;
           input->pending_button_release_epochs[button] = state.release_epoch;
           attempt_release = true;
 
@@ -2111,6 +2185,7 @@ namespace input {
             state.pending_release_count = 1;
           }
           input->pending_button_releases[button] = true;
+          input->pending_button_release_desktops[button] = 0;
           input->pending_button_release_epochs[button] = state.release_epoch;
           attempt_release = true;
         }
@@ -2147,6 +2222,7 @@ namespace input {
               }
               state.pending_release_count = 1;
               input->pending_button_releases[BUTTON_RIGHT] = true;
+              input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
               input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
               schedule_retry = true;
             }
@@ -2637,10 +2713,9 @@ namespace input {
 
       if (action == key_press_action_e::SHARED_ACTIVE) {
         // Another session already holds this backend key; share ownership without
-        // resending keydown, but hand repeat ownership to the newly held key.
+        // resending keydown or taking repeat ownership from the existing holder.
         input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid};
         input->held_key_synthetic_modifiers[client_kpid] = synthetic_modifiers;
-        schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
         update_shortcutFlags(&input->shortcutFlags, host_key, false);
         return;
       }
@@ -2721,6 +2796,7 @@ namespace input {
         }
       }
 
+      bool cancel_repeat_if_unheld = false;
       if (key_repeat_owned_by(input.get(), client_kpid)) {
         if (has_alias_hold) {
           const auto modifier_it = input->held_key_synthetic_modifiers.find(alias_client_kpid);
@@ -2734,12 +2810,13 @@ namespace input {
             alias_synthetic_modifiers
           );
         } else {
-          cancel_key_repeat();
+          cancel_repeat_if_unheld = true;
         }
       }
       input->held_key_synthetic_modifiers.erase(client_kpid);
 
       bool needs_release_attempt = false;
+      bool cancel_repeat_now = false;
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
         auto sit = key_press.find(released.backend_kpid);
@@ -2755,6 +2832,13 @@ namespace input {
             needs_release_attempt = true;
           }
         }
+        if (cancel_repeat_if_unheld &&
+            (sit == key_press.end() || sit->second.active_count == 0)) {
+          cancel_repeat_now = true;
+        }
+      }
+      if (cancel_repeat_now) {
+        cancel_key_repeat();
       }
 
       if (needs_release_attempt && !attempt_key_release(input, client_kpid)) {
@@ -4131,8 +4215,12 @@ namespace input {
         input->input_queue.push_back(make_queued_input(std::move(data)));
       };
 
-      if ((incoming_magic == SS_TOUCH_MAGIC && input->touch_cancel_pending) ||
-          (incoming_magic == SS_PEN_MAGIC && input->pen_cancel_pending)) {
+      if (input->teardown) {
+        note_dropped();
+        rejected = true;
+        reset_pending_drop = true;
+      } else if ((incoming_magic == SS_TOUCH_MAGIC && input->touch_cancel_pending) ||
+                 (incoming_magic == SS_PEN_MAGIC && input->pen_cancel_pending)) {
         // The matching contact domain is awaiting cancellation; non-contact input
         // remains admissible while only contact cancellation is pending.
         rejected = true;
@@ -4246,6 +4334,7 @@ namespace input {
       // Leave drain_scheduled for the pending drain task to clear after it
       // observes the empty queue; clearing it here could duplicate ownership.
     }
+    discard_pending_releases_on_teardown(*input);
 
     // Ensure input is synchronous, by using the task_pool. Any pending drain task
     // now observes an empty queue; admissions wait until the release callback runs.

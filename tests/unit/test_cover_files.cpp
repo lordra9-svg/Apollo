@@ -808,3 +808,102 @@ TEST(CoverFileReplaceTest, PosixSymlinkRejectsDotDotThroughRegularFile) {
   GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, PosixSymlinkRejectsTerminalComponentThroughRegularFile) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto subdir = dir / "subdir";
+  std::filesystem::create_directories(subdir);
+  const std::string regular = (dir / "other.png").string();
+  {
+    std::ofstream out(regular, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  const std::string valid_target = (subdir / "cover.png").string();
+  {
+    std::ofstream out(valid_target, std::ios::binary | std::ios::trunc);
+    out << "old-valid";
+  }
+
+  std::error_code ec;
+  const std::string dot_link = (dir / "dot-link.png").string();
+  const std::string slash_link = (dir / "slash-link.png").string();
+  const std::string valid_link = (dir / "valid-link.png").string();
+  std::filesystem::create_symlink("other.png/.", dot_link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create dot symlink: " << ec.message();
+  }
+  std::filesystem::create_symlink("other.png/", slash_link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create trailing-slash symlink: " << ec.message();
+  }
+  std::filesystem::create_symlink("subdir/./cover.png", valid_link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create valid dot-path symlink: " << ec.message();
+  }
+
+  const auto make_temp = [&](const std::string &link_path) {
+    const std::string temp = http::make_temp_file_path(link_path);
+    ensure_parent_directory(temp);
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+    return temp;
+  };
+
+  EXPECT_FALSE(http::replace_file(make_temp(dot_link), dot_link));
+  EXPECT_FALSE(http::replace_file(make_temp(slash_link), slash_link));
+  EXPECT_EQ(read_contents(regular), "old");
+
+  const std::string valid_temp = make_temp(valid_link);
+  ASSERT_TRUE(http::replace_file(valid_temp, valid_link));
+  EXPECT_EQ(read_contents(valid_target), "new");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, PosixSymlinkRequiresDirectorySearchPermission) {
+#ifndef _WIN32
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Root bypasses directory search permission";
+  }
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto blocked_dir = dir / "blocked";
+  std::filesystem::create_directories(blocked_dir);
+  const std::string target = (blocked_dir / "cover.png").string();
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  const std::string link = (dir / "cover-link.png").string();
+  std::error_code ec;
+  std::filesystem::create_symlink("blocked/cover.png", link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+
+  const std::string temp = http::make_temp_file_path(link);
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  ASSERT_EQ(::chmod(blocked_dir.c_str(), 0), 0);
+  EXPECT_FALSE(http::replace_file(temp, link));
+  ASSERT_EQ(::chmod(blocked_dir.c_str(), 0700), 0);
+  EXPECT_EQ(read_contents(target), "old");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
