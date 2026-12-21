@@ -768,3 +768,43 @@ TEST(CoverFileReplaceTest, PosixRelativeSymlinkTargetResolvesFromCwd) {
   GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, PosixSymlinkRejectsDotDotThroughRegularFile) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const auto regular = dir / "regular";
+  const auto other = dir / "other.png";
+  const auto link = dir / "cover-link.png";
+  {
+    std::ofstream out(regular, std::ios::binary | std::ios::trunc);
+    out << "not-a-directory";
+  }
+  {
+    std::ofstream out(other, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink("regular/../other.png", link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+
+  const std::string temp = http::make_temp_file_path(link.string());
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  EXPECT_FALSE(http::replace_file(temp, link.string()));
+  EXPECT_EQ(read_contents(other.string()), "old");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}

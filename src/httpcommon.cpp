@@ -419,8 +419,18 @@ namespace {
         continue;
       }
       if (part == "..") {
-        if (!current.empty() && current != current.root_path()) {
-          current = current.parent_path();
+        if (!current.empty()) {
+          struct stat current_stat {};
+          if (::lstat(current.c_str(), &current_stat) != 0) {
+            return false;
+          }
+          if (!S_ISDIR(current_stat.st_mode)) {
+            errno = ENOTDIR;
+            return false;
+          }
+          if (current != current.root_path()) {
+            current = current.parent_path();
+          }
         }
         continue;
       }
@@ -1050,7 +1060,8 @@ namespace http {
         ::close(target_fd);
         return false;
       }
-      // Residual micro-race after this check when no atomic exchange is available.
+      // Existing-destination fallback has no portable no-clobber exchange primitive;
+      // keep the identity check above and document the residual check-to-rename race.
       std::error_code ec;
       std::filesystem::rename(work_temp_file, publish_path, ec);
       if (ec) {
@@ -1147,8 +1158,24 @@ namespace http {
         return false;
       }
 
-      // Fallback for platforms/filesystems without exclusive rename. Never replace
-      // a destination that appeared after authorization.
+      // Fallback for platforms/filesystems without exclusive rename. Publish by
+      // hard link first so an existing destination fails atomically with EEXIST.
+      if (::link(work_temp_file.c_str(), publish_path.c_str()) == 0) {
+        cleanup_staging_inode(work_temp_file, staged_stat);
+        if (have_original_temp_stat) {
+          cleanup_staging_inode(temp_file, original_temp_stat);
+        }
+        cleanup_work_temp.disable();
+        return true;
+      }
+      const int link_error = errno;
+      if (link_error != EPERM && link_error != EOPNOTSUPP && link_error != ENOTSUP && link_error != ENOSYS) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: hard-link publication failed: "sv << std::strerror(link_error);
+        return false;
+      }
+
+      // Residual fallback for filesystems that do not support hard links: check
+      // absence immediately before rename; a racing creator can still be replaced.
       struct stat existing_stat {};
       if (::lstat(publish_path.c_str(), &existing_stat) == 0) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination appeared before publication"sv;
@@ -1159,7 +1186,6 @@ namespace http {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << std::strerror(err);
         return false;
       }
-      // Residual micro-race after this absence check without atomic exclusive rename.
       std::error_code ec;
       std::filesystem::rename(work_temp_file, publish_path, ec);
       if (ec) {
