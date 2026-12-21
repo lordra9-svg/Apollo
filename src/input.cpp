@@ -103,6 +103,7 @@ namespace input {
     key_press_id_t backend_kpid {};
     std::uint64_t epoch {};
     std::uint64_t desktop_identity {};
+    bool attempted {};
   };
 
   struct key_press_state_t {
@@ -807,6 +808,16 @@ namespace input {
     return false;
   }
 
+  bool has_unattempted_releases_locked(const input_t &input) {
+    for (const auto &[client_kpid, pending] : input.pending_key_releases) {
+      (void) client_kpid;
+      if (!pending.attempted) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void prune_key_press_state_locked(key_press_id_t backend_kpid) {
     auto it = key_press.find(backend_kpid);
     if (it != key_press.end() && it->second.active_count == 0 && it->second.pending_release_count == 0) {
@@ -866,6 +877,7 @@ namespace input {
         }
       }
 
+      pit->second.attempted = true;
       const bool delivered = platf_input.get() &&
         platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid));
       if (!delivered) {
@@ -1096,6 +1108,17 @@ namespace input {
       return;
     }
     if (teardown) {
+      bool unattempted = false;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        unattempted = has_unattempted_releases_locked(*input);
+      }
+      if (unattempted) {
+        // Continue bounded batches while any release has not yet been attempted.
+        // Failed releases are marked attempted and do not extend this loop.
+        retry_pending_releases(input, true);
+        return;
+      }
       bool run_pass = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -1105,8 +1128,8 @@ namespace input {
         }
       }
       if (run_pass) {
-        // Allow one bounded teardown pass so departing-session releases can drain,
-        // then clear pending flags and stop retaining the context in retry tasks.
+        // Allow one bounded teardown pass for failed releases, then clear pending
+        // flags and stop retaining the context in retry tasks.
         retry_pending_releases(input, false);
       }
       discard_pending_releases(*input);
@@ -2205,26 +2228,6 @@ namespace input {
       return;
     }
 
-    auto restore_superseded_pending = [&]() {
-      bool attempt_release = false;
-      {
-        std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
-        auto &state = mouse_press[button];
-        if (state.release_epoch == superseded_epoch && state.active_count == 0) {
-          if (state.pending_release_count == 0) {
-            state.pending_release_count = 1;
-          }
-          input->pending_button_releases[button] = true;
-          input->pending_button_release_desktops[button] = 0;
-          input->pending_button_release_epochs[button] = state.release_epoch;
-          attempt_release = true;
-        }
-      }
-      if (attempt_release && !attempt_button_release(input, button)) {
-        schedule_release_retry(input);
-      }
-    };
-
     if (button == BUTTON_RIGHT) {
       bool left_delay_pending = false;
       {
@@ -2234,9 +2237,8 @@ namespace input {
       if (left_delay_pending) {
         const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false);
         if (!down_ok) {
-          if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
-            restore_superseded_pending();
-          }
+          // Do not synthesize an up after a failed fresh down when the superseded
+          // pending release belonged to a different or unknown desktop.
           return;
         }
         const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
@@ -2270,9 +2272,8 @@ namespace input {
 
     const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, button, false);
     if (!down_ok) {
-      if (action == mouse_press_action_e::RESUMED_AFTER_PENDING) {
-        restore_superseded_pending();
-      }
+      // Do not synthesize an up after a failed fresh down when the superseded
+      // pending release belonged to a different or unknown desktop.
       return;
     }
 
@@ -2671,7 +2672,6 @@ namespace input {
         FRESH_DOWN,
       };
       auto action = key_press_action_e::FRESH_DOWN;
-      std::uint64_t superseded_epoch = 0;
       bool same_session_alias = false;
 
       {
@@ -2717,7 +2717,6 @@ namespace input {
             // Known different or unknown desktop identity must issue a fresh keydown.
             state_it->second.release_epoch = ++key_release_epoch_counter;
             state_it->second.pending_release_count = 0;
-            superseded_epoch = state_it->second.release_epoch;
             erase_local_backend_pending();
             action = key_press_action_e::RESUMED_AFTER_PENDING;
           } else {
@@ -2745,7 +2744,6 @@ namespace input {
           // retries and take fresh ownership with a new keydown.
           state_it->second.release_epoch = ++key_release_epoch_counter;
           state_it->second.pending_release_count = 0;
-          superseded_epoch = state_it->second.release_epoch;
           erase_local_backend_pending();
           action = key_press_action_e::RESUMED_AFTER_PENDING;
         } else {
@@ -2776,27 +2774,9 @@ namespace input {
       }
 
       if (!send_key_and_modifiers(host_key, false, packet->flags, synthetic_modifiers)) {
-        if (action == key_press_action_e::RESUMED_AFTER_PENDING) {
-          bool attempt_release = false;
-          {
-            std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
-            auto sit = key_press.find(backend_kpid);
-            if (sit != key_press.end() && sit->second.release_epoch == superseded_epoch && sit->second.active_count == 0) {
-              if (sit->second.pending_release_count == 0) {
-                sit->second.pending_release_count = 1;
-              }
-              input->pending_key_releases[client_kpid] = pending_key_release_t {
-                host_kpid,
-                backend_kpid,
-                sit->second.release_epoch,
-              };
-              attempt_release = true;
-            }
-          }
-          if (attempt_release && !attempt_key_release(input, client_kpid)) {
-            schedule_release_retry(input);
-          }
-        }
+        // The fresh keydown was not delivered. The superseded pending release was
+        // tied to a different or unknown desktop, so conservatively discard it
+        // instead of synthesizing an up with an unset-identity pending record.
         return;
       }
 

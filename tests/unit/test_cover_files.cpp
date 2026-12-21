@@ -1065,6 +1065,7 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
   const std::wstring target_sddl = read_dacl_sddl(std::filesystem::path(target).wstring());
   ASSERT_FALSE(target_sddl.empty());
   EXPECT_NE(target_sddl.find(L";;;WD)"), std::wstring::npos);
+  EXPECT_EQ(target_sddl.rfind(L"D:P", 0), std::wstring::npos);
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

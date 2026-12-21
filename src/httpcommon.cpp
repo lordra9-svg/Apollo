@@ -1031,7 +1031,7 @@ namespace http {
     const DWORD set_acl_result = SetNamedSecurityInfoW(
       const_cast<LPWSTR>(temp_path.c_str()),
       SE_FILE_OBJECT,
-      DACL_SECURITY_INFORMATION,
+      DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
       nullptr,
       nullptr,
       probe_dacl,
