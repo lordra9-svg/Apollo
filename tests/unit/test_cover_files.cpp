@@ -959,6 +959,83 @@ TEST(CoverFileReplaceTest, StagingRemainsWritableWithRestrictiveDefaultAcl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, AbsentTargetReplacesStaleInheritedAclWithProbeAcl) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  auto build_acl = [](std::vector<char> &acl, std::size_t entries) {
+    acl.assign(4 + entries * 8, 0);
+    const std::uint32_t version = 2;
+    std::memcpy(acl.data(), &version, sizeof(version));
+  };
+  auto put_entry = [](std::vector<char> &acl, std::size_t index, std::uint16_t tag, std::uint16_t perm, std::uint32_t id) {
+    const std::size_t offset = 4 + index * 8;
+    std::memcpy(acl.data() + offset, &tag, sizeof(tag));
+    std::memcpy(acl.data() + offset + 2, &perm, sizeof(perm));
+    std::memcpy(acl.data() + offset + 4, &id, sizeof(id));
+  };
+  constexpr std::uint32_t ACL_UNDEFINED_ID = 0xFFFFFFFFu;
+  constexpr std::uint32_t NAMED_UID = 65534u;
+
+  std::vector<char> old_default_acl;
+  build_acl(old_default_acl, 5);
+  put_entry(old_default_acl, 0, 0x01, 6, ACL_UNDEFINED_ID);  // ACL_USER_OBJ: rw-
+  put_entry(old_default_acl, 1, 0x02, 6, NAMED_UID);  // ACL_USER: rw-
+  put_entry(old_default_acl, 2, 0x04, 4, ACL_UNDEFINED_ID);  // ACL_GROUP_OBJ: r--
+  put_entry(old_default_acl, 3, 0x10, 6, ACL_UNDEFINED_ID);  // ACL_MASK: rw-
+  put_entry(old_default_acl, 4, 0x20, 0, ACL_UNDEFINED_ID);  // ACL_OTHER: ---
+  if (::setxattr(dir.c_str(), "system.posix_acl_default", old_default_acl.data(), old_default_acl.size(), 0) != 0) {
+    const int err = errno;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Filesystem does not support POSIX default ACL xattrs: " << std::strerror(err);
+  }
+
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  // Change the directory default ACL after staging was created. The probe in
+  // replace_file observes this new policy; staging must not publish with the old
+  // named-user grant. Actual access checks as another uid require privilege, so
+  // verify the published ACL no longer contains the old named-user entry.
+  std::vector<char> new_default_acl;
+  build_acl(new_default_acl, 3);
+  put_entry(new_default_acl, 0, 0x01, 4, ACL_UNDEFINED_ID);  // ACL_USER_OBJ: r--
+  put_entry(new_default_acl, 1, 0x04, 0, ACL_UNDEFINED_ID);  // ACL_GROUP_OBJ: ---
+  put_entry(new_default_acl, 2, 0x20, 0, ACL_UNDEFINED_ID);  // ACL_OTHER: ---
+  ASSERT_EQ(::setxattr(dir.c_str(), "system.posix_acl_default", new_default_acl.data(), new_default_acl.size(), 0), 0);
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  EXPECT_EQ(read_contents(target), "new");
+
+  const ssize_t after_size = ::getxattr(target.c_str(), "system.posix_acl_access", nullptr, 0);
+  if (after_size > 0) {
+    std::vector<char> after_acl(static_cast<std::size_t>(after_size));
+    ASSERT_EQ(::getxattr(target.c_str(), "system.posix_acl_access", after_acl.data(), after_acl.size()), after_size);
+    ASSERT_GE(after_acl.size(), 4u);
+    const auto count = (after_acl.size() - 4) / 8;
+    for (std::size_t i = 0; i < count; ++i) {
+      std::uint16_t tag = 0;
+      std::memcpy(&tag, after_acl.data() + 4 + i * 8, sizeof(tag));
+      EXPECT_NE(tag, 0x02) << "stale named-user ACL entry survived on published cover";
+    }
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only inherited ACL replacement check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

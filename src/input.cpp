@@ -297,6 +297,7 @@ namespace input {
     bool left_release_right_click_motion_delivered {};
     std::uint64_t left_release_generation {};
     bool release_retry_scheduled {};
+    bool release_retry_teardown_passed {};
     bool touch_cancel_pending {};
     bool pen_cancel_pending {};
     std::uint8_t accepted_pen_buttons {};
@@ -991,22 +992,25 @@ namespace input {
   }
 
   void process_release_retry(std::shared_ptr<input_t> input);
-  void retry_pending_releases(const std::shared_ptr<input_t> &input);
+  void retry_pending_releases(const std::shared_ptr<input_t> &input, bool reschedule);
   void schedule_release_retry(const std::shared_ptr<input_t> &input);
 
   void schedule_release_retry(const std::shared_ptr<input_t> &input) {
     bool platform_gone = false;
+    bool teardown_done = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!platf_input.get()) {
         platform_gone = true;
+      } else if (input->teardown && input->release_retry_teardown_passed) {
+        teardown_done = true;
       } else if (input->release_retry_scheduled || !has_pending_releases_locked(*input)) {
         return;
       } else {
         input->release_retry_scheduled = true;
       }
     }
-    if (platform_gone) {
+    if (platform_gone || teardown_done) {
       discard_pending_releases(*input);
       return;
     }
@@ -1015,7 +1019,7 @@ namespace input {
     }, 50ms);
   }
 
-  void retry_pending_releases(const std::shared_ptr<input_t> &input) {
+  void retry_pending_releases(const std::shared_ptr<input_t> &input, bool reschedule) {
     std::vector<key_press_id_t> key_releases;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -1073,23 +1077,43 @@ namespace input {
       }
     }
 
-    schedule_release_retry(input);
+    if (reschedule) {
+      schedule_release_retry(input);
+    }
   }
 
   void process_release_retry(std::shared_ptr<input_t> input) {
     bool platform_gone = false;
+    bool teardown = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->release_retry_scheduled = false;
       platform_gone = !platf_input.get();
+      teardown = input->teardown;
     }
     if (platform_gone) {
       discard_pending_releases(*input);
       return;
     }
-    // Retries continue during active sessions and teardown while platform input
-    // exists so departing-session releases can drain in bounded batches.
-    retry_pending_releases(input);
+    if (teardown) {
+      bool run_pass = false;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        if (!input->release_retry_teardown_passed) {
+          input->release_retry_teardown_passed = true;
+          run_pass = true;
+        }
+      }
+      if (run_pass) {
+        // Allow one bounded teardown pass so departing-session releases can drain,
+        // then clear pending flags and stop retaining the context in retry tasks.
+        retry_pending_releases(input, false);
+      }
+      discard_pending_releases(*input);
+      return;
+    }
+    // Live-session retries continue until pending releases drain.
+    retry_pending_releases(input, true);
   }
 
   void inject_deferred_right_click(const std::shared_ptr<input_t> &input) {

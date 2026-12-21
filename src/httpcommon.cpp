@@ -1273,14 +1273,14 @@ namespace http {
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
     } else {
-      // Learn normal new-file permissions (and inherited ACL on macOS) from a
-      // unique sibling probe instead of touching the shared destination path.
+      // Learn normal new-file permissions and inherited ACL from a unique
+      // sibling probe instead of touching the shared destination path.
       const std::filesystem::path target_path {publish_path};
       const std::filesystem::path parent = target_path.parent_path();
       const std::string probe_name = ".probe-" + uuid_util::uuid_t::generate().string();
       const std::string probe_path = (parent.empty() ? std::filesystem::path(probe_name) : (parent / probe_name)).string();
 
-      const int probe_fd = ::open(probe_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+      const int probe_fd = ::open(probe_path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
       if (probe_fd < 0) {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't create probe ["sv << probe_path << "]: "sv << std::strerror(err);
@@ -1294,7 +1294,6 @@ namespace http {
         BOOST_LOG(error) << "Couldn't stat probe ["sv << probe_path << "]: "sv << std::strerror(err);
         return false;
       }
-      ::close(probe_fd);
 
       struct stat staged_stat {};
       bool new_ok = true;
@@ -1311,21 +1310,20 @@ namespace http {
         } else {
           work_temp_stat = staged_stat;
           have_work_temp_stat = true;
-          if (::fchmod(temp_fd, probe_stat.st_mode & 07777) != 0) {
+          // Staging may have inherited a different ACL than the probe if the
+          // destination directory's default policy changed. Copy the probe ACL
+          // before restoring the probe mode/mask, matching existing-target order.
+          if (!copy_posix_acl(probe_fd, temp_fd, probe_path, work_temp_file)) {
+            new_ok = false;
+          } else if (::fchmod(temp_fd, probe_stat.st_mode & 07777) != 0) {
             const int err = errno;
             BOOST_LOG(error) << "Couldn't set permissions for ["sv << file << "]: "sv << std::strerror(err);
             new_ok = false;
           }
-  #if defined(__APPLE__)
-          else if (!copy_posix_acl(-1, -1, probe_path, work_temp_file)) {
-            // Staging lives in a cleared-ACL directory, while the probe inherited
-            // the destination directory's ACL. Copy that policy onto staging.
-            new_ok = false;
-          }
-  #endif
         }
         ::close(temp_fd);
       }
+      ::close(probe_fd);
       if (::unlink(probe_path.c_str()) != 0) {
         const int err = errno;
         BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
