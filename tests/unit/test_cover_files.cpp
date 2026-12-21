@@ -600,3 +600,101 @@ TEST(CoverFileReplaceTest, PosixSymlinkCreatesMissingReferent) {
   GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, PosixSymlinkResolvesDotDotInFilesystemOrder) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto child_dir = dir / "real" / "child";
+  std::filesystem::create_directories(child_dir);
+  const std::string target = (dir / "real" / "cover.png").string();
+  const std::string alias = (dir / "alias").string();
+  const std::string link = (dir / "cover-link.png").string();
+  const std::string temp = http::make_temp_file_path(link);
+
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink("real/child", alias, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create directory symlink: " << ec.message();
+  }
+  std::filesystem::create_symlink("alias/../cover.png", link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create cover symlink: " << ec.message();
+  }
+
+  ASSERT_TRUE(http::replace_file(temp, link));
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_EQ(read_contents(target), "new");
+  EXPECT_EQ(read_contents(link), "new");
+  EXPECT_FALSE(std::filesystem::exists(dir / "cover.png"));
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, PosixSymlinkFollowLimitIsForty) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+
+  const auto make_chain = [&](const std::string &target_name, int link_count, const std::string &prefix) {
+    const std::string target = (dir / target_name).string();
+    {
+      std::ofstream out(target, std::ios::binary | std::ios::trunc);
+      out << "old";
+    }
+    for (int i = 0; i < link_count; ++i) {
+      const std::string link = (dir / (prefix + std::to_string(i) + ".png")).string();
+      const std::string destination = i + 1 == link_count ? target_name : (prefix + std::to_string(i + 1) + ".png");
+      std::error_code ec;
+      std::filesystem::create_symlink(destination, link, ec);
+      if (ec) {
+        return std::string {};
+      }
+    }
+    return (dir / (prefix + "0.png")).string();
+  };
+
+  const std::string accepted_link = make_chain("accepted.png", 40, "a");
+  ASSERT_FALSE(accepted_link.empty());
+  const std::string accepted_temp = http::make_temp_file_path(accepted_link);
+  ensure_parent_directory(accepted_temp);
+  {
+    std::ofstream out(accepted_temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+  ASSERT_TRUE(http::replace_file(accepted_temp, accepted_link));
+  EXPECT_EQ(read_contents((dir / "accepted.png").string()), "new");
+
+  const std::string rejected_link = make_chain("rejected.png", 41, "b");
+  ASSERT_FALSE(rejected_link.empty());
+  const std::string rejected_temp = http::make_temp_file_path(rejected_link);
+  ensure_parent_directory(rejected_temp);
+  {
+    std::ofstream out(rejected_temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+  EXPECT_FALSE(http::replace_file(rejected_temp, rejected_link));
+  EXPECT_EQ(read_contents((dir / "rejected.png").string()), "old");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
