@@ -1153,8 +1153,11 @@ namespace confighttp {
       } else {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
         const std::string temp_path = http::make_temp_file_path(path);
+        bool retained_temp_path = false;
         auto cleanup_temp = util::fail_guard([&]() {
-          http::cleanup_staging_file(temp_path);
+          if (!retained_temp_path) {
+            http::cleanup_staging_file(temp_path);
+          }
         });
         {
           std::FILE *imgfile = http::open_staging_file(temp_path);
@@ -1176,7 +1179,7 @@ namespace confighttp {
             return;
           }
         }
-        if (!http::replace_file(temp_path, path)) {
+        if (!http::replace_file(temp_path, path, &retained_temp_path)) {
           BOOST_LOG(warning) << "UploadCover: Couldn't replace ["sv << path << ']';
           bad_request(response, request, "Failed to save cover");
           return;

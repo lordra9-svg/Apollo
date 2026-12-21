@@ -370,13 +370,13 @@ namespace {
   #endif
   }
 
-  void rescue_displaced_staging_path(const std::string &path, const struct stat &staged_stat) {
+  bool rescue_displaced_staging_path(const std::string &path, const struct stat &staged_stat) {
     if (path_matches_stat(path, staged_stat)) {
-      return;
+      return true;
     }
     struct stat current {};
     if (::lstat(path.c_str(), &current) != 0) {
-      return;
+      return true;
     }
     const auto parent = std::filesystem::path(path).parent_path();
     const std::string rescue_name = ".rescued-" + uuid_util::uuid_t::generate().string();
@@ -385,9 +385,10 @@ namespace {
     std::filesystem::rename(path, rescue_path, ec);
     if (ec) {
       BOOST_LOG(error) << "Couldn't retain displaced cover file [" << path << "]: " << ec.message();
-    } else {
-      BOOST_LOG(warning) << "Retained displaced cover file [" << rescue_path << "]";
+      return false;
     }
+    BOOST_LOG(warning) << "Retained displaced cover file [" << rescue_path << "]";
+    return true;
   }
 
   bool validate_directory_traversal(const std::string &path) {
@@ -888,7 +889,10 @@ namespace http {
 #endif
   }
 
-  bool replace_file(const std::string &temp_file, const std::string &file) {
+  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path) {
+    if (retained_temp_path) {
+      *retained_temp_path = false;
+    }
 #ifdef _WIN32
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {file};
@@ -946,20 +950,55 @@ namespace http {
       BOOST_LOG(error) << "Couldn't create ["sv << file << "]: "sv << placeholder_error;
       return false;
     }
+    BY_HANDLE_FILE_INFORMATION placeholder_info {};
+    if (!GetFileInformationByHandle(placeholder, &placeholder_info)) {
+      const DWORD info_error = GetLastError();
+      CloseHandle(placeholder);
+      BOOST_LOG(error) << "Couldn't identify ["sv << file << "]: "sv << info_error;
+      return false;
+    }
     CloseHandle(placeholder);
+
+    auto matches_placeholder = [&](const std::filesystem::path &path) {
+      HANDLE check = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+      );
+      if (check == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+      BY_HANDLE_FILE_INFORMATION info {};
+      const bool matches = GetFileInformationByHandle(check, &info) &&
+                           info.dwVolumeSerialNumber == placeholder_info.dwVolumeSerialNumber &&
+                           info.nFileIndexHigh == placeholder_info.nFileIndexHigh &&
+                           info.nFileIndexLow == placeholder_info.nFileIndexLow;
+      CloseHandle(check);
+      return matches;
+    };
 
     const std::filesystem::path backup_path {make_temp_file_path(file)};
     if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-      if (!DeleteFileW(backup_path.c_str())) {
-        BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+      if (matches_placeholder(backup_path)) {
+        if (!DeleteFileW(backup_path.c_str())) {
+          BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        }
       }
       return true;
     }
 
     const DWORD replace_error = GetLastError();
     BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
-    DeleteFileW(backup_path.c_str());
-    DeleteFileW(target_path.c_str());
+    if (matches_placeholder(backup_path) && !DeleteFileW(backup_path.c_str())) {
+      BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+    }
+    if (matches_placeholder(target_path) && !DeleteFileW(target_path.c_str())) {
+      BOOST_LOG(warning) << "Couldn't remove placeholder ["sv << file << "]: "sv << GetLastError();
+    }
     return false;
 #else
     std::string publish_path = file;
@@ -1151,7 +1190,10 @@ namespace http {
             BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication; rollback skipped"sv;
           }
           if (!restored) {
-            rescue_displaced_staging_path(work_temp_file, staged_stat);
+            const bool rescued = rescue_displaced_staging_path(work_temp_file, staged_stat);
+            if (!rescued && work_temp_file == temp_file && retained_temp_path) {
+              *retained_temp_path = true;
+            }
           }
           ::close(target_fd);
           return false;
@@ -1170,29 +1212,12 @@ namespace http {
         return false;
       }
 
-      // Fallback for platforms/filesystems without atomic exchange. Verify the
-      // destination entry still matches the pinned target immediately before rename.
-      if (!path_matches_fd(publish_path, target_fd)) {
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
-        ::close(target_fd);
-        return false;
-      }
-      // Existing-destination fallback has no portable no-clobber exchange primitive;
-      // keep the identity check above and document the residual check-to-rename race.
-      std::error_code ec;
-      std::filesystem::rename(work_temp_file, publish_path, ec);
-      if (ec) {
-        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
-        ::close(target_fd);
-        return false;
-      }
-      cleanup_staging_inode(work_temp_file, staged_stat);
-      if (have_original_temp_stat) {
-        cleanup_staging_inode(temp_file, original_temp_stat);
-      }
-      cleanup_work_temp.disable();
+      // Existing-destination replacement requires atomic exchange so a concurrent
+      // successor cannot be overwritten by a check-to-rename race. Fail closed when
+      // the filesystem cannot perform an atomic exchange.
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: atomic exchange is unsupported on this filesystem"sv;
       ::close(target_fd);
-      return true;
+      return false;
     } else if (errno != ENOENT) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
@@ -1382,8 +1407,11 @@ namespace http {
       cleanup_staging_file(temp_file);
       return false;
     }
-    if (!replace_file(temp_file, file)) {
-      cleanup_staging_file(temp_file);
+    bool retained_temp_path = false;
+    if (!replace_file(temp_file, file, &retained_temp_path)) {
+      if (!retained_temp_path) {
+        cleanup_staging_file(temp_file);
+      }
       return false;
     }
     return true;

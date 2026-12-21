@@ -2137,8 +2137,10 @@ namespace input {
       if (has_local_pending && state_pending && state.active_count == 0 && state.release_epoch == local_epoch) {
         const auto saved_desktop = input->pending_button_release_desktops[button];
         const auto current_desktop = saved_desktop != 0 ? platf::input_desktop_identity() : 0;
-        if (saved_desktop != 0 && current_desktop != 0 && current_desktop != saved_desktop) {
-          // Reclaiming on a known different desktop must issue a fresh button-down.
+        const bool same_known_desktop =
+          saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
+        if (!same_known_desktop) {
+          // Known different or unknown desktop identity must issue a fresh button-down.
           state.release_epoch = ++mouse_release_epoch_counter;
           state.pending_release_count = 0;
           superseded_epoch = state.release_epoch;
@@ -2685,8 +2687,10 @@ namespace input {
             state_it->second.release_epoch == local_pending_epoch) {
           const auto saved_desktop = local_pending->second.desktop_identity;
           const auto current_desktop = saved_desktop != 0 ? platf::input_desktop_identity() : 0;
-          if (saved_desktop != 0 && current_desktop != 0 && current_desktop != saved_desktop) {
-            // Reclaiming on a known different desktop must issue a fresh keydown.
+          const bool same_known_desktop =
+            saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
+          if (!same_known_desktop) {
+            // Known different or unknown desktop identity must issue a fresh keydown.
             state_it->second.release_epoch = ++key_release_epoch_counter;
             state_it->second.pending_release_count = 0;
             superseded_epoch = state_it->second.release_epoch;
