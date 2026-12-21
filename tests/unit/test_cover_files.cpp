@@ -84,6 +84,36 @@ namespace {
     LocalFree(sd);
     return result;
   }
+
+  bool apply_protected_dacl(const std::wstring &path, const wchar_t *sddl_text) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl_text,
+          SDDL_REVISION_1,
+          &sd,
+          nullptr)) {
+      return false;
+    }
+    PACL dacl = nullptr;
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    if (!GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) || !dacl_present) {
+      LocalFree(sd);
+      return false;
+    }
+    std::wstring mutable_path = path;
+    const DWORD result = SetNamedSecurityInfoW(
+      mutable_path.data(),
+      SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+      nullptr,
+      nullptr,
+      dacl,
+      nullptr
+    );
+    LocalFree(sd);
+    return result == ERROR_SUCCESS;
+  }
 #endif
 
 #if defined(__APPLE__)
@@ -473,5 +503,39 @@ TEST(CoverFileReplaceTest, ReplaceFilePreservesRestrictiveWindowsDacl) {
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "Windows-only DACL preservation check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, ReplaceFileRejectsExistingTargetWithoutWriteAccess) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  const std::wstring target_wide = std::filesystem::path(target).wstring();
+  // Owner may read (and delete via the directory) but has no write-data access.
+  ASSERT_TRUE(apply_protected_dacl(target_wide, L"D:P(A;;FR;;;OW)(A;;FA;;;SY)"));
+  const std::wstring target_dacl_before = read_dacl_sddl(target_wide);
+  ASSERT_FALSE(target_dacl_before.empty());
+
+  EXPECT_FALSE(http::replace_file(temp, target));
+  EXPECT_EQ(read_contents(target), "old");
+  EXPECT_EQ(read_dacl_sddl(target_wide), target_dacl_before);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only write-access check";
 #endif
 }

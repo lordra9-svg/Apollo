@@ -104,45 +104,33 @@ namespace {
 
 #ifndef _WIN32
   #if defined(__linux__)
-    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
-      (void) temp_file;
+    bool read_linux_acl(int target_fd, const std::string &file, std::vector<char> &acl, bool &present) {
+      present = false;
+      acl.clear();
       constexpr const char *acl_xattr = "system.posix_acl_access";
       auto acl_supported = [](int err) {
         return err == EOPNOTSUPP || err == ENOTSUP;
-      };
-      auto clear_inherited_acl = [&]() {
-        if (::fremovexattr(temp_fd, acl_xattr) != 0) {
-          const int err = errno;
-          if (err != ENODATA && !acl_supported(err)) {
-            BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(err);
-            return false;
-          }
-        }
-        return true;
       };
 
       const ssize_t acl_size = ::fgetxattr(target_fd, acl_xattr, nullptr, 0);
       if (acl_size < 0) {
         const int err = errno;
-        if (err == ENODATA) {
-          return clear_inherited_acl();
-        }
-        if (acl_supported(err)) {
-          // Filesystem has no POSIX ACL support; there is no ACL metadata to preserve.
+        if (err == ENODATA || acl_supported(err)) {
           return true;
         }
         BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
         return false;
       }
       if (acl_size == 0) {
-        return clear_inherited_acl();
+        return true;
       }
 
-      std::vector<char> acl(static_cast<std::size_t>(acl_size));
+      acl.resize(static_cast<std::size_t>(acl_size));
       const ssize_t read_size = ::fgetxattr(target_fd, acl_xattr, acl.data(), acl.size());
       if (read_size < 0) {
         const int err = errno;
         if (acl_supported(err)) {
+          acl.clear();
           return true;
         }
         BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
@@ -151,6 +139,26 @@ namespace {
       if (static_cast<std::size_t>(read_size) != acl.size()) {
         BOOST_LOG(error) << "Couldn't preserve ACL for [" << file << "]: ACL changed while reading";
         return false;
+      }
+      present = true;
+      return true;
+    }
+
+    bool write_linux_acl(const std::vector<char> &acl, bool present, int temp_fd, const std::string &file) {
+      constexpr const char *acl_xattr = "system.posix_acl_access";
+      auto acl_supported = [](int err) {
+        return err == EOPNOTSUPP || err == ENOTSUP;
+      };
+
+      if (!present) {
+        if (::fremovexattr(temp_fd, acl_xattr) != 0) {
+          const int err = errno;
+          if (err != ENODATA && !acl_supported(err)) {
+            BOOST_LOG(error) << "Couldn't clear inherited ACL for [" << file << "]: " << std::strerror(err);
+            return false;
+          }
+        }
+        return true;
       }
       if (::fsetxattr(temp_fd, acl_xattr, acl.data(), acl.size(), 0) != 0) {
         const int err = errno;
@@ -162,13 +170,38 @@ namespace {
       }
       return true;
     }
+
+    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
+      (void) temp_file;
+      std::vector<char> acl;
+      bool present = false;
+      if (!read_linux_acl(target_fd, file, acl, present)) {
+        return false;
+      }
+      return write_linux_acl(acl, present, temp_fd, file);
+    }
+
+    bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
+      signature.clear();
+      std::vector<char> acl;
+      bool present = false;
+      if (!read_linux_acl(target_fd, file, acl, present)) {
+        return false;
+      }
+      if (present) {
+        signature.assign(acl.data(), acl.size());
+      }
+      return true;
+    }
   #elif defined(__APPLE__)
-    bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
+    bool copy_posix_acl(int target_fd, int temp_fd, const std::string &file, const std::string &temp_file) {
       auto acl_supported = [](int err) {
         return err == EOPNOTSUPP || err == ENOTSUP;
       };
 
-      acl_t target_acl = ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
+      acl_t target_acl = target_fd >= 0
+        ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED)
+        : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
       if (!target_acl) {
         const int err = errno;
         if (acl_supported(err)) {
@@ -192,7 +225,9 @@ namespace {
         }
       }
 
-      const int result = ::acl_set_file(temp_file.c_str(), ACL_TYPE_EXTENDED, acl_to_set);
+      const int result = temp_fd >= 0
+        ? ::acl_set_fd_np(temp_fd, acl_to_set, ACL_TYPE_EXTENDED)
+        : ::acl_set_file(temp_file.c_str(), ACL_TYPE_EXTENDED, acl_to_set);
       const int err = result == 0 ? 0 : errno;
       ::acl_free(acl_to_set);
       if (result != 0) {
@@ -204,11 +239,52 @@ namespace {
       }
       return true;
     }
+
+    bool read_posix_acl_signature(int target_fd, const std::string &file, std::string &signature) {
+      signature.clear();
+      auto acl_supported = [](int err) {
+        return err == EOPNOTSUPP || err == ENOTSUP;
+      };
+
+      acl_t acl = target_fd >= 0
+        ? ::acl_get_fd_np(target_fd, ACL_TYPE_EXTENDED)
+        : ::acl_get_file(file.c_str(), ACL_TYPE_EXTENDED);
+      if (!acl) {
+        const int err = errno;
+        if (err == ENOENT || acl_supported(err)) {
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't read ACL for [" << file << "]: " << std::strerror(err);
+        return false;
+      }
+
+      ssize_t text_len = 0;
+      char *text = ::acl_to_text(acl, &text_len);
+      const int err = text ? 0 : errno;
+      ::acl_free(acl);
+      if (!text) {
+        if (acl_supported(err)) {
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't serialize ACL for [" << file << "]: " << std::strerror(err);
+        return false;
+      }
+      if (text_len > 0) {
+        signature.assign(text, static_cast<std::size_t>(text_len));
+      }
+      ::acl_free(text);
+      return true;
+    }
   #else
     bool copy_posix_acl(int, int, const std::string &file, const std::string &temp_file) {
       (void) temp_file;
       BOOST_LOG(error) << "Couldn't preserve POSIX ACL for [" << file << "]: unsupported on this platform";
       return false;
+    }
+
+    bool read_posix_acl_signature(int, const std::string &, std::string &signature) {
+      signature.clear();
+      return true;
     }
   #endif
 #endif
@@ -498,6 +574,21 @@ namespace http {
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {file};
     if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      const HANDLE write_check = CreateFileW(
+        target_path.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+      if (write_check == INVALID_HANDLE_VALUE) {
+        const DWORD open_error = GetLastError();
+        BOOST_LOG(error) << "Couldn't open ["sv << file << "] for writing: "sv << open_error;
+        return false;
+      }
+      CloseHandle(write_check);
+
       const std::filesystem::path backup_path {make_temp_file_path(file)};
       if (ReplaceFileW(
             target_path.c_str(),
@@ -533,9 +624,9 @@ namespace http {
     }
     return true;
 #else
-    struct stat target_stat {};
     const int target_fd = ::open(file.c_str(), O_WRONLY | O_CLOEXEC);
     if (target_fd >= 0) {
+      struct stat target_stat {};
       if (::fstat(target_fd, &target_stat) != 0) {
         const int err = errno;
         ::close(target_fd);
@@ -554,23 +645,65 @@ namespace http {
       // Restore ownership, then the destination ACL, and finally the mode/mask.
       // Setting the final mode before copying the ACL could briefly expose staged
       // bytes under broader inherited ACL entries until the ACL replacement lands.
-      bool metadata_ok = true;
-      if (::fchown(temp_fd, target_stat.st_uid, target_stat.st_gid) != 0) {
-        const int err = errno;
-        BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
-        metadata_ok = false;
-      } else if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
-        metadata_ok = false;
-      } else if (::fchmod(temp_fd, target_stat.st_mode & 07777) != 0) {
-        const int err = errno;
-        BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
-        metadata_ok = false;
+      // Re-sample the pinned target and retry if its policy changed mid-apply.
+      constexpr int MAX_POLICY_SYNC_ATTEMPTS = 4;
+      bool synced = false;
+      for (int attempt = 0; attempt < MAX_POLICY_SYNC_ATTEMPTS; ++attempt) {
+        struct stat current_stat {};
+        if (::fstat(target_fd, &current_stat) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't re-stat ["sv << file << "]: "sv << std::strerror(err);
+          break;
+        }
+        std::string acl_before;
+        if (!read_posix_acl_signature(target_fd, file, acl_before)) {
+          break;
+        }
+
+        if (::fchown(temp_fd, current_stat.st_uid, current_stat.st_gid) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
+          break;
+        }
+        if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
+          break;
+        }
+        if (::fchmod(temp_fd, current_stat.st_mode & 07777) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't preserve permissions for ["sv << file << "]: "sv << std::strerror(err);
+          break;
+        }
+
+        struct stat after_stat {};
+        if (::fstat(target_fd, &after_stat) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't re-stat ["sv << file << "]: "sv << std::strerror(err);
+          break;
+        }
+        std::string acl_after;
+        if (!read_posix_acl_signature(target_fd, file, acl_after)) {
+          break;
+        }
+        const bool unchanged =
+          after_stat.st_uid == current_stat.st_uid &&
+          after_stat.st_gid == current_stat.st_gid &&
+          (after_stat.st_mode & 07777) == (current_stat.st_mode & 07777) &&
+          acl_after == acl_before;
+        if (unchanged) {
+          synced = true;
+          break;
+        }
+      }
+      if (!synced) {
+        BOOST_LOG(error) << "Couldn't synchronize metadata for ["sv << file << "]: destination policy changed during replacement"sv;
       }
       ::close(temp_fd);
       ::close(target_fd);
-      if (!metadata_ok) {
+      if (!synced) {
         return false;
       }
+      // A policy change racing after this final sample and before rename cannot be
+      // observed through the pinned old inode; this residual micro-race remains.
     } else if (errno != ENOENT) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
