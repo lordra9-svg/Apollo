@@ -1082,6 +1082,39 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, WindowsSymlinkStagingUsesReferentDirectory) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto referent_dir = dir / "referent-dir";
+  std::filesystem::create_directories(referent_dir);
+  const auto referent_path = referent_dir / "referent.png";
+  const auto relative_link = dir / "relative-link.png";
+  const auto absolute_link = dir / "absolute-link.png";
+
+  std::error_code ec;
+  std::filesystem::create_symlink(std::filesystem::path("referent-dir") / "referent.png", relative_link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create Windows relative symlink: " << ec.message();
+  }
+  std::filesystem::create_symlink(referent_path, absolute_link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create Windows absolute symlink: " << ec.message();
+  }
+
+  const auto relative_temp = std::filesystem::path(http::make_temp_file_path(relative_link.string()));
+  EXPECT_EQ(relative_temp.parent_path(), referent_dir);
+  const auto absolute_temp = std::filesystem::path(http::make_temp_file_path(absolute_link.string()));
+  EXPECT_EQ(absolute_temp.parent_path(), referent_dir);
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only symlink staging directory check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsSymlinkCreatesMissingReferentAndPreservesLink) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

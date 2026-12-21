@@ -773,7 +773,21 @@ namespace http {
   }
 
   std::string make_temp_file_path(const std::string &file) {
-    const std::filesystem::path target {file};
+    std::filesystem::path target {file};
+#ifdef _WIN32
+    {
+      // Windows publication APIs require staging and target on the same volume.
+      // Stage beside the final symlink referent while keeping the link untouched.
+      std::error_code link_ec;
+      const auto link_status = std::filesystem::symlink_status(target, link_ec);
+      if (!link_ec && std::filesystem::is_symlink(link_status)) {
+        std::string resolved;
+        if (resolve_windows_symlink_path(file, resolved)) {
+          target = std::filesystem::path {resolved};
+        }
+      }
+    }
+#endif
     const std::filesystem::path parent = target.parent_path();
     const std::string temp_name = ".tmp-" + uuid_util::uuid_t::generate().string();
 #if defined(__APPLE__)
