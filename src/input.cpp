@@ -258,6 +258,7 @@ namespace input {
         shortcutFlags {},
         gamepads(MAX_GAMEPADS),
         client_context {platf::allocate_client_input_context(platf_input)},
+        platform_capabilities {platf::get_capabilities()},
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)},
         dropped_input_count {},
@@ -281,6 +282,7 @@ namespace input {
     // Worker snapshot copied an attach request that is not yet published or aborted.
     std::array<bool, MAX_GAMEPADS> controller_snapshot_attach {};
     std::unique_ptr<platf::client_input_t> client_context;
+    platf::platform_caps::caps_t platform_capabilities {};
 
     // Session-owned host input state for scoped release/reconciliation.
     std::unordered_map<key_press_id_t, key_hold_t> held_keys;
@@ -4193,6 +4195,10 @@ namespace input {
           return;
         }
       }
+    } else if ((incoming_magic == SS_TOUCH_MAGIC || incoming_magic == SS_PEN_MAGIC) &&
+               !(input->platform_capabilities & platf::platform_caps::pen_touch)) {
+      BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
+      return;
     }
 
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
