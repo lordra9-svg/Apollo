@@ -968,6 +968,69 @@ namespace http {
 #endif
   }
 
+  staging_file_identity_t get_staging_file_identity(std::FILE *file) {
+    staging_file_identity_t identity {};
+#ifndef _WIN32
+    struct stat st {};
+    if (file && ::fstat(::fileno(file), &st) == 0) {
+      identity.device = static_cast<std::uint64_t>(st.st_dev);
+      identity.inode = static_cast<std::uint64_t>(st.st_ino);
+      identity.valid = true;
+    }
+#else
+    if (file) {
+      const intptr_t os_handle = _get_osfhandle(_fileno(file));
+      if (os_handle != -1) {
+        BY_HANDLE_FILE_INFORMATION info {};
+        if (GetFileInformationByHandle(reinterpret_cast<HANDLE>(os_handle), &info)) {
+          identity.device = info.dwVolumeSerialNumber;
+          identity.inode = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+          identity.valid = true;
+        }
+      }
+    }
+#endif
+    return identity;
+  }
+
+  void cleanup_staging_file(const std::string &path, const staging_file_identity_t &identity) {
+#ifndef _WIN32
+    if (identity.valid) {
+      struct stat expected {};
+      expected.st_dev = static_cast<dev_t>(identity.device);
+      expected.st_ino = static_cast<ino_t>(identity.inode);
+      cleanup_staging_inode(path, expected);
+      return;
+    }
+#else
+    if (identity.valid) {
+      const std::filesystem::path wide_path {path};
+      HANDLE handle = CreateFileW(
+        wide_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+      );
+      if (handle != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info {};
+        const bool matches = GetFileInformationByHandle(handle, &info) &&
+                             info.dwVolumeSerialNumber == static_cast<DWORD>(identity.device) &&
+                             ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow) == identity.inode;
+        CloseHandle(handle);
+        if (matches) {
+          std::error_code ec;
+          std::filesystem::remove(path, ec);
+        }
+      }
+      return;
+    }
+#endif
+    cleanup_staging_file(path);
+  }
+
   bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path) {
     if (retained_temp_path) {
       *retained_temp_path = false;
@@ -1400,10 +1463,14 @@ namespace http {
         } else {
           work_temp_stat = staged_stat;
           have_work_temp_stat = true;
-          // Staging may have inherited a different ACL than the probe if the
-          // destination directory's default policy changed. Copy the probe ACL
-          // before restoring the probe mode/mask, matching existing-target order.
-          if (!copy_posix_acl(probe_fd, temp_fd, probe_path, work_temp_file)) {
+          // Staging may have inherited a different group/ACL than the probe if the
+          // destination directory policy changed. Synchronize group and copy the
+          // probe ACL before restoring the probe mode/mask.
+          if (::fchown(temp_fd, static_cast<uid_t>(-1), probe_stat.st_gid) != 0) {
+            const int err = errno;
+            BOOST_LOG(error) << "Couldn't set group for ["sv << file << "]: "sv << std::strerror(err);
+            new_ok = false;
+          } else if (!copy_posix_acl(probe_fd, temp_fd, probe_path, work_temp_file)) {
             new_ok = false;
           } else if (::fchmod(temp_fd, probe_stat.st_mode & 07777) != 0) {
             const int err = errno;
@@ -1484,6 +1551,7 @@ namespace http {
       curl_easy_cleanup(curl);
       return false;
     }
+    const auto staging_identity = get_staging_file_identity(fp);
 
     download_write_ctx_t write_ctx {fp, 0, false, false};
 
@@ -1523,13 +1591,13 @@ namespace http {
     }
 
     if (!success) {
-      cleanup_staging_file(temp_file);
+      cleanup_staging_file(temp_file, staging_identity);
       return false;
     }
     bool retained_temp_path = false;
     if (!replace_file(temp_file, file, &retained_temp_path)) {
       if (!retained_temp_path) {
-        cleanup_staging_file(temp_file);
+        cleanup_staging_file(temp_file, staging_identity);
       }
       return false;
     }

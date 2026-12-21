@@ -1036,6 +1036,78 @@ TEST(CoverFileReplaceTest, AbsentTargetReplacesStaleInheritedAclWithProbeAcl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+  struct stat staged_stat {};
+  ASSERT_EQ(::stat(temp.c_str(), &staged_stat), 0);
+
+  std::vector<gid_t> candidate_gids;
+  const int group_count = ::getgroups(0, nullptr);
+  if (group_count > 0) {
+    candidate_gids.resize(static_cast<std::size_t>(group_count));
+    if (::getgroups(group_count, candidate_gids.data()) != group_count) {
+      candidate_gids.clear();
+    }
+  }
+  if (::geteuid() == 0) {
+    candidate_gids.push_back(65534);
+  }
+  gid_t probe_gid = staged_stat.st_gid;
+  for (const auto gid : candidate_gids) {
+    if (gid == staged_stat.st_gid) {
+      continue;
+    }
+    if (::chown(dir.c_str(), static_cast<uid_t>(-1), gid) != 0) {
+      continue;
+    }
+    struct stat dir_stat {};
+    if (::stat(dir.c_str(), &dir_stat) != 0 || ::chmod(dir.c_str(), (dir_stat.st_mode & 07777) | S_ISGID) != 0) {
+      continue;
+    }
+    const std::string reference = (dir / "reference").string();
+    const int reference_fd = ::open(reference.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (reference_fd < 0) {
+      continue;
+    }
+    ::close(reference_fd);
+    struct stat reference_stat {};
+    const bool inherits_group = ::stat(reference.c_str(), &reference_stat) == 0 && reference_stat.st_gid == gid;
+    ::unlink(reference.c_str());
+    if (inherits_group) {
+      probe_gid = gid;
+      break;
+    }
+  }
+  if (probe_gid == staged_stat.st_gid) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create a setgid directory with an alternate group";
+  }
+
+  ASSERT_TRUE(http::replace_file(temp, target));
+  struct stat published_stat {};
+  ASSERT_EQ(::stat(target.c_str(), &published_stat), 0);
+  EXPECT_EQ(published_stat.st_gid, probe_gid);
+  EXPECT_NE(published_stat.st_gid, staged_stat.st_gid);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only probe group check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

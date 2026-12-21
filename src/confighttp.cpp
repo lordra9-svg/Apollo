@@ -1155,9 +1155,10 @@ namespace confighttp {
         const std::string temp_path = http::make_temp_file_path(path);
         bool staging_created = false;
         bool retained_temp_path = false;
+        http::staging_file_identity_t staging_identity {};
         auto cleanup_temp = util::fail_guard([&]() {
           if (staging_created && !retained_temp_path) {
-            http::cleanup_staging_file(temp_path);
+            http::cleanup_staging_file(temp_path, staging_identity);
           }
         });
         {
@@ -1168,6 +1169,7 @@ namespace confighttp {
             return;
           }
           staging_created = true;
+          staging_identity = http::get_staging_file_identity(imgfile);
           if (std::fwrite(data.data(), 1, data.size(), imgfile) != data.size() ||
               std::fflush(imgfile) != 0) {
             BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << temp_path << ']';

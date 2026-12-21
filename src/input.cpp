@@ -222,6 +222,14 @@ namespace input {
     ++gamepad.back_timeout_generation;
   }
 
+  enum class hold_transition_e : std::uint8_t {
+    NONE,
+    KEY_DOWN,
+    KEY_UP,
+    BUTTON_DOWN,
+    BUTTON_UP,
+  };
+
   struct queued_input_t {
     std::vector<uint8_t> data;
     std::uint64_t pointer_motion_sequence {};
@@ -234,6 +242,10 @@ namespace input {
     bool has_released_key {};
     int released_back_controller {-1};
     bool right_button_down {};
+    hold_transition_e hold_transition {hold_transition_e::NONE};
+    key_press_id_t hold_key_kpid {};
+    int hold_button {-1};
+    std::uint64_t hold_transition_seq {};
   };
 
   struct pending_controller_t {
@@ -287,6 +299,11 @@ namespace input {
     // Session-owned host input state for scoped release/reconciliation.
     std::unordered_map<key_press_id_t, key_hold_t> held_keys;
     std::unordered_map<key_press_id_t, std::uint8_t> held_key_synthetic_modifiers;
+    std::unordered_set<key_press_id_t> projected_held_keys;
+    std::unordered_map<key_press_id_t, std::uint64_t> projected_key_latest_seq;
+    std::array<bool, BUTTON_X2 + 1> projected_held_buttons {};
+    std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
+    std::uint64_t next_hold_transition_seq {};
     std::map<key_press_id_t, pending_key_release_t> pending_key_releases;
     key_press_id_t pending_key_release_cursor {};
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
@@ -1287,6 +1304,8 @@ namespace input {
           }
         }
       }
+      input->projected_held_buttons = input->held_buttons;
+      input->projected_button_latest_seq.fill(0);
       pending = input->pending_button_releases;
     }
     for (std::size_t x = 0; x < pending.size(); ++x) {
@@ -1323,6 +1342,8 @@ namespace input {
       }
       input->held_keys.clear();
       input->held_key_synthetic_modifiers.clear();
+      input->projected_held_keys.clear();
+      input->projected_key_latest_seq.clear();
       release_attempts.reserve(std::min(input->pending_key_releases.size(), RELEASE_RETRY_BATCH_LIMIT));
       for (const auto &[client_kpid, pending] : input->pending_key_releases) {
         release_attempts.push_back(client_kpid);
@@ -2308,24 +2329,35 @@ namespace input {
     entry.has_released_key = false;
     entry.released_back_controller = -1;
     entry.right_button_down = false;
+    entry.hold_transition = hold_transition_e::NONE;
+    entry.hold_key_kpid = 0;
+    entry.hold_button = -1;
+    entry.hold_transition_seq = 0;
     if (entry.data.size() < sizeof(NV_INPUT_HEADER)) {
       return;
     }
     const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(entry.data.data());
-    switch (util::endian::little(header->magic)) {
+    const auto magic = util::endian::little(header->magic);
+    switch (magic) {
+      case KEY_DOWN_EVENT_MAGIC:
       case KEY_UP_EVENT_MAGIC: {
         if (entry.data.size() < sizeof(NV_KEYBOARD_PACKET)) {
           return;
         }
         const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(entry.data.data());
         const auto keyCode = packet->keyCode & 0x00FF;
-        const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
-        const auto backend_key = platf::keyboard_key_identity(host_key, packet->flags);
-        if (!backend_key) {
-          return;
+        entry.hold_key_kpid = make_kpid(keyCode, packet->flags);
+        entry.hold_transition = magic == KEY_DOWN_EVENT_MAGIC ? hold_transition_e::KEY_DOWN : hold_transition_e::KEY_UP;
+        if (magic == KEY_UP_EVENT_MAGIC) {
+          const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
+          const auto backend_key = platf::keyboard_key_identity(host_key, packet->flags);
+          if (!backend_key) {
+            entry.hold_transition = hold_transition_e::NONE;
+            return;
+          }
+          entry.released_key_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(host_key, packet->flags));
+          entry.has_released_key = true;
         }
-        entry.released_key_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(host_key, packet->flags));
-        entry.has_released_key = true;
         break;
       }
       case MULTI_CONTROLLER_MAGIC_GEN5: {
@@ -2347,16 +2379,121 @@ namespace input {
         entry.released_back_controller = packet->controllerNumber;
         break;
       }
-      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5: {
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5: {
         if (entry.data.size() < sizeof(NV_MOUSE_BUTTON_PACKET)) {
           return;
         }
         const auto *packet = reinterpret_cast<const NV_MOUSE_BUTTON_PACKET *>(entry.data.data());
-        entry.right_button_down = util::endian::big(packet->button) == BUTTON_RIGHT;
+        const auto button = util::endian::big(packet->button);
+        if (button < BUTTON_LEFT || button > BUTTON_X2) {
+          return;
+        }
+        entry.hold_button = button;
+        entry.hold_transition = magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ?
+          hold_transition_e::BUTTON_DOWN :
+          hold_transition_e::BUTTON_UP;
+        entry.right_button_down = magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 && button == BUTTON_RIGHT;
         break;
       }
       default:
         break;
+    }
+  }
+
+  // Requires input_queue_lock to be held.
+  void record_projected_hold_transition(input_t &input, const queued_input_t &entry) {
+    switch (entry.hold_transition) {
+      case hold_transition_e::KEY_DOWN:
+        input.projected_held_keys.insert(entry.hold_key_kpid);
+        input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
+        break;
+      case hold_transition_e::KEY_UP:
+        input.projected_held_keys.erase(entry.hold_key_kpid);
+        input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
+        break;
+      case hold_transition_e::BUTTON_DOWN:
+        input.projected_held_buttons[entry.hold_button] = true;
+        input.projected_button_latest_seq[entry.hold_button] = entry.hold_transition_seq;
+        break;
+      case hold_transition_e::BUTTON_UP:
+        input.projected_held_buttons[entry.hold_button] = false;
+        input.projected_button_latest_seq[entry.hold_button] = entry.hold_transition_seq;
+        break;
+      case hold_transition_e::NONE:
+        break;
+    }
+  }
+
+  void complete_projected_hold_transition(const std::shared_ptr<input_t> &input, const queued_input_t &entry) {
+    switch (entry.hold_transition) {
+      case hold_transition_e::KEY_DOWN:
+      case hold_transition_e::KEY_UP: {
+        std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
+        auto latest = input->projected_key_latest_seq.find(entry.hold_key_kpid);
+        if (latest == input->projected_key_latest_seq.end() || latest->second != entry.hold_transition_seq) {
+          return;
+        }
+        input->projected_key_latest_seq.erase(latest);
+        if (input->held_keys.find(entry.hold_key_kpid) != input->held_keys.end()) {
+          input->projected_held_keys.insert(entry.hold_key_kpid);
+        } else {
+          input->projected_held_keys.erase(entry.hold_key_kpid);
+        }
+        return;
+      }
+      case hold_transition_e::BUTTON_DOWN:
+      case hold_transition_e::BUTTON_UP: {
+        if (entry.hold_button < BUTTON_LEFT || entry.hold_button > BUTTON_X2) {
+          return;
+        }
+        std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
+        if (input->projected_button_latest_seq[entry.hold_button] != entry.hold_transition_seq) {
+          return;
+        }
+        input->projected_button_latest_seq[entry.hold_button] = 0;
+        input->projected_held_buttons[entry.hold_button] = input->held_buttons[entry.hold_button];
+        return;
+      }
+      case hold_transition_e::NONE:
+        return;
+    }
+  }
+
+  // Requires input_queue_lock to be held.
+  bool dropped_packet_changes_hold_locked(const input_t &input, const std::vector<uint8_t> &input_data) {
+    if (input_data.size() < sizeof(NV_INPUT_HEADER)) {
+      return true;
+    }
+    const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(input_data.data());
+    const auto magic = util::endian::little(header->magic);
+    switch (magic) {
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC: {
+        if (input_data.size() < sizeof(NV_KEYBOARD_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(input_data.data());
+        const auto keyCode = packet->keyCode & 0x00FF;
+        const auto client_kpid = make_kpid(keyCode, packet->flags);
+        const bool projected_held = input.projected_held_keys.find(client_kpid) != input.projected_held_keys.end();
+        return magic == KEY_DOWN_EVENT_MAGIC ? !projected_held : projected_held;
+      }
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5: {
+        if (input_data.size() < sizeof(NV_MOUSE_BUTTON_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const NV_MOUSE_BUTTON_PACKET *>(input_data.data());
+        const auto button = util::endian::big(packet->button);
+        if (button < BUTTON_LEFT || button > BUTTON_X2) {
+          return true;
+        }
+        const bool projected_held = input.projected_held_buttons[button];
+        return magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ? !projected_held : projected_held;
+      }
+      default:
+        return true;
     }
   }
 
@@ -3929,6 +4066,10 @@ namespace input {
       }
     }
 
+    if (has_entry) {
+      complete_projected_hold_transition(input, entry);
+    }
+
     if (right_button_down_in_flight) {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->right_button_down_in_flight = false;
@@ -4244,10 +4385,15 @@ namespace input {
           entry.pointer_motion_marker = input->next_pointer_motion_sequence;
         }
         classify_queued_input(entry);
+        if (entry.hold_transition != hold_transition_e::NONE) {
+          entry.hold_transition_seq = ++input->next_hold_transition_seq;
+        }
         return entry;
       };
       auto admit_input = [&](std::vector<uint8_t> &&data) {
-        input->input_queue.push_back(make_queued_input(std::move(data)));
+        auto entry = make_queued_input(std::move(data));
+        record_projected_hold_transition(*input, entry);
+        input->input_queue.push_back(std::move(entry));
       };
 
       if (input->teardown) {
@@ -4318,8 +4464,8 @@ namespace input {
             // Standalone battery, scroll, and Unicode events create no session-owned
             // holds and are safe to drop when the queue is full; they must not clear
             // queued input or trigger reconciliation.
-          } else {
-            // A non-motion state transition was dropped. Preserve all admitted
+          } else if (dropped_packet_changes_hold_locked(*input, input_data)) {
+            // A non-motion hold transition was dropped. Preserve all admitted
             // packets and order recovery after that sequence drains so overflow
             // cleanup cannot undo admitted transitions or release held state
             // ahead of queued right-click protection.
@@ -4364,6 +4510,10 @@ namespace input {
       input->right_button_down_in_flight = false;
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();
+      input->projected_held_keys.clear();
+      input->projected_key_latest_seq.clear();
+      input->projected_held_buttons.fill(false);
+      input->projected_button_latest_seq.fill(0);
       input->reconcile_pending = true;
       input->reconcile_after_drain = false;
       // Leave drain_scheduled for the pending drain task to clear after it

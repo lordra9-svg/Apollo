@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <cstdio>
 
 // lib includes
@@ -31,6 +32,15 @@ namespace http {
   std::string make_temp_file_path(const std::string &file);
   std::FILE *open_staging_file(const std::string &path);
   void cleanup_staging_file(const std::string &path);
+
+  struct staging_file_identity_t {
+    std::uint64_t device {};
+    std::uint64_t inode {};
+    bool valid {};
+  };
+
+  staging_file_identity_t get_staging_file_identity(std::FILE *file);
+  void cleanup_staging_file(const std::string &path, const staging_file_identity_t &identity);
   bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path = nullptr);
   std::string url_escape(const std::string &url);
   std::string url_get_host(const std::string &url);
