@@ -345,21 +345,50 @@ namespace {
     return path_stat.st_dev == fd_stat.st_dev && path_stat.st_ino == fd_stat.st_ino;
   }
 
-  bool replace_file_in_place(const std::string &temp_file, int target_fd, const std::string &file) {
-    const int src_fd = ::open(temp_file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (src_fd < 0) {
-      const int err = errno;
-      BOOST_LOG(error) << "Couldn't open staging [" << temp_file << "] for fallback: " << std::strerror(err);
-      return false;
+  bool resolve_symlink_path(const std::string &link, std::string &resolved) {
+    std::filesystem::path current {link};
+    for (int hops = 0; hops < 40; ++hops) {
+      struct stat st {};
+      if (::lstat(current.c_str(), &st) != 0) {
+        if (errno != ENOENT) {
+          return false;
+        }
+        std::filesystem::path parent = current.parent_path();
+        if (parent.empty()) {
+          parent = ".";
+        }
+        std::error_code ec;
+        const auto canonical_parent = std::filesystem::weakly_canonical(parent, ec);
+        if (ec) {
+          return false;
+        }
+        resolved = (canonical_parent / current.filename()).string();
+        return true;
+      }
+      if (!S_ISLNK(st.st_mode)) {
+        std::error_code ec;
+        const auto canonical = std::filesystem::canonical(current, ec);
+        if (ec) {
+          return false;
+        }
+        resolved = canonical.string();
+        return true;
+      }
+      std::error_code ec;
+      const auto target = std::filesystem::read_symlink(current, ec);
+      if (ec) {
+        return false;
+      }
+      current = target.is_absolute() ? target : (current.parent_path().empty() ? target : current.parent_path() / target);
+      current = current.lexically_normal();
     }
-    if (::ftruncate(target_fd, 0) != 0 || ::lseek(target_fd, 0, SEEK_SET) == static_cast<off_t>(-1)) {
-      const int err = errno;
-      ::close(src_fd);
-      BOOST_LOG(error) << "Couldn't reset [" << file << "] for fallback: " << std::strerror(err);
-      return false;
-    }
+    errno = ELOOP;
+    return false;
+  }
 
+  bool copy_staging_to_file(int src_fd, std::FILE *dst_file, const std::string &src_path, const std::string &dst_path) {
     char buffer[65536];
+    bool ok = true;
     for (;;) {
       const ssize_t read_size = ::read(src_fd, buffer, sizeof(buffer));
       if (read_size < 0) {
@@ -367,30 +396,28 @@ namespace {
           continue;
         }
         const int err = errno;
-        ::close(src_fd);
-        BOOST_LOG(error) << "Couldn't read staging [" << temp_file << "]: " << std::strerror(err);
-        return false;
+        BOOST_LOG(error) << "Couldn't read staging [" << src_path << "]: " << std::strerror(err);
+        ok = false;
+        break;
       }
       if (read_size == 0) {
         break;
       }
-      ssize_t offset = 0;
-      while (offset < read_size) {
-        const ssize_t written = ::write(target_fd, buffer + offset, static_cast<std::size_t>(read_size - offset));
-        if (written <= 0) {
-          if (written < 0 && errno == EINTR) {
-            continue;
-          }
-          const int err = written < 0 ? errno : EIO;
-          ::close(src_fd);
-          BOOST_LOG(error) << "Couldn't write [" << file << "]: " << std::strerror(err);
-          return false;
-        }
-        offset += written;
+      if (std::fwrite(buffer, 1, static_cast<std::size_t>(read_size), dst_file) != static_cast<std::size_t>(read_size)) {
+        BOOST_LOG(error) << "Couldn't write staging [" << dst_path << "]";
+        ok = false;
+        break;
       }
     }
-    ::close(src_fd);
-    return true;
+    if (ok && std::fflush(dst_file) != 0) {
+      BOOST_LOG(error) << "Couldn't flush staging [" << dst_path << "]";
+      ok = false;
+    }
+    if (std::fclose(dst_file) != 0) {
+      BOOST_LOG(error) << "Couldn't close staging [" << dst_path << "]";
+      ok = false;
+    }
+    return ok;
   }
 #endif
 }  // namespace
@@ -727,20 +754,48 @@ namespace http {
     struct stat link_stat {};
     if (::lstat(file.c_str(), &link_stat) == 0) {
       if (S_ISLNK(link_stat.st_mode)) {
-        char *resolved = ::realpath(file.c_str(), nullptr);
-        if (!resolved) {
+        if (!resolve_symlink_path(file, publish_path)) {
           const int err = errno;
           BOOST_LOG(error) << "Couldn't resolve cover symlink ["sv << file << "]: "sv << std::strerror(err);
           return false;
         }
-        publish_path = resolved;
-        ::free(resolved);
         target_is_symlink = true;
       }
     } else if (errno != ENOENT) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't inspect ["sv << file << "]: "sv << std::strerror(err);
       return false;
+    }
+
+    std::string work_temp_file = temp_file;
+    bool separate_work_temp = false;
+    auto cleanup_work_temp = util::fail_guard([&]() {
+      if (separate_work_temp) {
+        cleanup_staging_file(work_temp_file);
+      }
+    });
+
+    if (target_is_symlink) {
+      const int src_fd = ::open(temp_file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (src_fd < 0) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't open staging ["sv << temp_file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      work_temp_file = make_temp_file_path(publish_path);
+      std::FILE *dst_file = open_staging_file(work_temp_file);
+      if (!dst_file) {
+        const int err = errno;
+        ::close(src_fd);
+        BOOST_LOG(error) << "Couldn't open staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      separate_work_temp = true;
+      const bool copied = copy_staging_to_file(src_fd, dst_file, temp_file, work_temp_file);
+      ::close(src_fd);
+      if (!copied) {
+        return false;
+      }
     }
 
     const int target_fd = ::open(publish_path.c_str(), O_WRONLY | O_CLOEXEC);
@@ -753,11 +808,11 @@ namespace http {
         return false;
       }
 
-      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+      const int temp_fd = ::open(work_temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
       if (temp_fd < 0) {
         const int err = errno;
         ::close(target_fd);
-        BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
+        BOOST_LOG(error) << "Couldn't open ["sv << work_temp_file << "]: "sv << std::strerror(err);
         return false;
       }
 
@@ -784,7 +839,7 @@ namespace http {
           BOOST_LOG(error) << "Couldn't preserve ownership for ["sv << file << "]: "sv << std::strerror(err);
           break;
         }
-        if (!copy_posix_acl(target_fd, temp_fd, file, temp_file)) {
+        if (!copy_posix_acl(target_fd, temp_fd, file, work_temp_file)) {
           break;
         }
         if (::fchmod(temp_fd, current_stat.st_mode & 07777) != 0) {
@@ -823,11 +878,11 @@ namespace http {
       }
 
       int publish_error = 0;
-      const int published = exchange_paths(temp_file, publish_path, publish_error);
+      const int published = exchange_paths(work_temp_file, publish_path, publish_error);
       if (published == 1) {
-        if (!path_matches_fd(temp_file, target_fd)) {
+        if (!path_matches_fd(work_temp_file, target_fd)) {
           int restore_error = 0;
-          const int restored = exchange_paths(temp_file, publish_path, restore_error);
+          const int restored = exchange_paths(work_temp_file, publish_path, restore_error);
           if (restored == 1) {
             BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
           } else {
@@ -836,16 +891,15 @@ namespace http {
           ::close(target_fd);
           return false;
         }
-        cleanup_staging_file(temp_file);
+        cleanup_staging_file(work_temp_file);
+        if (separate_work_temp) {
+          cleanup_staging_file(temp_file);
+        }
+        cleanup_work_temp.disable();
         ::close(target_fd);
         return true;
       }
       if (published < 0) {
-        if (target_is_symlink && path_matches_fd(publish_path, target_fd) && replace_file_in_place(temp_file, target_fd, file)) {
-          cleanup_staging_file(temp_file);
-          ::close(target_fd);
-          return true;
-        }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: atomic exchange failed: "sv << std::strerror(publish_error);
         ::close(target_fd);
         return false;
@@ -860,30 +914,27 @@ namespace http {
       }
       // Residual micro-race after this check when no atomic exchange is available.
       std::error_code ec;
-      std::filesystem::rename(temp_file, publish_path, ec);
+      std::filesystem::rename(work_temp_file, publish_path, ec);
       if (ec) {
-        if (target_is_symlink && path_matches_fd(publish_path, target_fd) && replace_file_in_place(temp_file, target_fd, file)) {
-          cleanup_staging_file(temp_file);
-          ::close(target_fd);
-          return true;
-        }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
         ::close(target_fd);
         return false;
       }
-  #if defined(__APPLE__)
-      cleanup_staging_file(temp_file);
-  #endif
+      cleanup_staging_file(work_temp_file);
+      if (separate_work_temp) {
+        cleanup_staging_file(temp_file);
+      }
+      cleanup_work_temp.disable();
       ::close(target_fd);
       return true;
-    } else if (errno != ENOENT || target_is_symlink) {
+    } else if (errno != ENOENT) {
       const int err = errno;
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
     } else {
       // Learn normal new-file permissions (and inherited ACL on macOS) from a
       // unique sibling probe instead of touching the shared destination path.
-      const std::filesystem::path target_path {file};
+      const std::filesystem::path target_path {publish_path};
       const std::filesystem::path parent = target_path.parent_path();
       const std::string probe_name = ".probe-" + uuid_util::uuid_t::generate().string();
       const std::string probe_path = (parent.empty() ? std::filesystem::path(probe_name) : (parent / probe_name)).string();
@@ -905,10 +956,10 @@ namespace http {
       ::close(probe_fd);
 
       bool new_ok = true;
-      const int temp_fd = ::open(temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+      const int temp_fd = ::open(work_temp_file.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
       if (temp_fd < 0) {
         const int err = errno;
-        BOOST_LOG(error) << "Couldn't open ["sv << temp_file << "]: "sv << std::strerror(err);
+        BOOST_LOG(error) << "Couldn't open ["sv << work_temp_file << "]: "sv << std::strerror(err);
         new_ok = false;
       } else {
         if (::fchmod(temp_fd, probe_stat.st_mode & 07777) != 0) {
@@ -917,7 +968,7 @@ namespace http {
           new_ok = false;
         }
   #if defined(__APPLE__)
-        else if (!copy_posix_acl(-1, -1, probe_path, temp_file)) {
+        else if (!copy_posix_acl(-1, -1, probe_path, work_temp_file)) {
           // Staging lives in a cleared-ACL directory, while the probe inherited
           // the destination directory's ACL. Copy that policy onto staging.
           new_ok = false;
@@ -935,11 +986,13 @@ namespace http {
       }
 
       int publish_error = 0;
-      const int renamed = rename_exclusive_path(temp_file, file, publish_error);
+      const int renamed = rename_exclusive_path(work_temp_file, publish_path, publish_error);
       if (renamed == 1) {
-  #if defined(__APPLE__)
-        cleanup_staging_file(temp_file);
-  #endif
+        cleanup_staging_file(work_temp_file);
+        if (separate_work_temp) {
+          cleanup_staging_file(temp_file);
+        }
+        cleanup_work_temp.disable();
         return true;
       }
       if (renamed < 0) {
@@ -950,7 +1003,7 @@ namespace http {
       // Fallback for platforms/filesystems without exclusive rename. Never replace
       // a destination that appeared after authorization.
       struct stat existing_stat {};
-      if (::lstat(file.c_str(), &existing_stat) == 0) {
+      if (::lstat(publish_path.c_str(), &existing_stat) == 0) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination appeared before publication"sv;
         return false;
       }
@@ -961,14 +1014,16 @@ namespace http {
       }
       // Residual micro-race after this absence check without atomic exclusive rename.
       std::error_code ec;
-      std::filesystem::rename(temp_file, file, ec);
+      std::filesystem::rename(work_temp_file, publish_path, ec);
       if (ec) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << ec.message();
         return false;
       }
-  #if defined(__APPLE__)
-      cleanup_staging_file(temp_file);
-  #endif
+      cleanup_staging_file(work_temp_file);
+      if (separate_work_temp) {
+        cleanup_staging_file(temp_file);
+      }
+      cleanup_work_temp.disable();
       return true;
     }
 #endif

@@ -564,3 +564,39 @@ TEST(CoverFileReplaceTest, PosixSymlinkReplacesReferentAndPreservesLink) {
   GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, PosixSymlinkCreatesMissingReferent) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto referent_dir = dir / "referents";
+  std::filesystem::create_directories(referent_dir);
+  const std::string target = (referent_dir / "missing-cover.png").string();
+  const std::string link = (dir / "cover-link.png").string();
+  const std::string temp = http::make_temp_file_path(link);
+
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink(target, link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+  ASSERT_TRUE(std::filesystem::is_symlink(link));
+  ASSERT_FALSE(std::filesystem::exists(target));
+
+  ASSERT_TRUE(http::replace_file(temp, link));
+  EXPECT_TRUE(std::filesystem::is_symlink(link));
+  EXPECT_EQ(read_contents(target), "new");
+  EXPECT_EQ(read_contents(link), "new");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink cover check";
+#endif
+}
