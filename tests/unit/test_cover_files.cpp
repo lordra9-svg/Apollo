@@ -907,3 +907,49 @@ TEST(CoverFileReplaceTest, PosixSymlinkRequiresDirectorySearchPermission) {
   GTEST_SKIP() << "POSIX-only symlink cover check";
 #endif
 }
+
+TEST(CoverFileReplaceTest, StagingRemainsWritableWithRestrictiveDefaultAcl) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+
+  std::vector<char> acl(4 + 3 * 8);
+  const std::uint32_t version = 2;
+  std::memcpy(acl.data(), &version, sizeof(version));
+  auto put_entry = [&](std::size_t index, std::uint16_t tag, std::uint16_t perm, std::uint32_t id) {
+    const std::size_t offset = 4 + index * 8;
+    std::memcpy(acl.data() + offset, &tag, sizeof(tag));
+    std::memcpy(acl.data() + offset + 2, &perm, sizeof(perm));
+    std::memcpy(acl.data() + offset + 4, &id, sizeof(id));
+  };
+  constexpr std::uint32_t ACL_UNDEFINED_ID = 0xFFFFFFFFu;
+  put_entry(0, 0x01, 4, ACL_UNDEFINED_ID);  // ACL_USER_OBJ: r--
+  put_entry(1, 0x04, 0, ACL_UNDEFINED_ID);  // ACL_GROUP_OBJ: ---
+  put_entry(2, 0x20, 0, ACL_UNDEFINED_ID);  // ACL_OTHER: ---
+
+  if (::setxattr(dir.c_str(), "system.posix_acl_default", acl.data(), acl.size(), 0) != 0) {
+    const int err = errno;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Filesystem does not support POSIX default ACL xattrs: " << std::strerror(err);
+  }
+
+  std::FILE *staged = http::open_staging_file(temp);
+  ASSERT_NE(staged, nullptr);
+  ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+  ASSERT_EQ(std::fclose(staged), 0);
+
+  struct stat staged_stat {};
+  ASSERT_EQ(::stat(temp.c_str(), &staged_stat), 0);
+  EXPECT_NE(staged_stat.st_mode & S_IWUSR, 0);
+  EXPECT_EQ(read_contents(temp), "new");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only default ACL staging check";
+#endif
+}

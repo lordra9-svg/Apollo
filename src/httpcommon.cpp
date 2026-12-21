@@ -795,6 +795,19 @@ namespace http {
       return nullptr;
     }
   #endif
+    if (::fchmod(fd, 0600) != 0) {
+      const int err = errno;
+      ::close(fd);
+      ::unlink(path.c_str());
+  #if defined(__APPLE__)
+      if (!staging_dir.empty()) {
+        ::rmdir(staging_dir.c_str());
+      }
+  #endif
+      errno = err;
+      BOOST_LOG(error) << "Couldn't set permissions for staging ["sv << path << "]: "sv << std::strerror(err);
+      return nullptr;
+    }
     std::FILE *file = ::fdopen(fd, "wb");
     if (!file) {
       const int err = errno;
