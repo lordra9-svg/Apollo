@@ -1458,8 +1458,9 @@ namespace http {
           (displaced_stat.st_mode & 07777) == (staged_stat.st_mode & 07777) &&
           displaced_acl == staged_acl;
         if (!displaced_matches_staged) {
-          // Exchange cannot be made conditional on metadata. Detect a metadata
-          // change after the final sync check and roll the publication back.
+          // Exchange cannot be made conditional on metadata, so this check cannot
+          // prevent the staged cover from being briefly published under stale
+          // permissions before rollback; if rollback fails, that exposure persists.
           return rollback_published_exchange("destination metadata changed after final synchronization");
         }
         cleanup_staging_inode(work_temp_file, target_stat);
