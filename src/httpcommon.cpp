@@ -1031,11 +1031,12 @@ namespace http {
     cleanup_staging_file(path);
   }
 
-  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path) {
+  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path, const staging_file_identity_t *expected_staging_identity) {
     if (retained_temp_path) {
       *retained_temp_path = false;
     }
 #ifdef _WIN32
+    (void) expected_staging_identity;
     std::string publish_file = file;
     {
       std::error_code link_ec;
@@ -1204,6 +1205,25 @@ namespace http {
     }
     return true;
 #else
+    auto identity_matches_stat = [&](const struct stat &st) {
+      if (!expected_staging_identity || !expected_staging_identity->valid) {
+        return true;
+      }
+      return static_cast<std::uint64_t>(st.st_dev) == expected_staging_identity->device &&
+             static_cast<std::uint64_t>(st.st_ino) == expected_staging_identity->inode;
+    };
+    auto staging_path_matches_expected = [&](const std::string &path) {
+      if (!expected_staging_identity || !expected_staging_identity->valid) {
+        return true;
+      }
+      struct stat st {};
+      return ::lstat(path.c_str(), &st) == 0 && identity_matches_stat(st);
+    };
+    if (!staging_path_matches_expected(temp_file)) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+      return false;
+    }
+
     std::string publish_path = file;
     bool target_is_symlink = false;
     struct stat link_stat {};
@@ -1250,6 +1270,11 @@ namespace http {
         return false;
       }
       have_original_temp_stat = true;
+      if (!identity_matches_stat(original_temp_stat)) {
+        ::close(src_fd);
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+        return false;
+      }
       work_temp_file = make_temp_file_path(publish_path);
       std::FILE *dst_file = open_staging_file(work_temp_file);
       if (!dst_file) {
@@ -1290,6 +1315,15 @@ namespace http {
         ::close(target_fd);
         BOOST_LOG(error) << "Couldn't open ["sv << work_temp_file << "]: "sv << std::strerror(err);
         return false;
+      }
+      if (work_temp_file == temp_file) {
+        struct stat opened_temp_stat {};
+        if (::fstat(temp_fd, &opened_temp_stat) != 0 || !identity_matches_stat(opened_temp_stat)) {
+          ::close(temp_fd);
+          ::close(target_fd);
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+          return false;
+        }
       }
 
       // Restore ownership, then the destination ACL, and finally the mode/mask.
@@ -1345,11 +1379,14 @@ namespace http {
         }
       }
       struct stat staged_stat {};
+      std::string staged_acl;
       bool staged_ok = false;
       if (synced) {
         if (::fstat(temp_fd, &staged_stat) != 0) {
           const int err = errno;
           BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
+        } else if (!read_posix_acl_signature(temp_fd, work_temp_file, staged_acl)) {
+          BOOST_LOG(error) << "Couldn't read staged ACL ["sv << work_temp_file << ']';
         } else {
           staged_ok = true;
           work_temp_stat = staged_stat;
@@ -1364,42 +1401,66 @@ namespace http {
         return false;
       }
 
+      if (work_temp_file == temp_file && !staging_path_matches_expected(temp_file)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+        ::close(target_fd);
+        return false;
+      }
+
+      auto rollback_published_exchange = [&](const char *reason) {
+        bool restored = false;
+        if (path_matches_stat(publish_path, staged_stat)) {
+          struct stat displaced_stat {};
+          const bool displaced_valid =
+            ::lstat(work_temp_file.c_str(), &displaced_stat) == 0 &&
+            !path_matches_stat(work_temp_file, staged_stat);
+          if (displaced_valid) {
+            int restore_error = 0;
+            if (exchange_paths(work_temp_file, publish_path, restore_error) == 1) {
+              if (path_matches_stat(work_temp_file, staged_stat) && path_matches_stat(publish_path, displaced_stat)) {
+                restored = true;
+                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; rolled back publication"sv;
+              } else {
+                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; swap-back verification failed; live path may contain unexpected content"sv;
+              }
+            } else {
+              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; swap-back failed: "sv << std::strerror(restore_error) << "; live path may still contain staged content and displaced file is retained"sv;
+            }
+          } else {
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; swap-back skipped because displaced staging identity changed"sv;
+          }
+        } else {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; rollback skipped"sv;
+        }
+        if (!restored) {
+          const bool rescued = rescue_displaced_staging_path(work_temp_file, staged_stat);
+          if (!rescued && work_temp_file == temp_file && retained_temp_path) {
+            *retained_temp_path = true;
+          }
+        }
+        ::close(target_fd);
+        return false;
+      };
+
       int publish_error = 0;
       const int published = exchange_paths(work_temp_file, publish_path, publish_error);
       if (published == 1) {
         if (!path_matches_fd(work_temp_file, target_fd)) {
-          bool restored = false;
-          if (path_matches_stat(publish_path, staged_stat)) {
-            struct stat displaced_stat {};
-            const bool displaced_valid =
-              ::lstat(work_temp_file.c_str(), &displaced_stat) == 0 &&
-              !path_matches_stat(work_temp_file, staged_stat);
-            if (displaced_valid) {
-              int restore_error = 0;
-              if (exchange_paths(work_temp_file, publish_path, restore_error) == 1) {
-                if (path_matches_stat(work_temp_file, staged_stat) && path_matches_stat(publish_path, displaced_stat)) {
-                  restored = true;
-                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication"sv;
-                } else {
-                  BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back verification failed; live path may contain unexpected content"sv;
-                }
-              } else {
-                BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back failed: "sv << std::strerror(restore_error) << "; live path may still contain staged content and displaced file is retained"sv;
-              }
-            } else {
-              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed; swap-back skipped because displaced staging identity changed"sv;
-            }
-          } else {
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: destination changed before publication; rollback skipped"sv;
-          }
-          if (!restored) {
-            const bool rescued = rescue_displaced_staging_path(work_temp_file, staged_stat);
-            if (!rescued && work_temp_file == temp_file && retained_temp_path) {
-              *retained_temp_path = true;
-            }
-          }
-          ::close(target_fd);
-          return false;
+          return rollback_published_exchange("destination changed before publication");
+        }
+        struct stat displaced_stat {};
+        std::string displaced_acl;
+        const bool displaced_matches_staged =
+          ::fstat(target_fd, &displaced_stat) == 0 &&
+          read_posix_acl_signature(target_fd, file, displaced_acl) &&
+          displaced_stat.st_uid == staged_stat.st_uid &&
+          displaced_stat.st_gid == staged_stat.st_gid &&
+          (displaced_stat.st_mode & 07777) == (staged_stat.st_mode & 07777) &&
+          displaced_acl == staged_acl;
+        if (!displaced_matches_staged) {
+          // Exchange cannot be made conditional on metadata. Detect a metadata
+          // change after the final sync check and roll the publication back.
+          return rollback_published_exchange("destination metadata changed after final synchronization");
         }
         cleanup_staging_inode(work_temp_file, target_stat);
         if (have_original_temp_stat) {
@@ -1460,6 +1521,9 @@ namespace http {
           const int err = errno;
           BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
           new_ok = false;
+        } else if (work_temp_file == temp_file && !identity_matches_stat(staged_stat)) {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+          new_ok = false;
         } else {
           work_temp_stat = staged_stat;
           have_work_temp_stat = true;
@@ -1487,6 +1551,10 @@ namespace http {
         new_ok = false;
       }
       if (!new_ok) {
+        return false;
+      }
+      if (work_temp_file == temp_file && !staging_path_matches_expected(temp_file)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
         return false;
       }
 
@@ -1595,7 +1663,7 @@ namespace http {
       return false;
     }
     bool retained_temp_path = false;
-    if (!replace_file(temp_file, file, &retained_temp_path)) {
+    if (!replace_file(temp_file, file, &retained_temp_path, &staging_identity)) {
       if (!retained_temp_path) {
         cleanup_staging_file(temp_file, staging_identity);
       }

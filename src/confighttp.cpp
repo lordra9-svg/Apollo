@@ -1183,7 +1183,7 @@ namespace confighttp {
             return;
           }
         }
-        if (!http::replace_file(temp_path, path, &retained_temp_path)) {
+        if (!http::replace_file(temp_path, path, &retained_temp_path, &staging_identity)) {
           BOOST_LOG(warning) << "UploadCover: Couldn't replace ["sv << path << ']';
           bad_request(response, request, "Failed to save cover");
           return;
