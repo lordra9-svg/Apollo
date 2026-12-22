@@ -131,8 +131,7 @@ namespace platf {
 
   bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
     auto raw = (client_input_raw_t *) input;
-    platf::pen::update(raw, touch_port, pen);
-    return true;
+    return platf::pen::update(raw, touch_port, pen);
   }
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {

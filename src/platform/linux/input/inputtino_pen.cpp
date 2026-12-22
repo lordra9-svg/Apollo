@@ -18,14 +18,14 @@
 using namespace std::literals;
 
 namespace platf::pen {
-  void update(client_input_raw_t *raw, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool update(client_input_raw_t *raw, const touch_port_t &touch_port, const pen_input_t &pen) {
     if (!raw->pen) {
-      return;
+      return false;
     }
 
     if (pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
       if (!raw->pen_has_state || (!raw->pen_in_contact && raw->pen_buttons == 0)) {
-        return;
+        return true;
       }
 
       auto &tablet = *raw->pen;
@@ -44,7 +44,7 @@ namespace platf::pen {
       );
       raw->pen_in_contact = false;
       raw->pen_buttons = 0;
-      return;
+      return true;
     }
 
     // First set the buttons
@@ -101,5 +101,6 @@ namespace platf::pen {
     raw->pen_last_y = y;
     raw->pen_last_tilt_x = tilt_x;
     raw->pen_last_tilt_y = tilt_y;
+    return true;
   }
 }  // namespace platf::pen

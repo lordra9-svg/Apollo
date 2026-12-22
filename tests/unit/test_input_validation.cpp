@@ -325,7 +325,8 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
 
 TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   const auto result = input::run_touch_projection_regression();
-  EXPECT_TRUE(result.rejected_contact_removed);
+  EXPECT_TRUE(result.rejected_new_contact_removed);
+  EXPECT_TRUE(result.accepted_contact_preserved_on_failed_move);
   EXPECT_TRUE(result.later_queued_down_preserved);
 }
 

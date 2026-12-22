@@ -73,6 +73,7 @@ namespace {
   constexpr long DOWNLOAD_LOW_SPEED_LIMIT = 1024;
   constexpr long DOWNLOAD_LOW_SPEED_TIME_SECONDS = 10;
   std::function<void()> replace_file_test_hook;
+  std::function<void()> replace_file_before_exchange_test_hook;
 #if defined(__APPLE__)
   constexpr const char *MACOS_STAGING_DIR_PREFIX = ".stage-";
 #endif
@@ -1065,6 +1066,10 @@ namespace http {
     replace_file_test_hook = std::move(hook);
   }
 
+  void set_replace_file_before_exchange_test_hook(std::function<void()> hook) {
+    replace_file_before_exchange_test_hook = std::move(hook);
+  }
+
   bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path, const staging_file_identity_t *expected_staging_identity) {
     if (retained_temp_path) {
       *retained_temp_path = false;
@@ -1573,6 +1578,11 @@ namespace http {
         return false;
       };
 
+      if (replace_file_before_exchange_test_hook) {
+        auto hook = replace_file_before_exchange_test_hook;
+        hook();
+      }
+
       int publish_error = 0;
       // Verification uses pathname observations rather than descriptor-anchored
       // directory operations, so a narrow post-verification swap window remains.
@@ -1703,7 +1713,9 @@ namespace http {
       const int renamed = rename_exclusive_path(work_temp_file, publish_path, publish_error);
       if (renamed == 1) {
         if (!path_matches_stat(publish_path, staged_stat)) {
-          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after rename"sv;
+          // Cannot distinguish a substitute from a legitimate concurrent successor
+          // without risking deletion of another writer's file; leave it untouched.
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after rename; leaving live entry untouched"sv;
           return false;
         }
         cleanup_staging_inode(work_temp_file, staged_stat);
@@ -1722,7 +1734,9 @@ namespace http {
       // hard link first so an existing destination fails atomically with EEXIST.
       if (::link(work_temp_file.c_str(), publish_path.c_str()) == 0) {
         if (!path_matches_stat(publish_path, staged_stat)) {
-          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after hard link"sv;
+          // Cannot distinguish a substitute from a legitimate concurrent successor
+          // without risking deletion of another writer's file; leave it untouched.
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after hard link; leaving live entry untouched"sv;
           return false;
         }
         cleanup_staging_inode(work_temp_file, staged_stat);

@@ -325,6 +325,7 @@ namespace input {
     std::array<bool, BUTTON_X2 + 1> projected_held_buttons {};
     std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
     std::unordered_set<std::uint32_t> projected_touch_contacts;
+    std::unordered_set<std::uint32_t> accepted_touch_contacts;
     bool projected_pen_contact {};
     std::uint8_t projected_pen_buttons {};
     std::unordered_set<std::uint64_t> projected_controller_touch_contacts;
@@ -849,14 +850,29 @@ namespace input {
     return false;
   }
 
-  void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, bool terminal_event) {
+  void schedule_contact_cancel_retry(const std::shared_ptr<input_t> &input);
+
+  void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, std::uint8_t event_type) {
+    const bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
+      event_type == LI_TOUCH_EVENT_CANCEL ||
+      event_type == LI_TOUCH_EVENT_CANCEL_ALL;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (terminal_event) {
         input->touch_cancel_pending = true;
         discard_queued_contact_input_locked(*input, true, false);
       } else if (!has_queued_touch_membership_transition_locked(*input, pointer_id)) {
-        input->projected_touch_contacts.erase(pointer_id);
+        const bool accepted = input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end();
+        if (accepted) {
+          // A failed motion or release attempt does not remove an already-accepted
+          // host contact; keep it projected so later motion remains a no-op.
+          input->projected_touch_contacts.insert(pointer_id);
+        } else if (event_type == LI_TOUCH_EVENT_HOVER ||
+                   event_type == LI_TOUCH_EVENT_DOWN ||
+                   event_type == LI_TOUCH_EVENT_MOVE) {
+          // A rejected new contact must not remain in projected membership.
+          input->projected_touch_contacts.erase(pointer_id);
+        }
       }
     }
     if (terminal_event) {
@@ -909,6 +925,7 @@ namespace input {
         input->touch_cancel_pending = !touch_ok;
         if (touch_ok) {
           input->projected_touch_contacts.clear();
+          input->accepted_touch_contacts.clear();
         }
       }
       if (attempt_pen) {
@@ -2643,6 +2660,7 @@ namespace input {
           break;
         case LI_TOUCH_EVENT_UP:
         case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
           input.projected_touch_contacts.erase(pointer_id);
           break;
         case LI_TOUCH_EVENT_CANCEL_ALL:
@@ -3639,11 +3657,25 @@ namespace input {
     };
 
     const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch);
-    const bool terminal_event = touch.eventType == LI_TOUCH_EVENT_UP ||
-      touch.eventType == LI_TOUCH_EVENT_CANCEL ||
-      touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
-    if (!delivered) {
-      sync_failed_touch_delivery(input, touch.pointerId, terminal_event);
+    if (delivered) {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      switch (touch.eventType) {
+        case LI_TOUCH_EVENT_HOVER:
+        case LI_TOUCH_EVENT_DOWN:
+        case LI_TOUCH_EVENT_MOVE:
+          input->accepted_touch_contacts.insert(touch.pointerId);
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+          input->accepted_touch_contacts.erase(touch.pointerId);
+          break;
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          input->accepted_touch_contacts.clear();
+          break;
+      }
+    } else {
+      sync_failed_touch_delivery(input, touch.pointerId, touch.eventType);
     }
   }
 
@@ -4527,21 +4559,32 @@ namespace input {
       return data;
     };
 
+    // A rejected new contact is removed when no later queued transition exists.
     passthrough(input, touch_packet(1, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
     const bool admitted = input->projected_touch_contacts.find(1) != input->projected_touch_contacts.end();
     input->input_queue.clear();
     input->drain_scheduled = false;
-    sync_failed_touch_delivery(input, 1, false);
-    result.rejected_contact_removed =
+    sync_failed_touch_delivery(input, 1, LI_TOUCH_EVENT_MOVE);
+    result.rejected_new_contact_removed =
       admitted && input->projected_touch_contacts.find(1) == input->projected_touch_contacts.end();
 
+    // A failed MOVE preserves an already-accepted contact.
     passthrough(input, touch_packet(2, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
-    passthrough(input, touch_packet(2, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    input->input_queue.clear();
+    input->drain_scheduled = false;
+    input->accepted_touch_contacts.insert(2);
+    sync_failed_touch_delivery(input, 2, LI_TOUCH_EVENT_MOVE);
+    result.accepted_contact_preserved_on_failed_move =
+      input->projected_touch_contacts.find(2) != input->projected_touch_contacts.end();
+
+    // A later queued DOWN for the same pointer is preserved across failure sync.
+    passthrough(input, touch_packet(3, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    passthrough(input, touch_packet(3, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
     const bool later_down_queued = !input->input_queue.empty();
-    sync_failed_touch_delivery(input, 2, false);
+    sync_failed_touch_delivery(input, 3, LI_TOUCH_EVENT_MOVE);
     result.later_queued_down_preserved =
       later_down_queued &&
-      input->projected_touch_contacts.find(2) != input->projected_touch_contacts.end();
+      input->projected_touch_contacts.find(3) != input->projected_touch_contacts.end();
 
     config::input.mouse = old_mouse;
     test_suppress_input_scheduling = old_suppress;
@@ -5199,6 +5242,7 @@ namespace input {
       input->controller_projection = controller_projection_t {};
       input->controller_touch_supported_snapshot.fill(false);
       input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
       input->projected_pen_contact = false;
       input->projected_pen_buttons = 0;
       input->projected_controller_touch_contacts.clear();
