@@ -590,6 +590,47 @@ namespace input {
         ++it;
       }
     }
+    // Device state was cleared, but later queued transitions may establish new
+    // contacts for a replacement device; rebuild projection from those packets in order.
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(SS_CONTROLLER_TOUCH_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) != SS_CONTROLLER_TOUCH_MAGIC) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(queued.data.data());
+      if (packet->controllerNumber != index) {
+        continue;
+      }
+      const auto pointer_id = util::endian::little(packet->pointerId);
+      const auto contact_key = prefix | pointer_id;
+      switch (packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+          if (input.projected_controller_touch_contacts.find(contact_key) == input.projected_controller_touch_contacts.end() &&
+              input.projected_controller_touch_contacts.size() < MAX_PROJECTED_CONTROLLER_TOUCH_CONTACTS) {
+            input.projected_controller_touch_contacts.insert(contact_key);
+          }
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+          input.projected_controller_touch_contacts.erase(contact_key);
+          break;
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          for (auto it = input.projected_controller_touch_contacts.begin();
+               it != input.projected_controller_touch_contacts.end();) {
+            if ((*it & 0xFFFFFFFF00000000ULL) == prefix) {
+              it = input.projected_controller_touch_contacts.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
   }
 
   // Requires input_queue_lock to be held.
@@ -607,7 +648,8 @@ namespace input {
         }
       } else if (magic == MULTI_CONTROLLER_MAGIC_GEN5 && queued.data.size() >= sizeof(NV_MULTI_CONTROLLER_PACKET)) {
         const auto *packet = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(queued.data.data());
-        if (packet->controllerNumber == controller_number) {
+        const bool active = (packet->activeGamepadMask & (1u << packet->controllerNumber)) != 0;
+        if (packet->controllerNumber == controller_number && !active) {
           return true;
         }
       }
@@ -4643,6 +4685,30 @@ namespace input {
       input->input_queue.size() == MAX_INPUT_QUEUE_DEPTH &&
       !input->reconcile_pending &&
       !input->reconcile_after_drain;
+
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->drain_scheduled = false;
+      input->projected_controller_touch_contacts.clear();
+      input->controller_attached[0] = true;
+      input->controller_projection.attached[0] = true;
+      input->controller_touch_supported_snapshot[0] = true;
+      input->controller_touch_max_pointer_snapshot[0] = 1;
+    }
+    auto replacement_down = header_bytes(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
+    auto *replacement_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(replacement_down.data());
+    replacement_packet->controllerNumber = 0;
+    replacement_packet->eventType = LI_TOUCH_EVENT_DOWN;
+    replacement_packet->pointerId = util::endian::little(static_cast<std::uint32_t>(0));
+    admit(std::move(replacement_down));
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      set_controller_attached_locked(*input, 0, false);
+      result.detach_rebuild_preserved_queued_controller_touch =
+        input->projected_controller_touch_contacts.find(0) != input->projected_controller_touch_contacts.end() &&
+        !input->input_queue.empty();
+    }
 
     result.reconciliation_requested = input->reconcile_pending || input->reconcile_after_drain;
     result.held_key_retained =
