@@ -1064,6 +1064,7 @@ TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
     candidate_gids.push_back(65534);
   }
   gid_t probe_gid = staged_stat.st_gid;
+  bool probe_group_readable = false;
   for (const auto gid : candidate_gids) {
     if (gid == staged_stat.st_gid) {
       continue;
@@ -1076,16 +1077,18 @@ TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
       continue;
     }
     const std::string reference = (dir / "reference").string();
-    const int reference_fd = ::open(reference.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    const int reference_fd = ::open(reference.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (reference_fd < 0) {
       continue;
     }
     ::close(reference_fd);
     struct stat reference_stat {};
     const bool inherits_group = ::stat(reference.c_str(), &reference_stat) == 0 && reference_stat.st_gid == gid;
+    const bool grants_group_read = inherits_group && (reference_stat.st_mode & S_IRGRP) != 0;
     ::unlink(reference.c_str());
     if (inherits_group) {
       probe_gid = gid;
+      probe_group_readable = grants_group_read;
       break;
     }
   }
@@ -1094,12 +1097,35 @@ TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
     std::filesystem::remove_all(dir, ec);
     GTEST_SKIP() << "Could not create a setgid directory with an alternate group";
   }
+  if (!probe_group_readable) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Probe mode does not grant group read under current umask";
+  }
 
   ASSERT_TRUE(http::replace_file(temp, target));
   struct stat published_stat {};
   ASSERT_EQ(::stat(target.c_str(), &published_stat), 0);
   EXPECT_EQ(published_stat.st_gid, probe_gid);
   EXPECT_NE(published_stat.st_gid, staged_stat.st_gid);
+  EXPECT_NE(published_stat.st_mode & S_IRGRP, 0);
+
+  const ssize_t acl_size = ::getxattr(target.c_str(), "system.posix_acl_access", nullptr, 0);
+  if (acl_size > 0) {
+    std::vector<char> acl(static_cast<std::size_t>(acl_size));
+    ASSERT_EQ(::getxattr(target.c_str(), "system.posix_acl_access", acl.data(), acl.size()), acl_size);
+    ASSERT_GE(acl.size(), 4u);
+    const auto entries = (acl.size() - 4) / 8;
+    for (std::size_t i = 0; i < entries; ++i) {
+      std::uint16_t tag = 0;
+      std::uint32_t id = 0;
+      std::memcpy(&tag, acl.data() + 4 + i * 8, sizeof(tag));
+      std::memcpy(&id, acl.data() + 4 + i * 8 + 4, sizeof(id));
+      if (tag == 0x08) {
+        EXPECT_NE(id, static_cast<std::uint32_t>(staged_stat.st_gid)) << "stale ACL grant to old group";
+      }
+    }
+  }
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
