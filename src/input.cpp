@@ -3259,8 +3259,16 @@ namespace input {
     }
     const auto backend_kpid = make_kpid(*backend_key, platf::keyboard_ownership_flags(modcode, flags));
     auto it = key_press.find(backend_kpid);
-    return it != key_press.end() &&
-           (it->second.active_count > 0 || it->second.pending_release_count > 0);
+    if (it == key_press.end() ||
+        (it->second.active_count == 0 && it->second.pending_release_count == 0)) {
+      return false;
+    }
+    const auto current_desktop = platf::input_desktop_identity();
+    if (it->second.desktop_identity != 0 && current_desktop != 0 &&
+        current_desktop != it->second.desktop_identity) {
+      return false;
+    }
+    return true;
   }
 
   // Requires key_press_mutex to be held.

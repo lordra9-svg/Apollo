@@ -1534,19 +1534,6 @@ namespace http {
 
       auto rollback_published_exchange = [&](const char *reason) {
         bool restored = false;
-        if (!path_matches_stat(publish_path, staged_stat) && path_matches_fd(work_temp_file, target_fd)) {
-          int restore_error = 0;
-          if (exchange_paths(work_temp_file, publish_path, restore_error) == 1 && path_matches_fd(publish_path, target_fd)) {
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; restored previous cover"sv;
-            const bool rescued = rescue_displaced_staging_path(work_temp_file, staged_stat);
-            if (!rescued && work_temp_file == temp_file && retained_temp_path) {
-              *retained_temp_path = true;
-            }
-            ::close(target_fd);
-            return false;
-          }
-          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; failed to restore previous cover: "sv << std::strerror(restore_error);
-        }
         if (path_matches_stat(publish_path, staged_stat)) {
           struct stat displaced_stat {};
           const bool displaced_valid =

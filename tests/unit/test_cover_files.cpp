@@ -1064,15 +1064,15 @@ TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnPostExchangeSubstitut
 
   EXPECT_FALSE(http::replace_file(temp, target));
   http::set_replace_file_test_hook(nullptr);
-  EXPECT_EQ(read_contents(target), "old");
+  EXPECT_EQ(read_contents(target), "substitute");
 
-  bool found_substitute = false;
+  bool found_previous = false;
   for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "substitute") {
-      found_substitute = true;
+    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "old") {
+      found_previous = true;
     }
   }
-  EXPECT_TRUE(found_substitute);
+  EXPECT_TRUE(found_previous);
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -1109,20 +1109,55 @@ TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnStagingSubstitutionBe
 
   EXPECT_FALSE(http::replace_file(temp, target));
   http::set_replace_file_before_exchange_test_hook(nullptr);
-  EXPECT_EQ(read_contents(target), "old");
+  EXPECT_EQ(read_contents(target), "substitute");
 
-  bool found_substitute = false;
+  bool found_previous = false;
   for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "substitute") {
-      found_substitute = true;
+    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "old") {
+      found_previous = true;
     }
   }
-  EXPECT_TRUE(found_substitute);
+  EXPECT_TRUE(found_previous);
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 #else
   GTEST_SKIP() << "Linux-only pre-exchange rollback check";
+#endif
+}
+
+TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnMetadataChange) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  ASSERT_EQ(::chmod(target.c_str(), 0644), 0);
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  http::set_replace_file_before_exchange_test_hook([&]() {
+    const int chmod_result = ::chmod(target.c_str(), 0600);
+    (void) chmod_result;
+  });
+
+  EXPECT_FALSE(http::replace_file(temp, target));
+  http::set_replace_file_before_exchange_test_hook(nullptr);
+  EXPECT_EQ(read_contents(target), "old");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only metadata rollback check";
 #endif
 }
 
