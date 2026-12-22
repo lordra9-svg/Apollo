@@ -46,6 +46,7 @@ namespace input {
     bool reconciliation_requested {};
     bool held_key_retained {};
     bool key_repeat_retained {};
+    bool unsupported_controller_touch_pointer_dropped {};
   };
 
   /**
@@ -63,7 +64,6 @@ namespace input {
     bool backend_cancel_cleared_stale_projected {};
     bool backend_cancel_preserved_queued_transition {};
     bool failure_correction_projection_capped {};
-    bool unsupported_controller_touch_pointer_dropped {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

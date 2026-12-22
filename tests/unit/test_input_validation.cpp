@@ -321,6 +321,7 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
   EXPECT_FALSE(result.reconciliation_requested);
   EXPECT_TRUE(result.held_key_retained);
   EXPECT_TRUE(result.key_repeat_retained);
+  EXPECT_TRUE(result.unsupported_controller_touch_pointer_dropped);
 }
 
 TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
@@ -333,7 +334,6 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.backend_cancel_cleared_stale_projected);
   EXPECT_TRUE(result.backend_cancel_preserved_queued_transition);
   EXPECT_TRUE(result.failure_correction_projection_capped);
-  EXPECT_TRUE(result.unsupported_controller_touch_pointer_dropped);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
