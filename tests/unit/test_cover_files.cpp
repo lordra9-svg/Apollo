@@ -1185,6 +1185,59 @@ TEST(CoverFileReplaceTest, RejectsChangedStagingIdentityBeforePublication) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, WindowsRejectsChangedStagingIdentityBeforePublication) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  const std::string moved = temp + ".moved";
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+
+  http::staging_file_identity_t staging_identity {};
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    staging_identity = http::get_staging_file_identity(staged);
+    ASSERT_TRUE(staging_identity.valid);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  std::error_code ec;
+  std::filesystem::rename(temp, moved, ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ofstream replacement(temp, std::ios::binary | std::ios::trunc);
+    replacement << "other";
+  }
+
+  EXPECT_FALSE(http::replace_file(temp, target, nullptr, &staging_identity));
+  EXPECT_EQ(read_contents(target), "old");
+
+  ASSERT_TRUE(std::filesystem::remove(temp, ec));
+  http::staging_file_identity_t fresh_identity {};
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    fresh_identity = http::get_staging_file_identity(staged);
+    ASSERT_TRUE(fresh_identity.valid);
+    ASSERT_EQ(std::fwrite("final", 1, 5, staged), 5u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+  ASSERT_TRUE(http::replace_file(temp, target, nullptr, &fresh_identity));
+  EXPECT_EQ(read_contents(target), "final");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Windows-only staging identity check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

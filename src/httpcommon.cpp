@@ -1036,7 +1036,6 @@ namespace http {
       *retained_temp_path = false;
     }
 #ifdef _WIN32
-    (void) expected_staging_identity;
     std::string publish_file = file;
     {
       std::error_code link_ec;
@@ -1051,6 +1050,36 @@ namespace http {
     }
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {publish_file};
+    auto query_file_info = [](const std::filesystem::path &path, BY_HANDLE_FILE_INFORMATION &info) {
+      HANDLE handle = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+      );
+      if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+      const bool ok = GetFileInformationByHandle(handle, &info);
+      CloseHandle(handle);
+      return ok;
+    };
+    auto staging_identity_matches = [&](const std::filesystem::path &path) {
+      if (!expected_staging_identity || !expected_staging_identity->valid) {
+        return true;
+      }
+      BY_HANDLE_FILE_INFORMATION info {};
+      return query_file_info(path, info) &&
+             info.dwVolumeSerialNumber == static_cast<DWORD>(expected_staging_identity->device) &&
+             ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow) == expected_staging_identity->inode;
+    };
+    if (!staging_identity_matches(temp_path)) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+      return false;
+    }
     if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
       const HANDLE write_check = CreateFileW(
         target_path.c_str(),
@@ -1075,23 +1104,6 @@ namespace http {
       }
       CloseHandle(write_check);
 
-      auto query_file_info = [](const std::filesystem::path &path, BY_HANDLE_FILE_INFORMATION &info) {
-        HANDLE handle = CreateFileW(
-          path.c_str(),
-          FILE_READ_ATTRIBUTES,
-          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-          nullptr,
-          OPEN_EXISTING,
-          FILE_ATTRIBUTE_NORMAL,
-          nullptr
-        );
-        if (handle == INVALID_HANDLE_VALUE) {
-          return false;
-        }
-        const bool ok = GetFileInformationByHandle(handle, &info);
-        CloseHandle(handle);
-        return ok;
-      };
       auto matches_target_identity = [&](const std::filesystem::path &path) {
         BY_HANDLE_FILE_INFORMATION info {};
         return query_file_info(path, info) &&
@@ -1110,6 +1122,15 @@ namespace http {
                CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
       };
 
+      if (!staging_identity_matches(temp_path)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+        return false;
+      }
+      // ReplaceFileW operates by pathname, so verify the expected staging object
+      // immediately before the call. It documents that the replacement file assumes
+      // the target name and target attributes are partially preserved, but object
+      // identity behavior can vary by filesystem; verify source identity before the
+      // call rather than asserting a specific post-call file index.
       const std::filesystem::path backup_path {make_temp_file_path(file)};
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
         if (is_unchanged_target(backup_path)) {
@@ -1198,9 +1219,17 @@ namespace http {
       return false;
     }
 
+    if (!staging_identity_matches(temp_path)) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+      return false;
+    }
     if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
       const DWORD move_error = GetLastError();
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << move_error;
+      return false;
+    }
+    if (!staging_identity_matches(target_path)) {
+      BOOST_LOG(error) << "Couldn't verify published cover ["sv << file << "]: live file identity does not match staging"sv;
       return false;
     }
     return true;
