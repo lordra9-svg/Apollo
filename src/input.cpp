@@ -4016,10 +4016,14 @@ namespace input {
     }
 
     auto &newest = queue.back();
+    const auto transition_seq = newest.controller_transition_seq;
     newest.data = std::move(incoming);
     newest.pointer_motion_sequence = 0;
     newest.pointer_motion_dropped_before = 0;
     classify_queued_input(newest);
+    if (newest.controller_transition >= 0) {
+      newest.controller_transition_seq = transition_seq;
+    }
     return true;
   }
 
@@ -4082,6 +4086,11 @@ namespace input {
             entry.pointer_motion_sequence = std::max(entry.pointer_motion_sequence, batchable_entry.pointer_motion_sequence);
             entry.pointer_motion_dropped_before =
               std::max(entry.pointer_motion_dropped_before, batchable_entry.pointer_motion_dropped_before);
+            if (batchable_entry.controller_transition >= 0) {
+              entry.controller_transition = batchable_entry.controller_transition;
+              entry.controller_transition_attached = batchable_entry.controller_transition_attached;
+              entry.controller_transition_seq = batchable_entry.controller_transition_seq;
+            }
             // Erase this entry since it was batched
             i = input->input_queue.erase(i);
           } else {
