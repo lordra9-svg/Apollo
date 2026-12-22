@@ -2821,11 +2821,14 @@ namespace input {
         return;
       }
       const auto *packet = reinterpret_cast<const SS_PEN_PACKET *>(input_data.data());
-      if (packet->eventType == LI_TOUCH_EVENT_UP ||
-          packet->eventType == LI_TOUCH_EVENT_CANCEL ||
-          packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
         input.projected_pen_contact = false;
         input.projected_pen_buttons = 0;
+      } else if (packet->eventType == LI_TOUCH_EVENT_UP ||
+                 packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+                 packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        input.projected_pen_contact = false;
+        input.projected_pen_buttons = packet->penButtons;
       } else {
         input.projected_pen_contact = true;
         input.projected_pen_buttons = packet->penButtons;
@@ -4867,6 +4870,20 @@ namespace input {
     reinterpret_cast<SS_PEN_PACKET *>(pen_invalid.data())->eventType = 0xFF;
     passthrough(input, std::move(pen_invalid), crypto::PERM::_all_inputs);
     result.invalid_pen_event_dropped = input->input_queue.empty();
+
+    auto pen_packet = [&](std::uint8_t event_type, std::uint8_t pen_buttons) {
+      auto data = make_packet(SS_PEN_MAGIC, sizeof(SS_PEN_PACKET));
+      auto *packet = reinterpret_cast<SS_PEN_PACKET *>(data.data());
+      packet->eventType = event_type;
+      packet->penButtons = pen_buttons;
+      return data;
+    };
+    passthrough(input, pen_packet(LI_TOUCH_EVENT_UP, LI_PEN_BUTTON_PRIMARY), crypto::PERM::_all_inputs);
+    input->input_queue.clear();
+    input->drain_scheduled = false;
+    const auto pen_move_after_up = pen_packet(LI_TOUCH_EVENT_MOVE, 0);
+    result.pen_up_buttons_preserved_for_recovery =
+      pen_packet_changes_hold_locked(*input, pen_move_after_up);
 
     auto controller_touch_invalid = make_packet(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
     auto *controller_touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(controller_touch_invalid.data());

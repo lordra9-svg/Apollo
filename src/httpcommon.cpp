@@ -1175,7 +1175,7 @@ namespace http {
         HANDLE handle = CreateFileW(
           backup_path.c_str(),
           DELETE | FILE_READ_ATTRIBUTES,
-          0,
+          FILE_SHARE_READ,
           nullptr,
           OPEN_EXISTING,
           FILE_ATTRIBUTE_NORMAL,
