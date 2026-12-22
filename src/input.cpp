@@ -3881,14 +3881,21 @@ namespace input {
     }
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (!input->controller_touch_supported_snapshot[packet->controllerNumber]) {
+        clear_projected_controller_touch_contacts_locked(*input, packet->controllerNumber);
+        return;
+      }
       const auto pointer_id = util::endian::little(packet->pointerId);
       const std::int64_t max_pointer = input->controller_touch_max_pointer_snapshot[packet->controllerNumber];
       const bool pointer_supported =
         packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
         max_pointer < 0 ||
         static_cast<std::uint64_t>(pointer_id) <= static_cast<std::uint64_t>(max_pointer);
-      if (!input->controller_touch_supported_snapshot[packet->controllerNumber] || !pointer_supported) {
-        clear_projected_controller_touch_contacts_locked(*input, packet->controllerNumber);
+      if (!pointer_supported) {
+        const auto contact_key =
+          (static_cast<std::uint64_t>(packet->controllerNumber) << 32) |
+          pointer_id;
+        input->projected_controller_touch_contacts.erase(contact_key);
         return;
       }
     }
@@ -4622,6 +4629,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->controller_attached[0] = true;
+      input->controller_projection.attached[0] = true;
       input->controller_touch_supported_snapshot[0] = true;
       input->controller_touch_max_pointer_snapshot[0] = 1;
     }
