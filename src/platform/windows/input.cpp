@@ -1793,8 +1793,8 @@ namespace platf {
     return gamepad.gp && gamepad.touch_supported;
   }
 
-  int controller_touch_max_pointer(input_t &input, int global_index) {
-    return controller_touch_supported(input, global_index) ? 0x7FFFFFFF : -1;
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index) {
+    return controller_touch_supported(input, global_index) ? 0xFFFFFFFFLL : -1;
   }
 
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {

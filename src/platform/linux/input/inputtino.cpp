@@ -159,7 +159,7 @@ namespace platf {
            std::holds_alternative<inputtino::PS5Joypad>(*gamepad->joypad);
   }
 
-  int controller_touch_max_pointer(input_t &input, int global_index) {
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index) {
     return controller_touch_supported(input, global_index) ? 1 : -1;
   }
 

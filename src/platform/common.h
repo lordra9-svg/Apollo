@@ -906,7 +906,7 @@ namespace platf {
    * @param global_index The platform-global gamepad index.
    * @return Highest supported pointer ID, or -1 when controller touch is unsupported.
    */
-  int controller_touch_max_pointer(input_t &input, int global_index);
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index);
 
   /**
    * @brief Send a gamepad motion event to the OS.

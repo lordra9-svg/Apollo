@@ -581,7 +581,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     return false;
   }
 
-  int controller_touch_max_pointer(input_t &input, int global_index) {
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index) {
     (void) input;
     (void) global_index;
     return -1;
