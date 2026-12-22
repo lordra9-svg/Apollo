@@ -1212,7 +1212,7 @@ namespace http {
     const std::filesystem::path probe_path {make_temp_file_path(file)};
     HANDLE probe = CreateFileW(
       probe_path.c_str(),
-      GENERIC_READ | GENERIC_WRITE,
+      GENERIC_READ | GENERIC_WRITE | DELETE,
       0,
       nullptr,
       CREATE_NEW,
@@ -1224,6 +1224,14 @@ namespace http {
       BOOST_LOG(error) << "Couldn't create ["sv << probe_path.string() << "]: "sv << probe_error;
       return false;
     }
+    auto delete_probe = [&]() {
+      FILE_DISPOSITION_INFO disposition {};
+      disposition.DeleteFile = TRUE;
+      if (!SetFileInformationByHandle(probe, FileDispositionInfo, &disposition, sizeof(disposition))) {
+        BOOST_LOG(warning) << "Couldn't remove probe ["sv << probe_path.string() << "]: "sv << GetLastError();
+      }
+      CloseHandle(probe);
+    };
 
     PSECURITY_DESCRIPTOR probe_sd = nullptr;
     PACL probe_dacl = nullptr;
@@ -1237,13 +1245,12 @@ namespace http {
       nullptr,
       &probe_sd
     );
-    CloseHandle(probe);
+    delete_probe();
     if (get_acl_result != ERROR_SUCCESS || !probe_dacl) {
       BOOST_LOG(error) << "Couldn't read inherited policy for ["sv << file << "]: "sv << get_acl_result;
       if (probe_sd) {
         LocalFree(probe_sd);
       }
-      DeleteFileW(probe_path.c_str());
       return false;
     }
     const HANDLE staging_handle = CreateFileW(
@@ -1260,7 +1267,6 @@ namespace http {
       if (probe_sd) {
         LocalFree(probe_sd);
       }
-      DeleteFileW(probe_path.c_str());
       BOOST_LOG(error) << "Couldn't open staging for metadata application ["sv << file << "]: "sv << open_error;
       return false;
     }
@@ -1274,7 +1280,6 @@ namespace http {
         if (probe_sd) {
           LocalFree(probe_sd);
         }
-        DeleteFileW(probe_path.c_str());
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before metadata application"sv;
         return false;
       }
@@ -1292,7 +1297,6 @@ namespace http {
     );
     CloseHandle(staging_handle);
     LocalFree(probe_sd);
-    DeleteFileW(probe_path.c_str());
     if (set_acl_result != ERROR_SUCCESS) {
       BOOST_LOG(error) << "Couldn't apply inherited policy to ["sv << file << "]: "sv << set_acl_result;
       return false;

@@ -20,7 +20,7 @@ using namespace std::literals;
 namespace platf::pen {
   bool update(client_input_raw_t *raw, const touch_port_t &touch_port, const pen_input_t &pen) {
     if (!raw->pen) {
-      return false;
+      return pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
     }
 
     if (pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {

@@ -58,6 +58,9 @@ namespace input {
     bool rejected_new_contact_removed {};
     bool accepted_contact_preserved_on_failed_move {};
     bool later_queued_down_preserved {};
+    bool accepted_contacts_bounded {};
+    bool backend_cancel_cleared_accepted {};
+    bool backend_cancel_preserved_queued_transition {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

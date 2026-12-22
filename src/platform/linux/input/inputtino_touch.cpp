@@ -26,6 +26,12 @@ namespace platf::touch {
       *cancelled_all = false;
     }
     if (!raw->touch) {
+      if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+        if (cancelled_all) {
+          *cancelled_all = true;
+        }
+        return true;
+      }
       return false;
     }
     {

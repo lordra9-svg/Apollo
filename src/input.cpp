@@ -854,6 +854,30 @@ namespace input {
 
   void schedule_contact_cancel_retry(const std::shared_ptr<input_t> &input);
 
+  // Requires input_queue_lock to be held.
+  void record_accepted_touch_event_locked(input_t &input, std::uint8_t event_type, std::uint32_t pointer_id, bool backend_cancelled_all) {
+    if (backend_cancelled_all) {
+      input.accepted_touch_contacts.clear();
+    }
+    switch (event_type) {
+      case LI_TOUCH_EVENT_HOVER:
+      case LI_TOUCH_EVENT_DOWN:
+      case LI_TOUCH_EVENT_MOVE:
+        if (input.accepted_touch_contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
+          input.accepted_touch_contacts.insert(pointer_id);
+        }
+        break;
+      case LI_TOUCH_EVENT_UP:
+      case LI_TOUCH_EVENT_CANCEL:
+      case LI_TOUCH_EVENT_HOVER_LEAVE:
+        input.accepted_touch_contacts.erase(pointer_id);
+        break;
+      case LI_TOUCH_EVENT_CANCEL_ALL:
+        input.accepted_touch_contacts.clear();
+        break;
+    }
+  }
+
   void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, std::uint8_t event_type) {
     const bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
       event_type == LI_TOUCH_EVENT_CANCEL ||
@@ -3662,26 +3686,7 @@ namespace input {
     const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch, &backend_cancelled_all);
     if (delivered) {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (backend_cancelled_all) {
-        input->accepted_touch_contacts.clear();
-      }
-      switch (touch.eventType) {
-        case LI_TOUCH_EVENT_HOVER:
-        case LI_TOUCH_EVENT_DOWN:
-        case LI_TOUCH_EVENT_MOVE:
-          if (input->accepted_touch_contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
-            input->accepted_touch_contacts.insert(touch.pointerId);
-          }
-          break;
-        case LI_TOUCH_EVENT_UP:
-        case LI_TOUCH_EVENT_CANCEL:
-        case LI_TOUCH_EVENT_HOVER_LEAVE:
-          input->accepted_touch_contacts.erase(touch.pointerId);
-          break;
-        case LI_TOUCH_EVENT_CANCEL_ALL:
-          input->accepted_touch_contacts.clear();
-          break;
-      }
+      record_accepted_touch_event_locked(*input, touch.eventType, touch.pointerId, backend_cancelled_all);
     } else {
       if (backend_cancelled_all) {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -4597,6 +4602,34 @@ namespace input {
     result.later_queued_down_preserved =
       later_down_queued &&
       input->projected_touch_contacts.find(3) != input->projected_touch_contacts.end();
+
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->accepted_touch_contacts.clear();
+      for (std::uint32_t pointer_id = 0; pointer_id < MAX_ACCEPTED_TOUCH_CONTACTS + 8; ++pointer_id) {
+        record_accepted_touch_event_locked(*input, LI_TOUCH_EVENT_DOWN, pointer_id, false);
+      }
+      result.accepted_contacts_bounded =
+        input->accepted_touch_contacts.size() == MAX_ACCEPTED_TOUCH_CONTACTS;
+    }
+
+    input->input_queue.clear();
+    input->projected_touch_contacts.clear();
+    input->accepted_touch_contacts.clear();
+    input->drain_scheduled = false;
+    passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->accepted_touch_contacts.insert(99);
+      record_accepted_touch_event_locked(*input, LI_TOUCH_EVENT_MOVE, 4, true);
+      result.backend_cancel_cleared_accepted =
+        input->accepted_touch_contacts.find(99) == input->accepted_touch_contacts.end() &&
+        input->accepted_touch_contacts.find(4) != input->accepted_touch_contacts.end();
+      result.backend_cancel_preserved_queued_transition =
+        input->projected_touch_contacts.find(4) != input->projected_touch_contacts.end() &&
+        !input->input_queue.empty();
+    }
 
     config::input.mouse = old_mouse;
     test_suppress_input_scheduling = old_suppress;

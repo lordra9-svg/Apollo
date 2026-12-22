@@ -328,6 +328,9 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.rejected_new_contact_removed);
   EXPECT_TRUE(result.accepted_contact_preserved_on_failed_move);
   EXPECT_TRUE(result.later_queued_down_preserved);
+  EXPECT_TRUE(result.accepted_contacts_bounded);
+  EXPECT_TRUE(result.backend_cancel_cleared_accepted);
+  EXPECT_TRUE(result.backend_cancel_preserved_queued_transition);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
