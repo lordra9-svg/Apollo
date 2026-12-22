@@ -1203,19 +1203,43 @@ namespace http {
       DeleteFileW(probe_path.c_str());
       return false;
     }
-    if (!staging_identity_matches(temp_path)) {
+    const HANDLE staging_handle = CreateFileW(
+      temp_path.c_str(),
+      WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr
+    );
+    if (staging_handle == INVALID_HANDLE_VALUE) {
+      const DWORD open_error = GetLastError();
       if (probe_sd) {
         LocalFree(probe_sd);
       }
       DeleteFileW(probe_path.c_str());
-      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before metadata application"sv;
+      BOOST_LOG(error) << "Couldn't open staging for metadata application ["sv << file << "]: "sv << open_error;
       return false;
     }
-    // SetNamedSecurityInfoW applies the DACL by pathname, so verify the staging
-    // identity immediately before applying probe metadata. A check-to-open race
-    // remains inherent to the pathname API; the pre-move check narrows it further.
-    const DWORD set_acl_result = SetNamedSecurityInfoW(
-      const_cast<LPWSTR>(temp_path.c_str()),
+    if (expected_staging_identity && expected_staging_identity->valid) {
+      BY_HANDLE_FILE_INFORMATION info {};
+      const bool matches = GetFileInformationByHandle(staging_handle, &info) &&
+                           info.dwVolumeSerialNumber == static_cast<DWORD>(expected_staging_identity->device) &&
+                           ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow) == expected_staging_identity->inode;
+      if (!matches) {
+        CloseHandle(staging_handle);
+        if (probe_sd) {
+          LocalFree(probe_sd);
+        }
+        DeleteFileW(probe_path.c_str());
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before metadata application"sv;
+        return false;
+      }
+    }
+    // Apply probe metadata through the verified staging handle so a pathname
+    // substitution cannot redirect the DACL update to an unrelated object.
+    const DWORD set_acl_result = SetSecurityInfo(
+      staging_handle,
       SE_FILE_OBJECT,
       DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
       nullptr,
@@ -1223,6 +1247,7 @@ namespace http {
       probe_dacl,
       nullptr
     );
+    CloseHandle(staging_handle);
     LocalFree(probe_sd);
     DeleteFileW(probe_path.c_str());
     if (set_acl_result != ERROR_SUCCESS) {
@@ -1241,13 +1266,10 @@ namespace http {
     }
     if (!staging_identity_matches(target_path)) {
       const DWORD verify_error = GetLastError();
-      BOOST_LOG(error) << "Couldn't verify published cover ["sv << file << "]: live file identity does not match staging; rolling back: "sv << verify_error;
-      // The destination was absent before this no-replace MoveFileExW, so the
-      // current name was created by this publication attempt. Roll back to the
-      // prior absent state instead of leaving a changed live cover on failure.
-      if (!DeleteFileW(target_path.c_str())) {
-        BOOST_LOG(warning) << "Couldn't roll back published cover ["sv << file << "]: "sv << GetLastError();
-      }
+      // Mistmatch could mean another writer replaced the destination after the
+      // move; deleting by pathname could remove that successor. Leave it intact
+      // and fail closed, accepting the changed live-name residual.
+      BOOST_LOG(error) << "Couldn't verify published cover ["sv << file << "]: live file identity does not match staging; leaving destination untouched: "sv << verify_error;
       return false;
     }
     return true;

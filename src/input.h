@@ -5,9 +5,11 @@
 #pragma once
 
 // standard includes
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <utility>
+#include <vector>
 
 // local includes
 #include "platform/common.h"
@@ -16,6 +18,24 @@
 
 namespace input {
   struct input_t;
+
+  struct controller_transition_t {
+    int controller_number {-1};
+    bool attached {};
+    std::uint64_t sequence {};
+  };
+
+  struct controller_projection_t {
+    std::array<bool, platf::MAX_GAMEPADS> attached {};
+    std::array<std::uint64_t, platf::MAX_GAMEPADS> latest_sequence {};
+    std::uint64_t next_sequence {};
+  };
+
+  controller_transition_t admit_controller_transition(controller_projection_t &projection, int controller_number, bool attached);
+  controller_transition_t replace_controller_transition(controller_transition_t existing, int controller_number, bool attached);
+  void batch_controller_transition(controller_transition_t &dest, const controller_transition_t &src);
+  void complete_controller_transition(controller_projection_t &projection, const controller_transition_t &transition, bool actual_attached);
+  bool controller_packet_changes_hold(const controller_projection_t &projection, const std::vector<std::uint8_t> &input_data);
 
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
