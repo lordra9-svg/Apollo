@@ -1090,8 +1090,11 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
    */
-  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all) {
     auto raw = (client_input_raw_t *) input;
+    if (cancelled_all) {
+      *cancelled_all = false;
+    }
 
     // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
@@ -1125,7 +1128,11 @@ namespace platf {
 
     // If this is a special request to cancel all touches, do that and return
     if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      return cancel_all_active_touches(raw);
+      const bool cancelled = cancel_all_active_touches(raw);
+      if (cancelled && cancelled_all) {
+        *cancelled_all = true;
+      }
+      return cancelled;
     }
 
     // Preserve the last successfully submitted touch state in case this update
@@ -1141,6 +1148,9 @@ namespace platf {
       if (!cancel_all_active_touches(raw)) {
         restore_failed_touch_state(raw, previousTouchInfo, previousActiveTouchSlots, touch.eventType, touch.pointerId);
         return false;
+      }
+      if (cancelled_all) {
+        *cancelled_all = true;
       }
       std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
       previousActiveTouchSlots = 0;

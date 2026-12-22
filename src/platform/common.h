@@ -874,7 +874,7 @@ namespace platf {
    * @param touch The touch event.
    * @return False when a cancellation could not be injected and should be retried.
    */
-  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch);
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all = nullptr);
 
   /**
    * @brief Send a pen event to the OS.

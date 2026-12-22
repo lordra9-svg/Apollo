@@ -16,5 +16,5 @@
 using namespace std::literals;
 
 namespace platf::touch {
-  bool update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch);
+  bool update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all = nullptr);
 }

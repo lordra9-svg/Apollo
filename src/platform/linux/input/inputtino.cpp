@@ -124,9 +124,9 @@ namespace platf {
     platf::keyboard::unicode(raw, utf8, size);
   }
 
-  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all) {
     auto raw = (client_input_raw_t *) input;
-    return platf::touch::update(raw, touch_port, touch);
+    return platf::touch::update(raw, touch_port, touch, cancelled_all);
   }
 
   bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {

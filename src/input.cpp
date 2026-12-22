@@ -59,6 +59,8 @@ namespace input {
   constexpr std::size_t DROPPED_INPUT_REPORT_INTERVAL = 1000;
   /// Maximum projected active touch contacts retained for overflow classification.
   constexpr std::size_t MAX_PROJECTED_TOUCH_CONTACTS = 64;
+  /// Maximum accepted backend touch contacts retained for delivery-failure sync.
+  constexpr std::size_t MAX_ACCEPTED_TOUCH_CONTACTS = 64;
   /// Maximum projected active controller-touch contacts retained for classification.
   constexpr std::size_t MAX_PROJECTED_CONTROLLER_TOUCH_CONTACTS = 64;
 
@@ -3656,14 +3658,20 @@ namespace input {
       contact_area.second,
     };
 
-    const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch);
+    bool backend_cancelled_all = false;
+    const bool delivered = platf::touch_update(input->client_context.get(), abs_port, touch, &backend_cancelled_all);
     if (delivered) {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (backend_cancelled_all) {
+        input->accepted_touch_contacts.clear();
+      }
       switch (touch.eventType) {
         case LI_TOUCH_EVENT_HOVER:
         case LI_TOUCH_EVENT_DOWN:
         case LI_TOUCH_EVENT_MOVE:
-          input->accepted_touch_contacts.insert(touch.pointerId);
+          if (input->accepted_touch_contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
+            input->accepted_touch_contacts.insert(touch.pointerId);
+          }
           break;
         case LI_TOUCH_EVENT_UP:
         case LI_TOUCH_EVENT_CANCEL:
@@ -3675,6 +3683,10 @@ namespace input {
           break;
       }
     } else {
+      if (backend_cancelled_all) {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->accepted_touch_contacts.clear();
+      }
       sync_failed_touch_delivery(input, touch.pointerId, touch.eventType);
     }
   }
