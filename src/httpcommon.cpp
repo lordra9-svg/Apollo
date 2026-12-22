@@ -999,7 +999,35 @@ namespace http {
       struct stat expected {};
       expected.st_dev = static_cast<dev_t>(identity.device);
       expected.st_ino = static_cast<ino_t>(identity.inode);
-      cleanup_staging_inode(path, expected);
+      if (!path_matches_stat(path, expected)) {
+        return;
+      }
+      const std::filesystem::path target_path {path};
+      const auto parent = target_path.parent_path();
+      const std::string cleanup_name = ".cleanup-" + uuid_util::uuid_t::generate().string();
+      const auto cleanup_path = (parent.empty() ? std::filesystem::path(cleanup_name) : (parent / cleanup_name)).string();
+      std::error_code ec;
+      std::filesystem::rename(target_path, cleanup_path, ec);
+      if (ec) {
+        BOOST_LOG(warning) << "Couldn't isolate staging file [" << path << "] for cleanup: " << ec.message();
+        return;
+      }
+      struct stat moved {};
+      if (::lstat(cleanup_path.c_str(), &moved) == 0 &&
+          moved.st_dev == expected.st_dev &&
+          moved.st_ino == expected.st_ino) {
+        if (::unlink(cleanup_path.c_str()) != 0) {
+          BOOST_LOG(warning) << "Couldn't remove isolated staging file [" << cleanup_path << "]: " << std::strerror(errno);
+        }
+#if defined(__APPLE__)
+        const auto staging_dir = target_path.parent_path();
+        if (!staging_dir.empty() && staging_dir.filename().string().rfind(MACOS_STAGING_DIR_PREFIX, 0) == 0) {
+          std::filesystem::remove(staging_dir, ec);
+        }
+#endif
+      } else {
+        BOOST_LOG(warning) << "Retaining unexpected staging replacement [" << cleanup_path << "]"sv;
+      }
       return;
     }
 #else
@@ -1007,7 +1035,7 @@ namespace http {
       const std::filesystem::path wide_path {path};
       HANDLE handle = CreateFileW(
         wide_path.c_str(),
-        FILE_READ_ATTRIBUTES,
+        DELETE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
@@ -1019,11 +1047,14 @@ namespace http {
         const bool matches = GetFileInformationByHandle(handle, &info) &&
                              info.dwVolumeSerialNumber == static_cast<DWORD>(identity.device) &&
                              ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow) == identity.inode;
-        CloseHandle(handle);
         if (matches) {
-          std::error_code ec;
-          std::filesystem::remove(path, ec);
+          FILE_DISPOSITION_INFO disposition {};
+          disposition.DeleteFile = TRUE;
+          if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            BOOST_LOG(warning) << "Couldn't delete staging file ["sv << path << "]: "sv << GetLastError();
+          }
         }
+        CloseHandle(handle);
       }
       return;
     }
@@ -1137,10 +1168,14 @@ namespace http {
           if (!DeleteFileW(backup_path.c_str())) {
             BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
           }
-        } else if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because it changed or could not be verified"sv;
+          return true;
         }
-        return true;
+        if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining unexpected backup"sv;
+        } else {
+          BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; backup missing"sv;
+        }
+        return false;
       }
 
       const DWORD replace_error = GetLastError();

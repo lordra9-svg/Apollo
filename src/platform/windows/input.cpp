@@ -70,6 +70,7 @@ namespace platf {
 
   struct gamepad_context_t {
     target_t gp;
+    bool touch_supported {};
     feedback_queue_t feedback_queue;
 
     union {
@@ -225,6 +226,7 @@ namespace platf {
       auto &gamepad = gamepads[id.globalIndex];
       assert(!gamepad.gp);
 
+      gamepad.touch_supported = gp_type != Xbox360Wired;
       gamepad.client_relative_index = id.clientRelativeIndex;
       gamepad.last_report_ts = std::chrono::steady_clock::now();
 
@@ -304,6 +306,7 @@ namespace platf {
       }
 
       gamepad.gp.reset();
+      gamepad.touch_supported = false;
 
       // Disconnect from ViGEm if we just removed the last gamepad
       bool disconnect = true;
@@ -1771,6 +1774,15 @@ namespace platf {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool controller_touch_supported(input_t &input, int global_index) {
+    auto raw = (input_raw_t *) input.get();
+    if (!raw || !raw->vigem || global_index < 0 || global_index >= MAX_GAMEPADS) {
+      return false;
+    }
+    const auto &gamepad = raw->vigem->gamepads[global_index];
+    return gamepad.gp && gamepad.touch_supported;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto vigem = ((input_raw_t *) input.get())->vigem;
 

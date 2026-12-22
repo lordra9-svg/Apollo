@@ -151,6 +151,16 @@ namespace platf {
     platf::gamepad::update(raw, nr, gamepad_state);
   }
 
+  bool controller_touch_supported(input_t &input, int global_index) {
+    auto raw = (input_raw_t *) input.get();
+    if (!raw || global_index < 0 || static_cast<std::size_t>(global_index) >= raw->gamepads.size()) {
+      return false;
+    }
+    const auto &gamepad = raw->gamepads[global_index];
+    return gamepad && gamepad->joypad &&
+           std::holds_alternative<inputtino::PS5Joypad>(*gamepad->joypad);
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
     platf::gamepad::touch(raw, touch);

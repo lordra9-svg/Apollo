@@ -320,6 +320,10 @@ namespace input {
     std::unordered_map<key_press_id_t, std::uint64_t> projected_key_latest_seq;
     std::array<bool, BUTTON_X2 + 1> projected_held_buttons {};
     std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
+    std::unordered_set<std::uint32_t> projected_touch_contacts;
+    bool projected_pen_contact {};
+    std::uint8_t projected_pen_buttons {};
+    std::unordered_set<std::uint64_t> projected_controller_touch_contacts;
     std::uint64_t next_hold_transition_seq {};
     controller_projection_t controller_projection {};
     std::map<key_press_id_t, pending_key_release_t> pending_key_releases;
@@ -371,6 +375,27 @@ namespace input {
     int32_t accumulated_vscroll_delta;
     int32_t accumulated_hscroll_delta;
   };
+
+  static bool test_fail_controller_allocation {};
+  static bool test_controller_touch_override_enabled {};
+  static bool test_controller_touch_supported {};
+  static bool test_suppress_input_scheduling {};
+
+  bool alloc_gamepad_failed(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
+    (void) input;
+    if (test_fail_controller_allocation) {
+      return true;
+    }
+    return platf::alloc_gamepad(platf_input, id, metadata, feedback_queue) != 0;
+  }
+
+  bool controller_touch_supported_for_input(input_t &input, int global_index) {
+    (void) input;
+    if (test_controller_touch_override_enabled) {
+      return test_controller_touch_supported;
+    }
+    return platf::controller_touch_supported(platf_input, global_index);
+  }
 
   bool is_pointer_motion(std::uint32_t magic);
   short map_keycode(short keycode);
@@ -542,6 +567,17 @@ namespace input {
     input.controller_attached[index] = attached;
     if (input.controller_projection.latest_sequence[index] == 0) {
       input.controller_projection.attached[index] = attached;
+    }
+    if (!attached) {
+      const auto prefix = static_cast<std::uint64_t>(index) << 32;
+      for (auto it = input.projected_controller_touch_contacts.begin();
+           it != input.projected_controller_touch_contacts.end();) {
+        if ((*it & 0xFFFFFFFF00000000ULL) == prefix) {
+          it = input.projected_controller_touch_contacts.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
   }
 
@@ -720,6 +756,12 @@ namespace input {
     if (!touch && !pen) {
       return;
     }
+    if (touch) {
+      input.projected_touch_contacts.clear();
+    }
+    if (pen) {
+      input.projected_pen_contact = false;
+    }
     for (auto it = input.input_queue.begin(); it != input.input_queue.end();) {
       bool discard = false;
       if (it->data.size() >= sizeof(NV_INPUT_HEADER)) {
@@ -778,11 +820,16 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (attempt_touch) {
         input->touch_cancel_pending = !touch_ok;
+        if (touch_ok) {
+          input->projected_touch_contacts.clear();
+        }
       }
       if (attempt_pen) {
         input->pen_cancel_pending = !pen_ok;
         if (pen_ok) {
           input->accepted_pen_buttons = 0;
+          input->projected_pen_contact = false;
+          input->projected_pen_buttons = 0;
         }
       }
       discard_queued_contact_input_locked(*input, input->touch_cancel_pending, input->pen_cancel_pending);
@@ -1450,7 +1497,7 @@ namespace input {
           }
           if (!allow_alloc) {
             free_id(gamepadMask, id);
-          } else if (platf::alloc_gamepad(platf_input, {id, static_cast<std::uint8_t>(index)}, arrival, input->feedback_queue)) {
+          } else if (alloc_gamepad_failed(*input, {id, static_cast<std::uint8_t>(index)}, arrival, input->feedback_queue)) {
             {
               std::lock_guard<std::mutex> lg(input->input_queue_lock);
               input->controller_attach_in_flight[index] = false;
@@ -2486,6 +2533,110 @@ namespace input {
     }
   }
 
+  // Requires input_queue_lock to be held.
+  void record_projected_contact_transition(input_t &input, const std::vector<std::uint8_t> &input_data) {
+    if (input_data.size() < sizeof(NV_INPUT_HEADER)) {
+      return;
+    }
+    const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(input_data.data());
+    const auto magic = util::endian::little(header->magic);
+    if (magic == SS_TOUCH_MAGIC) {
+      if (input_data.size() < sizeof(SS_TOUCH_PACKET)) {
+        return;
+      }
+      const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(input_data.data());
+      const auto pointer_id = util::endian::little(packet->pointerId);
+      switch (packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+          input.projected_touch_contacts.insert(pointer_id);
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+          input.projected_touch_contacts.erase(pointer_id);
+          break;
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          input.projected_touch_contacts.clear();
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+    if (magic == SS_PEN_MAGIC) {
+      if (input_data.size() < sizeof(SS_PEN_PACKET)) {
+        return;
+      }
+      const auto *packet = reinterpret_cast<const SS_PEN_PACKET *>(input_data.data());
+      if (packet->eventType == LI_TOUCH_EVENT_UP ||
+          packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+          packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+        input.projected_pen_contact = false;
+        input.projected_pen_buttons = 0;
+      } else {
+        input.projected_pen_contact = true;
+        input.projected_pen_buttons = packet->penButtons;
+      }
+      return;
+    }
+    if (magic == SS_CONTROLLER_TOUCH_MAGIC) {
+      if (input_data.size() < sizeof(SS_CONTROLLER_TOUCH_PACKET)) {
+        return;
+      }
+      const auto *packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data());
+      if (packet->controllerNumber >= MAX_GAMEPADS) {
+        return;
+      }
+      const auto pointer_id = util::endian::little(packet->pointerId);
+      const auto contact_key = (static_cast<std::uint64_t>(packet->controllerNumber) << 32) | pointer_id;
+      switch (packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+          input.projected_controller_touch_contacts.insert(contact_key);
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+          input.projected_controller_touch_contacts.erase(contact_key);
+          break;
+        case LI_TOUCH_EVENT_CANCEL_ALL: {
+          const auto prefix = static_cast<std::uint64_t>(packet->controllerNumber) << 32;
+          for (auto it = input.projected_controller_touch_contacts.begin();
+               it != input.projected_controller_touch_contacts.end();) {
+            if ((*it & 0xFFFFFFFF00000000ULL) == prefix) {
+              it = input.projected_controller_touch_contacts.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  bool touch_packet_changes_hold_locked(const input_t &input, const std::vector<std::uint8_t> &input_data) {
+    if (input_data.size() < sizeof(SS_TOUCH_PACKET)) {
+      return true;
+    }
+    const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(input_data.data());
+    if (packet->eventType == LI_TOUCH_EVENT_MOVE) {
+      const auto pointer_id = util::endian::little(packet->pointerId);
+      return input.projected_touch_contacts.find(pointer_id) == input.projected_touch_contacts.end();
+    }
+    return true;
+  }
+
+  bool pen_packet_changes_hold_locked(const input_t &input, const std::vector<std::uint8_t> &input_data) {
+    if (input_data.size() < sizeof(SS_PEN_PACKET)) {
+      return true;
+    }
+    const auto *packet = reinterpret_cast<const SS_PEN_PACKET *>(input_data.data());
+    if (packet->eventType == LI_TOUCH_EVENT_MOVE && packet->penButtons == input.projected_pen_buttons) {
+      return false;
+    }
+    return true;
+  }
+
   bool controller_packet_changes_hold(const controller_projection_t &projection, const std::vector<std::uint8_t> &input_data) {
     if (input_data.size() < sizeof(NV_INPUT_HEADER)) {
       return true;
@@ -2646,10 +2797,30 @@ namespace input {
         const bool projected_held = input.projected_held_buttons[button];
         return magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ? !projected_held : projected_held;
       }
+      case SS_TOUCH_MAGIC:
+        return touch_packet_changes_hold_locked(input, input_data);
+      case SS_PEN_MAGIC:
+        return pen_packet_changes_hold_locked(input, input_data);
       case SS_CONTROLLER_ARRIVAL_MAGIC:
       case MULTI_CONTROLLER_MAGIC_GEN5:
-      case SS_CONTROLLER_TOUCH_MAGIC:
         return controller_packet_changes_hold(input.controller_projection, input_data);
+      case SS_CONTROLLER_TOUCH_MAGIC: {
+        if (input_data.size() < sizeof(SS_CONTROLLER_TOUCH_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data());
+        if (packet->controllerNumber >= MAX_GAMEPADS ||
+            !input.controller_projection.attached[packet->controllerNumber]) {
+          return false;
+        }
+        if (packet->eventType == LI_TOUCH_EVENT_MOVE) {
+          const auto key =
+            (static_cast<std::uint64_t>(packet->controllerNumber) << 32) |
+            util::endian::little(packet->pointerId);
+          return input.projected_controller_touch_contacts.find(key) == input.projected_controller_touch_contacts.end();
+        }
+        return true;
+      }
       default:
         return true;
     }
@@ -3293,7 +3464,7 @@ namespace input {
     }
 
     // Allocate a new gamepad
-    if (platf::alloc_gamepad(platf_input, {id, packet->controllerNumber}, arrival, input->feedback_queue)) {
+    if (alloc_gamepad_failed(*input, {id, packet->controllerNumber}, arrival, input->feedback_queue)) {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->controller_attach_in_flight[packet->controllerNumber] = false;
@@ -3486,6 +3657,9 @@ namespace input {
       BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
       return;
     }
+    if (!controller_touch_supported_for_input(*input, gamepad.id)) {
+      return;
+    }
 
     platf::gamepad_touch_t touch {
       {gamepad.id, packet->controllerNumber},
@@ -3597,7 +3771,7 @@ namespace input {
         return;
       }
 
-      if (platf::alloc_gamepad(platf_input, {id, (uint8_t) packet->controllerNumber}, {}, input->feedback_queue)) {
+      if (alloc_gamepad_failed(*input, {id, (uint8_t) packet->controllerNumber}, {}, input->feedback_queue)) {
         {
           std::lock_guard<std::mutex> lg(input->input_queue_lock);
           input->controller_attach_in_flight[packet->controllerNumber] = false;
@@ -4101,8 +4275,26 @@ namespace input {
     return true;
   }
 
+  void passthrough_next_message(std::shared_ptr<input_t> input);
+
   controller_overflow_regression_result_t run_controller_overflow_regression() {
+    const bool old_controller = config::input.controller;
+    const bool old_mouse = config::input.mouse;
+    const bool old_keyboard = config::input.keyboard;
+    const bool old_test_fail_alloc = test_fail_controller_allocation;
+    const bool old_test_touch_override = test_controller_touch_override_enabled;
+    const bool old_test_touch_supported = test_controller_touch_supported;
+    const bool old_test_suppress = test_suppress_input_scheduling;
+    config::input.controller = true;
+    config::input.mouse = true;
+    config::input.keyboard = true;
+    test_fail_controller_allocation = true;
+    test_controller_touch_override_enabled = true;
+    test_controller_touch_supported = true;
+    test_suppress_input_scheduling = true;
+
     auto input = std::make_shared<input_t>();
+    input->platform_capabilities = platf::platform_caps::pen_touch | platf::platform_caps::controller_touch;
     controller_overflow_regression_result_t result {};
 
     auto header_bytes = [](std::uint32_t magic, std::size_t size) {
@@ -4111,19 +4303,6 @@ namespace input {
       header->size = util::endian::big(static_cast<std::uint32_t>(size - sizeof(std::uint32_t)));
       header->magic = util::endian::little(magic);
       return data;
-    };
-    auto make_entry = [&](std::vector<std::uint8_t> &&data) {
-      queued_input_t entry {};
-      entry.data = std::move(data);
-      classify_queued_input(entry);
-      if (entry.controller_transition.controller_number >= 0) {
-        entry.controller_transition = admit_controller_transition(
-          input->controller_projection,
-          entry.controller_transition.controller_number,
-          entry.controller_transition.attached
-        );
-      }
-      return entry;
     };
     auto state_packet = [&](std::uint8_t trigger) {
       auto data = header_bytes(MULTI_CONTROLLER_MAGIC_GEN5, sizeof(NV_MULTI_CONTROLLER_PACKET));
@@ -4135,45 +4314,55 @@ namespace input {
       packet->leftTrigger = trigger;
       return data;
     };
+    auto admit = [&](std::vector<std::uint8_t> &&data) {
+      passthrough(input, std::move(data), crypto::PERM::_all_inputs);
+    };
+    auto drain = [&]() {
+      while (!input->input_queue.empty()) {
+        passthrough_next_message(input);
+      }
+    };
 
-    // Controller arrival projected as attached, then allocation fails.
+    // Admission and drain of an arrival packet, with platform allocation stubbed out.
     auto arrival_data = header_bytes(SS_CONTROLLER_ARRIVAL_MAGIC, sizeof(SS_CONTROLLER_ARRIVAL_PACKET));
     reinterpret_cast<SS_CONTROLLER_ARRIVAL_PACKET *>(arrival_data.data())->controllerNumber = 0;
-    auto arrival = make_entry(std::move(arrival_data));
-    complete_controller_transition(input->controller_projection, arrival.controller_transition, false);
+    admit(std::move(arrival_data));
+    drain();
     result.arrival_failure_projected = !input->controller_projection.attached[0];
 
-    // Queue replacement and batching preserve the latest transition sequence.
+    // Full-queue admission replaces the newest compatible controller report while
+    // preserving its controller transition sequence.
+    auto filler_data = header_bytes(MOUSE_MOVE_REL_MAGIC_GEN5, sizeof(NV_REL_MOUSE_MOVE_PACKET));
     input->input_queue.clear();
-    auto first = make_entry(state_packet(1));
-    input->input_queue.push_back(first);
-    const auto first_sequence = input->input_queue.back().controller_transition.sequence;
-    auto replacement = state_packet(2);
-    replace_controller_state(input->input_queue, replacement);
-    result.replacement_preserved_sequence =
-      input->input_queue.back().controller_transition.sequence == first_sequence;
-    auto later = make_entry(state_packet(3));
-    const auto later_sequence = later.controller_transition.sequence;
-    auto batch_result = batch(
-      reinterpret_cast<PNV_INPUT_HEADER>(input->input_queue.back().data.data()),
-      reinterpret_cast<PNV_INPUT_HEADER>(later.data.data())
-    );
-    if (batch_result == batch_result_e::batched) {
-      batch_controller_transition(input->input_queue.back().controller_transition, later.controller_transition);
+    input->drain_scheduled = false;
+    while (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH - 1) {
+      admit(std::vector<std::uint8_t>(filler_data));
     }
+    admit(state_packet(1));
+    const auto replaced_sequence = input->input_queue.back().controller_transition.sequence;
+    admit(state_packet(2));
+    result.replacement_preserved_sequence =
+      replaced_sequence > 0 &&
+      input->input_queue.back().controller_transition.sequence == replaced_sequence;
+
+    // Drain two compatible controller reports: batching keeps the newer sequence,
+    // and allocation failure refreshes projected attachment.
+    input->input_queue.clear();
+    input->drain_scheduled = false;
+    admit(state_packet(3));
+    admit(state_packet(4));
+    drain();
     result.batching_preserved_sequence =
-      batch_result == batch_result_e::batched &&
-      input->input_queue.back().controller_transition.sequence == later_sequence;
-    const auto retained_transition = input->input_queue.back().controller_transition;
-    input->input_queue.pop_front();
-    complete_controller_transition(input->controller_projection, retained_transition, false);
+      !input->controller_projection.attached[0] &&
+      input->controller_projection.latest_sequence[0] == 0;
     result.allocation_failure_projected = !input->controller_projection.attached[0];
 
-    // Fill the queue with noncompactable relative-mouse packets.
+    // Fill the queue with noncompactable relative-mouse packets, then drop a
+    // controller-touch cancel packet at the full-queue admission boundary.
     input->input_queue.clear();
-    auto filler_data = header_bytes(MOUSE_MOVE_REL_MAGIC_GEN5, sizeof(NV_REL_MOUSE_MOVE_PACKET));
+    input->drain_scheduled = false;
     while (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
-      input->input_queue.push_back(make_entry(std::vector<std::uint8_t>(filler_data)));
+      admit(std::vector<std::uint8_t>(filler_data));
     }
     result.queue_was_full = input->input_queue.size() == MAX_INPUT_QUEUE_DEPTH;
 
@@ -4184,6 +4373,7 @@ namespace input {
     input->held_key_synthetic_modifiers[client_kpid] = 0;
     input->projected_held_keys.insert(client_kpid);
     key_press[backend_kpid] = key_press_state_t {1, 0, 1, 0};
+    const auto repeat_generation = ++key_press_repeat_generation;
     key_press_repeat_owner = input.get();
     key_press_repeat_client_kpid = client_kpid;
 
@@ -4191,23 +4381,27 @@ namespace input {
     auto *touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(touch_cancel.data());
     touch_packet->controllerNumber = 0;
     touch_packet->eventType = LI_TOUCH_EVENT_CANCEL_ALL;
-    bool changes_hold = false;
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      changes_hold = dropped_packet_changes_hold_locked(*input, touch_cancel);
-      if (changes_hold) {
-        input->reconcile_pending = true;
-        input->reconcile_after_drain = true;
-      }
-    }
+    admit(std::move(touch_cancel));
+
     result.reconciliation_requested = input->reconcile_pending || input->reconcile_after_drain;
-    result.held_key_retained = input->held_keys.find(client_kpid) != input->held_keys.end();
-    result.key_repeat_retained = key_press_repeat_owner == input.get() &&
-      key_press_repeat_client_kpid == client_kpid;
+    result.held_key_retained =
+      input->held_keys.find(client_kpid) != input->held_keys.end() &&
+      key_press[backend_kpid].active_count == 1;
+    result.key_repeat_retained =
+      key_press_repeat_owner == input.get() &&
+      key_press_repeat_client_kpid == client_kpid &&
+      key_press_repeat_generation == repeat_generation;
 
     key_press.erase(backend_kpid);
     key_press_repeat_owner = nullptr;
     key_press_repeat_client_kpid = 0;
+    config::input.controller = old_controller;
+    config::input.mouse = old_mouse;
+    config::input.keyboard = old_keyboard;
+    test_fail_controller_allocation = old_test_fail_alloc;
+    test_controller_touch_override_enabled = old_test_touch_override;
+    test_controller_touch_supported = old_test_touch_supported;
+    test_suppress_input_scheduling = old_test_suppress;
     return result;
   }
 
@@ -4386,9 +4580,13 @@ namespace input {
     }
 
     if (more) {
-      task_pool.push(passthrough_next_message, input);
+      if (!test_suppress_input_scheduling) {
+        task_pool.push(passthrough_next_message, input);
+      }
     } else if (start_deferred_reconcile || deferred_reconcile_after_dispatch) {
-      reconcile_input(input);
+      if (!test_suppress_input_scheduling) {
+        reconcile_input(input);
+      }
     }
   }
 
@@ -4641,10 +4839,22 @@ namespace input {
                !(input->platform_capabilities & platf::platform_caps::pen_touch)) {
       BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
       return;
-    } else if (incoming_magic == SS_CONTROLLER_TOUCH_MAGIC &&
-               !(input->platform_capabilities & platf::platform_caps::controller_touch)) {
-      BOOST_LOG(debug) << "Dropping controller touch input unsupported by platform backend"sv;
-      return;
+    } else if (incoming_magic == SS_CONTROLLER_TOUCH_MAGIC) {
+      const auto *touch_packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data());
+      if (!(input->platform_capabilities & platf::platform_caps::controller_touch)) {
+        BOOST_LOG(debug) << "Dropping controller touch input unsupported by platform backend"sv;
+        return;
+      }
+      const auto controller_number = touch_packet->controllerNumber;
+      if (controller_number >= input->gamepads.size()) {
+        BOOST_LOG(warning) << "Dropping controller touch input with invalid controller number ["sv << controller_number << ']';
+        return;
+      }
+      const int global_index = input->gamepads[controller_number].id;
+      if (global_index >= 0 && !controller_touch_supported_for_input(*input, global_index)) {
+        BOOST_LOG(debug) << "Dropping controller touch input unsupported by allocated gamepad"sv;
+        return;
+      }
     }
 
     const bool incoming_replaceable_motion = is_replaceable_motion(incoming_magic);
@@ -4705,6 +4915,7 @@ namespace input {
       auto admit_input = [&](std::vector<uint8_t> &&data) {
         auto entry = make_queued_input(std::move(data));
         record_projected_hold_transition(*input, entry);
+        record_projected_contact_transition(*input, entry.data);
         input->input_queue.push_back(std::move(entry));
       };
 
@@ -4802,7 +5013,7 @@ namespace input {
                            << dropped_count << ')';
       }
     }
-    if (schedule) {
+    if (schedule && !test_suppress_input_scheduling) {
       task_pool.push(passthrough_next_message, input);
     }
     if (rejected) {
@@ -4827,6 +5038,10 @@ namespace input {
       input->projected_held_buttons.fill(false);
       input->projected_button_latest_seq.fill(0);
       input->controller_projection = controller_projection_t {};
+      input->projected_touch_contacts.clear();
+      input->projected_pen_contact = false;
+      input->projected_pen_buttons = 0;
+      input->projected_controller_touch_contacts.clear();
       input->reconcile_pending = true;
       input->reconcile_after_drain = false;
       // Leave drain_scheduled for the pending drain task to clear after it

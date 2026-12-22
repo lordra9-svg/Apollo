@@ -893,6 +893,14 @@ namespace platf {
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch);
 
   /**
+   * @brief Whether the allocated gamepad backing a global index supports touch input.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return True when controller touch input is supported by that device.
+   */
+  bool controller_touch_supported(input_t &input, int global_index);
+
+  /**
    * @brief Send a gamepad motion event to the OS.
    * @param input The global input context.
    * @param motion The motion event.

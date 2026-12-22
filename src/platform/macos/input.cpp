@@ -572,6 +572,12 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool controller_touch_supported(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return false;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     // Unimplemented feature - platform_caps::controller_touch
   }
