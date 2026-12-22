@@ -1199,16 +1199,16 @@ namespace input {
         prune_key_press_state_locked(backend_kpid);
         return true;
       }
+      pit->second.attempted = true;
       if (pit->second.desktop_identity != 0) {
         const auto current_desktop = platf::input_desktop_identity();
         if (current_desktop != 0 && current_desktop != pit->second.desktop_identity) {
           // Retain the original-desktop release obligation and retry later instead
-          // of injecting an up event on the wrong desktop or discarding it.
+          // of injecting an up event on the wrong desktop or discarding it. The
+          // attempted marker still lets bounded teardown reach its cutoff.
           return false;
         }
       }
-
-      pit->second.attempted = true;
       const bool delivered = platf_input.get() &&
         platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid));
       if (!delivered) {
@@ -4766,19 +4766,25 @@ namespace input {
 
   touch_projection_regression_result_t run_touch_projection_regression() {
     const bool old_mouse = config::input.mouse;
+    const bool old_controller = config::input.controller;
     const bool old_suppress = test_suppress_input_scheduling;
     config::input.mouse = true;
+    config::input.controller = true;
     test_suppress_input_scheduling = true;
 
     auto input = std::make_shared<input_t>();
-    input->platform_capabilities = platf::platform_caps::pen_touch;
+    input->platform_capabilities = platf::platform_caps::pen_touch | platf::platform_caps::controller_touch;
     touch_projection_regression_result_t result {};
 
-    auto touch_packet = [](std::uint32_t pointer_id, std::uint8_t event_type) {
-      std::vector<std::uint8_t> data(sizeof(SS_TOUCH_PACKET), 0);
+    auto make_packet = [](std::uint32_t magic, std::size_t size) {
+      std::vector<std::uint8_t> data(size, 0);
       auto *header = reinterpret_cast<NV_INPUT_HEADER *>(data.data());
-      header->size = util::endian::big(static_cast<std::uint32_t>(sizeof(SS_TOUCH_PACKET) - sizeof(std::uint32_t)));
-      header->magic = util::endian::little(SS_TOUCH_MAGIC);
+      header->size = util::endian::big(static_cast<std::uint32_t>(size - sizeof(std::uint32_t)));
+      header->magic = util::endian::little(magic);
+      return data;
+    };
+    auto touch_packet = [&](std::uint32_t pointer_id, std::uint8_t event_type) {
+      auto data = make_packet(SS_TOUCH_MAGIC, sizeof(SS_TOUCH_PACKET));
       auto *packet = reinterpret_cast<SS_TOUCH_PACKET *>(data.data());
       packet->eventType = event_type;
       packet->pointerId = util::endian::little(pointer_id);
@@ -4819,6 +4825,20 @@ namespace input {
     result.unknown_touch_event_dropped =
       input->input_queue.empty() &&
       input->projected_touch_contacts.find(250) == input->projected_touch_contacts.end();
+
+    auto pen_invalid = make_packet(SS_PEN_MAGIC, sizeof(SS_PEN_PACKET));
+    reinterpret_cast<SS_PEN_PACKET *>(pen_invalid.data())->eventType = 0xFF;
+    passthrough(input, std::move(pen_invalid), crypto::PERM::_all_inputs);
+    result.invalid_pen_event_dropped = input->input_queue.empty();
+
+    auto controller_touch_invalid = make_packet(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
+    auto *controller_touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(controller_touch_invalid.data());
+    controller_touch_packet->controllerNumber = 0;
+    controller_touch_packet->eventType = 0xFF;
+    passthrough(input, std::move(controller_touch_invalid), crypto::PERM::_all_inputs);
+    result.invalid_controller_touch_event_dropped =
+      input->input_queue.empty() &&
+      input->projected_controller_touch_contacts.empty();
 
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -4877,6 +4897,7 @@ namespace input {
     }
 
     config::input.mouse = old_mouse;
+    config::input.controller = old_controller;
     test_suppress_input_scheduling = old_suppress;
     return result;
   }
@@ -5330,12 +5351,42 @@ namespace input {
           BOOST_LOG(warning) << "Dropping touch packet with invalid event type ["sv << touch_packet->eventType << ']';
           return;
       }
-    } else if (incoming_magic == SS_PEN_MAGIC &&
-               !(input->platform_capabilities & platf::platform_caps::pen_touch)) {
-      BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
-      return;
+    } else if (incoming_magic == SS_PEN_MAGIC) {
+      const auto *pen_packet = reinterpret_cast<const SS_PEN_PACKET *>(input_data.data());
+      switch (pen_packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+        case LI_TOUCH_EVENT_MOVE:
+        case LI_TOUCH_EVENT_HOVER:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+        case LI_TOUCH_EVENT_BUTTON_ONLY:
+          if (!(input->platform_capabilities & platf::platform_caps::pen_touch)) {
+            BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
+            return;
+          }
+          break;
+        default:
+          BOOST_LOG(warning) << "Dropping pen packet with invalid event type ["sv << pen_packet->eventType << ']';
+          return;
+      }
     } else if (incoming_magic == SS_CONTROLLER_TOUCH_MAGIC) {
       const auto *touch_packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data());
+      switch (touch_packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+        case LI_TOUCH_EVENT_MOVE:
+        case LI_TOUCH_EVENT_HOVER:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+        case LI_TOUCH_EVENT_BUTTON_ONLY:
+          break;
+        default:
+          BOOST_LOG(warning) << "Dropping controller touch packet with invalid event type ["sv << touch_packet->eventType << ']';
+          return;
+      }
       if (!(input->platform_capabilities & platf::platform_caps::controller_touch)) {
         BOOST_LOG(debug) << "Dropping controller touch input unsupported by platform backend"sv;
         return;

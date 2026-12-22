@@ -68,6 +68,8 @@ namespace input {
     bool failure_correction_projection_capped {};
     bool capped_accepted_move_noop {};
     bool unknown_touch_event_dropped {};
+    bool invalid_pen_event_dropped {};
+    bool invalid_controller_touch_event_dropped {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();
