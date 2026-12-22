@@ -581,6 +581,12 @@ const KeyCodeMap kKeyCodesMap[] = {
     return false;
   }
 
+  int controller_touch_max_pointer(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return -1;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     // Unimplemented feature - platform_caps::controller_touch
   }
