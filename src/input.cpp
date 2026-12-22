@@ -287,6 +287,20 @@ namespace input {
         accumulated_hscroll_delta {} {
     }
 
+    input_t():
+        shortcutFlags {},
+        gamepads(MAX_GAMEPADS),
+        dropped_input_count {},
+        drain_scheduled {},
+        pointer_motion_stale {},
+        reconcile_pending {},
+        reconcile_after_drain {},
+        mouse_left_button_timeout {},
+        touch_port {},
+        accumulated_vscroll_delta {},
+        accumulated_hscroll_delta {} {
+    }
+
     // Keep track of alt+ctrl+shift key combo
     int shortcutFlags;
 
@@ -4085,6 +4099,116 @@ namespace input {
       newest.controller_transition.attached
     );
     return true;
+  }
+
+  controller_overflow_regression_result_t run_controller_overflow_regression() {
+    auto input = std::make_shared<input_t>();
+    controller_overflow_regression_result_t result {};
+
+    auto header_bytes = [](std::uint32_t magic, std::size_t size) {
+      std::vector<std::uint8_t> data(size, 0);
+      auto *header = reinterpret_cast<NV_INPUT_HEADER *>(data.data());
+      header->size = util::endian::big(static_cast<std::uint32_t>(size - sizeof(std::uint32_t)));
+      header->magic = util::endian::little(magic);
+      return data;
+    };
+    auto make_entry = [&](std::vector<std::uint8_t> &&data) {
+      queued_input_t entry {};
+      entry.data = std::move(data);
+      classify_queued_input(entry);
+      if (entry.controller_transition.controller_number >= 0) {
+        entry.controller_transition = admit_controller_transition(
+          input->controller_projection,
+          entry.controller_transition.controller_number,
+          entry.controller_transition.attached
+        );
+      }
+      return entry;
+    };
+    auto state_packet = [&](std::uint8_t trigger) {
+      auto data = header_bytes(MULTI_CONTROLLER_MAGIC_GEN5, sizeof(NV_MULTI_CONTROLLER_PACKET));
+      auto *packet = reinterpret_cast<NV_MULTI_CONTROLLER_PACKET *>(data.data());
+      packet->controllerNumber = 0;
+      packet->activeGamepadMask = 1;
+      packet->buttonFlags = 0;
+      packet->buttonFlags2 = 0;
+      packet->leftTrigger = trigger;
+      return data;
+    };
+
+    // Controller arrival projected as attached, then allocation fails.
+    auto arrival_data = header_bytes(SS_CONTROLLER_ARRIVAL_MAGIC, sizeof(SS_CONTROLLER_ARRIVAL_PACKET));
+    reinterpret_cast<SS_CONTROLLER_ARRIVAL_PACKET *>(arrival_data.data())->controllerNumber = 0;
+    auto arrival = make_entry(std::move(arrival_data));
+    complete_controller_transition(input->controller_projection, arrival.controller_transition, false);
+    result.arrival_failure_projected = !input->controller_projection.attached[0];
+
+    // Queue replacement and batching preserve the latest transition sequence.
+    input->input_queue.clear();
+    auto first = make_entry(state_packet(1));
+    input->input_queue.push_back(first);
+    const auto first_sequence = input->input_queue.back().controller_transition.sequence;
+    auto replacement = state_packet(2);
+    replace_controller_state(input->input_queue, replacement);
+    result.replacement_preserved_sequence =
+      input->input_queue.back().controller_transition.sequence == first_sequence;
+    auto later = make_entry(state_packet(3));
+    const auto later_sequence = later.controller_transition.sequence;
+    auto batch_result = batch(
+      reinterpret_cast<PNV_INPUT_HEADER>(input->input_queue.back().data.data()),
+      reinterpret_cast<PNV_INPUT_HEADER>(later.data.data())
+    );
+    if (batch_result == batch_result_e::batched) {
+      batch_controller_transition(input->input_queue.back().controller_transition, later.controller_transition);
+    }
+    result.batching_preserved_sequence =
+      batch_result == batch_result_e::batched &&
+      input->input_queue.back().controller_transition.sequence == later_sequence;
+    const auto retained_transition = input->input_queue.back().controller_transition;
+    input->input_queue.pop_front();
+    complete_controller_transition(input->controller_projection, retained_transition, false);
+    result.allocation_failure_projected = !input->controller_projection.attached[0];
+
+    // Fill the queue with noncompactable relative-mouse packets.
+    input->input_queue.clear();
+    auto filler_data = header_bytes(MOUSE_MOVE_REL_MAGIC_GEN5, sizeof(NV_REL_MOUSE_MOVE_PACKET));
+    while (input->input_queue.size() < MAX_INPUT_QUEUE_DEPTH) {
+      input->input_queue.push_back(make_entry(std::vector<std::uint8_t>(filler_data)));
+    }
+    result.queue_was_full = input->input_queue.size() == MAX_INPUT_QUEUE_DEPTH;
+
+    const key_press_id_t client_kpid = make_kpid(0x57, 0);
+    const key_press_id_t host_kpid = make_kpid(0x57, 0);
+    const key_press_id_t backend_kpid = make_kpid(0x57, 0);
+    input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid};
+    input->held_key_synthetic_modifiers[client_kpid] = 0;
+    input->projected_held_keys.insert(client_kpid);
+    key_press[backend_kpid] = key_press_state_t {1, 0, 1, 0};
+    key_press_repeat_owner = input.get();
+    key_press_repeat_client_kpid = client_kpid;
+
+    auto touch_cancel = header_bytes(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
+    auto *touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(touch_cancel.data());
+    touch_packet->controllerNumber = 0;
+    touch_packet->eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+    bool changes_hold = false;
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      changes_hold = dropped_packet_changes_hold_locked(*input, touch_cancel);
+      if (changes_hold) {
+        input->reconcile_pending = true;
+        input->reconcile_after_drain = true;
+      }
+    }
+    result.reconciliation_requested = input->reconcile_pending || input->reconcile_after_drain;
+    result.held_key_retained = input->held_keys.find(client_kpid) != input->held_keys.end();
+    result.key_repeat_retained = key_press_repeat_owner == input.get() &&
+      key_press_repeat_client_kpid == client_kpid;
+
+    key_press.erase(backend_kpid);
+    key_press_repeat_owner = nullptr;
+    key_press_repeat_client_kpid = 0;
+    return result;
   }
 
   /**

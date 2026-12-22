@@ -311,49 +311,16 @@ TEST(InputOverflowPriorityTest, ReplacesOnlyNewestCompatibleControllerState) {
   EXPECT_FALSE(input::can_replace_controller_state(arrival, newer_trigger));
 }
 
-TEST(InputOverflowPriorityTest, ControllerProjectionSurvivesReplacementBatchingAndAllocationFailure) {
-  input::controller_projection_t projection {};
-  bool w_held = true;
-  bool w_repeating = true;
-
-  auto arrival = fixed_packet<SS_CONTROLLER_ARRIVAL_PACKET>(SS_CONTROLLER_ARRIVAL_MAGIC);
-  auto *arrival_packet = reinterpret_cast<SS_CONTROLLER_ARRIVAL_PACKET *>(arrival.data());
-  arrival_packet->controllerNumber = 0;
-
-  // Allocation failure must refresh projected attachment back to detached.
-  const auto arrival_transition = input::admit_controller_transition(projection, 0, true);
-  ASSERT_GT(arrival_transition.sequence, 0u);
-  input::complete_controller_transition(projection, arrival_transition, false);
-  EXPECT_FALSE(projection.attached[0]);
-
-  auto touch_cancel = fixed_packet<SS_CONTROLLER_TOUCH_PACKET>(SS_CONTROLLER_TOUCH_MAGIC);
-  auto *touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(touch_cancel.data());
-  touch_packet->controllerNumber = 0;
-  touch_packet->eventType = LI_TOUCH_EVENT_CANCEL_ALL;
-  if (input::controller_packet_changes_hold(projection, touch_cancel)) {
-    w_held = false;
-    w_repeating = false;
-  }
-  EXPECT_TRUE(w_held);
-  EXPECT_TRUE(w_repeating);
-
-  // Replacement preserves the transition sequence; batching carries the newer
-  // sequence into the retained entry, so completion observes the latest sequence.
-  const auto first = input::admit_controller_transition(projection, 0, true);
-  auto replaced = input::replace_controller_transition(first, 0, true);
-  EXPECT_EQ(replaced.sequence, first.sequence);
-  const auto later = input::admit_controller_transition(projection, 0, true);
-  input::batch_controller_transition(replaced, later);
-  EXPECT_EQ(replaced.sequence, later.sequence);
-  input::complete_controller_transition(projection, replaced, false);
-  EXPECT_FALSE(projection.attached[0]);
-
-  if (input::controller_packet_changes_hold(projection, touch_cancel)) {
-    w_held = false;
-    w_repeating = false;
-  }
-  EXPECT_TRUE(w_held);
-  EXPECT_TRUE(w_repeating);
+TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKeyHold) {
+  const auto result = input::run_controller_overflow_regression();
+  EXPECT_TRUE(result.queue_was_full);
+  EXPECT_TRUE(result.arrival_failure_projected);
+  EXPECT_TRUE(result.replacement_preserved_sequence);
+  EXPECT_TRUE(result.batching_preserved_sequence);
+  EXPECT_TRUE(result.allocation_failure_projected);
+  EXPECT_FALSE(result.reconciliation_requested);
+  EXPECT_TRUE(result.held_key_retained);
+  EXPECT_TRUE(result.key_repeat_retained);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {

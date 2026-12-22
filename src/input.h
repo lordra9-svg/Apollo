@@ -37,6 +37,23 @@ namespace input {
   void complete_controller_transition(controller_projection_t &projection, const controller_transition_t &transition, bool actual_attached);
   bool controller_packet_changes_hold(const controller_projection_t &projection, const std::vector<std::uint8_t> &input_data);
 
+  struct controller_overflow_regression_result_t {
+    bool queue_was_full {};
+    bool arrival_failure_projected {};
+    bool replacement_preserved_sequence {};
+    bool batching_preserved_sequence {};
+    bool allocation_failure_projected {};
+    bool reconciliation_requested {};
+    bool held_key_retained {};
+    bool key_repeat_retained {};
+  };
+
+  /**
+   * @brief Test seam exercising the controller lifecycle projection through the
+   * full-queue drop path without constructing platform input state.
+   */
+  controller_overflow_regression_result_t run_controller_overflow_regression();
+
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
 
