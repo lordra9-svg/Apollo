@@ -855,6 +855,64 @@ namespace input {
   void schedule_contact_cancel_retry(const std::shared_ptr<input_t> &input);
 
   // Requires input_queue_lock to be held.
+  void insert_projected_touch_contact_locked(input_t &input, std::uint32_t pointer_id) {
+    if (input.projected_touch_contacts.find(pointer_id) != input.projected_touch_contacts.end()) {
+      return;
+    }
+    if (input.projected_touch_contacts.size() < MAX_PROJECTED_TOUCH_CONTACTS) {
+      input.projected_touch_contacts.insert(pointer_id);
+    }
+  }
+
+  // Requires input_queue_lock to be held.
+  void apply_queued_touch_membership_projection_locked(input_t &input) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(SS_TOUCH_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) != SS_TOUCH_MAGIC) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(queued.data.data());
+      const auto pointer_id = util::endian::little(packet->pointerId);
+      switch (packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+          insert_projected_touch_contact_locked(input, pointer_id);
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+          input.projected_touch_contacts.erase(pointer_id);
+          break;
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          input.projected_touch_contacts.clear();
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  // Requires input_queue_lock to be held.
+  void sync_projected_touch_after_backend_cancel_locked(
+    input_t &input,
+    bool preserve_current,
+    std::uint8_t event_type,
+    std::uint32_t pointer_id
+  ) {
+    input.projected_touch_contacts.clear();
+    if (preserve_current &&
+        (event_type == LI_TOUCH_EVENT_HOVER ||
+         event_type == LI_TOUCH_EVENT_DOWN ||
+         event_type == LI_TOUCH_EVENT_MOVE) &&
+        input.accepted_touch_contacts.find(pointer_id) != input.accepted_touch_contacts.end()) {
+      insert_projected_touch_contact_locked(input, pointer_id);
+    }
+    apply_queued_touch_membership_projection_locked(input);
+  }
+
+  // Requires input_queue_lock to be held.
   void record_accepted_touch_event_locked(input_t &input, std::uint8_t event_type, std::uint32_t pointer_id, bool backend_cancelled_all) {
     if (backend_cancelled_all) {
       input.accepted_touch_contacts.clear();
@@ -876,6 +934,9 @@ namespace input {
         input.accepted_touch_contacts.clear();
         break;
     }
+    if (backend_cancelled_all) {
+      sync_projected_touch_after_backend_cancel_locked(input, true, event_type, pointer_id);
+    }
   }
 
   void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, std::uint8_t event_type) {
@@ -892,7 +953,7 @@ namespace input {
         if (accepted) {
           // A failed motion or release attempt does not remove an already-accepted
           // host contact; keep it projected so later motion remains a no-op.
-          input->projected_touch_contacts.insert(pointer_id);
+          insert_projected_touch_contact_locked(*input, pointer_id);
         } else if (event_type == LI_TOUCH_EVENT_HOVER ||
                    event_type == LI_TOUCH_EVENT_DOWN ||
                    event_type == LI_TOUCH_EVENT_MOVE) {
@@ -3691,6 +3752,7 @@ namespace input {
       if (backend_cancelled_all) {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->accepted_touch_contacts.clear();
+        sync_projected_touch_after_backend_cancel_locked(*input, false, touch.eventType, touch.pointerId);
       }
       sync_failed_touch_delivery(input, touch.pointerId, touch.eventType);
     }
@@ -4613,21 +4675,42 @@ namespace input {
         input->accepted_touch_contacts.size() == MAX_ACCEPTED_TOUCH_CONTACTS;
     }
 
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      for (std::uint32_t pointer_id = 0; pointer_id < MAX_PROJECTED_TOUCH_CONTACTS; ++pointer_id) {
+        input->projected_touch_contacts.insert(pointer_id);
+      }
+      input->accepted_touch_contacts.insert(200);
+    }
+    sync_failed_touch_delivery(input, 200, LI_TOUCH_EVENT_MOVE);
+    result.failure_correction_projection_capped =
+      input->projected_touch_contacts.size() == MAX_PROJECTED_TOUCH_CONTACTS &&
+      input->projected_touch_contacts.find(200) == input->projected_touch_contacts.end() &&
+      input->accepted_touch_contacts.find(200) != input->accepted_touch_contacts.end();
+
     input->input_queue.clear();
     input->projected_touch_contacts.clear();
     input->accepted_touch_contacts.clear();
     input->drain_scheduled = false;
     passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
     passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    passthrough(input, touch_packet(5, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->accepted_touch_contacts.insert(99);
+      input->projected_touch_contacts.insert(99);
       record_accepted_touch_event_locked(*input, LI_TOUCH_EVENT_MOVE, 4, true);
       result.backend_cancel_cleared_accepted =
         input->accepted_touch_contacts.find(99) == input->accepted_touch_contacts.end() &&
         input->accepted_touch_contacts.find(4) != input->accepted_touch_contacts.end();
+      result.backend_cancel_cleared_stale_projected =
+        input->projected_touch_contacts.find(99) == input->projected_touch_contacts.end();
       result.backend_cancel_preserved_queued_transition =
         input->projected_touch_contacts.find(4) != input->projected_touch_contacts.end() &&
+        input->projected_touch_contacts.find(5) != input->projected_touch_contacts.end() &&
         !input->input_queue.empty();
     }
 
