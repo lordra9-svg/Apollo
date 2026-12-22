@@ -381,7 +381,7 @@ namespace input {
   static bool test_controller_touch_supported {};
   static bool test_suppress_input_scheduling {};
 
-  bool alloc_gamepad_failed(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
+  bool alloc_gamepad_failed(input_t &input, const platf::gamepad_id_t &id, const platf::gamepad_arrival_t &metadata, platf::feedback_queue_t feedback_queue) {
     (void) input;
     if (test_fail_controller_allocation) {
       return true;
