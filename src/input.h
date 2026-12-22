@@ -67,6 +67,7 @@ namespace input {
     bool backend_cancel_preserved_queued_transition {};
     bool failure_correction_projection_capped {};
     bool capped_accepted_move_noop {};
+    bool unknown_touch_event_dropped {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

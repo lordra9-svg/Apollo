@@ -1202,13 +1202,9 @@ namespace input {
       if (pit->second.desktop_identity != 0) {
         const auto current_desktop = platf::input_desktop_identity();
         if (current_desktop != 0 && current_desktop != pit->second.desktop_identity) {
-          if (sit->second.release_epoch == epoch && sit->second.active_count == 0 &&
-              sit->second.pending_release_count > 0) {
-            --sit->second.pending_release_count;
-          }
-          input->pending_key_releases.erase(pit);
-          prune_key_press_state_locked(backend_kpid);
-          return true;
+          // Retain the original-desktop release obligation and retry later instead
+          // of injecting an up event on the wrong desktop or discarding it.
+          return false;
         }
       }
 
@@ -1274,13 +1270,9 @@ namespace input {
     if (input->pending_button_release_desktops[button] != 0) {
       const auto current_desktop = platf::input_desktop_identity();
       if (current_desktop != 0 && current_desktop != input->pending_button_release_desktops[button]) {
-        input->pending_button_releases[button] = false;
-        input->pending_button_release_desktops[button] = 0;
-        if (state.release_epoch == epoch && state.active_count == 0 && state.pending_release_count > 0) {
-          --state.pending_release_count;
-        }
-        prune_mouse_press_state_locked(button);
-        return true;
+        // Retain the original-desktop release obligation and retry later instead
+        // of injecting an up event on the wrong desktop or discarding it.
+        return false;
       }
     }
 
@@ -4820,6 +4812,14 @@ namespace input {
       later_down_queued &&
       input->projected_touch_contacts.find(3) != input->projected_touch_contacts.end();
 
+    input->input_queue.clear();
+    input->projected_touch_contacts.clear();
+    input->drain_scheduled = false;
+    passthrough(input, touch_packet(250, 0xFF), crypto::PERM::_all_inputs);
+    result.unknown_touch_event_dropped =
+      input->input_queue.empty() &&
+      input->projected_touch_contacts.find(250) == input->projected_touch_contacts.end();
+
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->accepted_touch_contacts.clear();
@@ -5311,7 +5311,26 @@ namespace input {
           return;
         }
       }
-    } else if ((incoming_magic == SS_TOUCH_MAGIC || incoming_magic == SS_PEN_MAGIC) &&
+    } else if (incoming_magic == SS_TOUCH_MAGIC) {
+      const auto *touch_packet = reinterpret_cast<const SS_TOUCH_PACKET *>(input_data.data());
+      switch (touch_packet->eventType) {
+        case LI_TOUCH_EVENT_DOWN:
+        case LI_TOUCH_EVENT_MOVE:
+        case LI_TOUCH_EVENT_HOVER:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          if (!(input->platform_capabilities & platf::platform_caps::pen_touch)) {
+            BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
+            return;
+          }
+          break;
+        default:
+          BOOST_LOG(warning) << "Dropping touch packet with invalid event type ["sv << touch_packet->eventType << ']';
+          return;
+      }
+    } else if (incoming_magic == SS_PEN_MAGIC &&
                !(input->platform_capabilities & platf::platform_caps::pen_touch)) {
       BOOST_LOG(debug) << "Dropping contact input unsupported by platform backend"sv;
       return;
