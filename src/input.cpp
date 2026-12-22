@@ -110,12 +110,14 @@ namespace input {
     std::size_t active_count {};
     std::size_t pending_release_count {};
     std::uint64_t release_epoch {};
+    std::uint64_t desktop_identity {};
   };
 
   struct mouse_button_state_t {
     std::size_t active_count {};
     std::size_t pending_release_count {};
     std::uint64_t release_epoch {};
+    std::uint64_t desktop_identity {};
   };
 
   key_press_id_t make_kpid(uint16_t vk, uint8_t flags) {
@@ -246,6 +248,9 @@ namespace input {
     key_press_id_t hold_key_kpid {};
     int hold_button {-1};
     std::uint64_t hold_transition_seq {};
+    int controller_transition {-1};
+    bool controller_transition_attached {};
+    std::uint64_t controller_transition_seq {};
   };
 
   struct pending_controller_t {
@@ -304,6 +309,9 @@ namespace input {
     std::array<bool, BUTTON_X2 + 1> projected_held_buttons {};
     std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
     std::uint64_t next_hold_transition_seq {};
+    std::array<bool, MAX_GAMEPADS> projected_controller_attached {};
+    std::array<std::uint64_t, MAX_GAMEPADS> projected_controller_latest_seq {};
+    std::uint64_t next_controller_transition_seq {};
     std::map<key_press_id_t, pending_key_release_t> pending_key_releases;
     key_press_id_t pending_key_release_cursor {};
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
@@ -516,6 +524,14 @@ namespace input {
         input->left_release_right_click_motion_resolved = true;
         input->left_release_right_click_motion_delivered = false;
       }
+    }
+  }
+
+  // Requires input_queue_lock to be held.
+  void set_controller_attached_locked(input_t &input, std::size_t index, bool attached) {
+    input.controller_attached[index] = attached;
+    if (input.projected_controller_latest_seq[index] == 0) {
+      input.projected_controller_attached[index] = attached;
     }
   }
 
@@ -905,9 +921,6 @@ namespace input {
             sit->second.pending_release_count = 1;
           }
         }
-        if (pit->second.desktop_identity == 0) {
-          pit->second.desktop_identity = platf::input_desktop_identity();
-        }
         return false;
       }
 
@@ -975,9 +988,6 @@ namespace input {
     if (!delivered) {
       if (state.release_epoch == epoch && state.pending_release_count == 0) {
         state.pending_release_count = 1;
-      }
-      if (input->pending_button_release_desktops[button] == 0) {
-        input->pending_button_release_desktops[button] = platf::input_desktop_identity();
       }
       return false;
     }
@@ -1186,6 +1196,7 @@ namespace input {
       }
 
       const bool superseded_pending = state.pending_release_count > 0;
+      const auto previous_desktop = input->pending_button_release_desktops[BUTTON_RIGHT];
       std::uint64_t superseded_epoch = state.release_epoch;
       if (superseded_pending) {
         state.release_epoch = ++mouse_release_epoch_counter;
@@ -1200,23 +1211,26 @@ namespace input {
             state.pending_release_count = 1;
           }
           input->pending_button_releases[BUTTON_RIGHT] = true;
-          input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
+          input->pending_button_release_desktops[BUTTON_RIGHT] = previous_desktop;
           input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
           attempt_superseded_release = true;
         }
-      } else if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
-        if (state.active_count == 0) {
-          prune_mouse_press_state_locked(BUTTON_RIGHT);
+      } else {
+        const auto down_desktop = platf::input_desktop_identity();
+        if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
+          if (state.active_count == 0) {
+            prune_mouse_press_state_locked(BUTTON_RIGHT);
+          }
+        } else if (state.active_count == 0) {
+          if (!(superseded_pending && state.release_epoch == superseded_epoch)) {
+            state.release_epoch = ++mouse_release_epoch_counter;
+          }
+          state.pending_release_count = 1;
+          input->pending_button_releases[BUTTON_RIGHT] = true;
+          input->pending_button_release_desktops[BUTTON_RIGHT] = down_desktop;
+          input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
+          schedule_retry = true;
         }
-      } else if (state.active_count == 0) {
-        if (!(superseded_pending && state.release_epoch == superseded_epoch)) {
-          state.release_epoch = ++mouse_release_epoch_counter;
-        }
-        state.pending_release_count = 1;
-        input->pending_button_releases[BUTTON_RIGHT] = true;
-        input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
-        input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
-        schedule_retry = true;
       }
     }
 
@@ -1298,7 +1312,7 @@ namespace input {
             if (state.active_count == 0) {
               ++state.pending_release_count;
               input->pending_button_releases[x] = true;
-              input->pending_button_release_desktops[x] = 0;
+              input->pending_button_release_desktops[x] = state.desktop_identity;
               input->pending_button_release_epochs[x] = state.release_epoch;
             }
           }
@@ -1334,6 +1348,7 @@ namespace input {
             hold.host_kpid,
             hold.backend_kpid,
             sit->second.release_epoch,
+            sit->second.desktop_identity,
           };
         }
       }
@@ -1391,7 +1406,7 @@ namespace input {
         {
           std::lock_guard<std::mutex> lg(input->input_queue_lock);
           gamepad.id = -1;
-          input->controller_attached[index] = false;
+          set_controller_attached_locked(*input, index, false);
         }
         cancel_gamepad_touch(id, index);
         if (platf_input.get()) {
@@ -1436,10 +1451,10 @@ namespace input {
               abort_alloc = input->teardown || input->pending_controller[index].detach;
               if (abort_alloc) {
                 gamepad.id = -1;
-                input->controller_attached[index] = false;
+                set_controller_attached_locked(*input, index, false);
               } else {
                 gamepad.id = id;
-                input->controller_attached[index] = true;
+                set_controller_attached_locked(*input, index, true);
                 // A lifecycle report recorded while this allocation was in
                 // flight is satisfied by the published gamepad.
                 input->pending_controller[index].attach = false;
@@ -2104,7 +2119,7 @@ namespace input {
         if (state.active_count == 0) {
           ++state.pending_release_count;
           input->pending_button_releases[button] = true;
-          input->pending_button_release_desktops[button] = 0;
+          input->pending_button_release_desktops[button] = state.desktop_identity;
           input->pending_button_release_epochs[button] = state.release_epoch;
           attempt_release = true;
 
@@ -2261,6 +2276,7 @@ namespace input {
           // Rejected replacement down: leave the previous pending cleanup intact.
           return;
         }
+        const auto down_desktop = platf::input_desktop_identity();
         {
           std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
           auto &state = mouse_press[BUTTON_RIGHT];
@@ -2268,7 +2284,7 @@ namespace input {
           state.release_epoch = ++mouse_release_epoch_counter;
           state.pending_release_count = 0;
           input->pending_button_releases[BUTTON_RIGHT] = false;
-          input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
+          input->pending_button_release_desktops[BUTTON_RIGHT] = down_desktop;
           input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
         }
         const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
@@ -2280,7 +2296,7 @@ namespace input {
             if (state.active_count == 0) {
               state.pending_release_count = 1;
               input->pending_button_releases[BUTTON_RIGHT] = true;
-              input->pending_button_release_desktops[BUTTON_RIGHT] = 0;
+              input->pending_button_release_desktops[BUTTON_RIGHT] = down_desktop;
               input->pending_button_release_epochs[BUTTON_RIGHT] = state.release_epoch;
               schedule_retry = true;
             }
@@ -2301,6 +2317,7 @@ namespace input {
       // Rejected replacement down: leave the previous pending cleanup intact.
       return;
     }
+    const auto down_desktop = platf::input_desktop_identity();
 
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
@@ -2308,6 +2325,7 @@ namespace input {
       state.release_epoch = ++mouse_release_epoch_counter;
       state.active_count = 1;
       state.pending_release_count = 0;
+      state.desktop_identity = down_desktop;
       input->pending_button_releases[button] = false;
       input->pending_button_release_desktops[button] = 0;
       input->pending_button_release_epochs[button] = state.release_epoch;
@@ -2333,6 +2351,9 @@ namespace input {
     entry.hold_key_kpid = 0;
     entry.hold_button = -1;
     entry.hold_transition_seq = 0;
+    entry.controller_transition = -1;
+    entry.controller_transition_attached = false;
+    entry.controller_transition_seq = 0;
     if (entry.data.size() < sizeof(NV_INPUT_HEADER)) {
       return;
     }
@@ -2370,6 +2391,8 @@ namespace input {
           return;
         }
         const bool controller_active = (packet->activeGamepadMask & (1u << packet->controllerNumber)) != 0;
+        entry.controller_transition = packet->controllerNumber;
+        entry.controller_transition_attached = controller_active;
         if (controller_active && (packet->buttonFlags & platf::BACK)) {
           return;
         }
@@ -2377,6 +2400,19 @@ namespace input {
         // and active reports without BACK are releases; both must prevent a queued
         // detach/release from synthesizing Back->Home.
         entry.released_back_controller = packet->controllerNumber;
+        break;
+      }
+      case SS_CONTROLLER_ARRIVAL_MAGIC: {
+        if (entry.data.size() < sizeof(SS_CONTROLLER_ARRIVAL_PACKET)) {
+          return;
+        }
+        const auto *packet = reinterpret_cast<const SS_CONTROLLER_ARRIVAL_PACKET *>(entry.data.data());
+        if (packet->controllerNumber < 0 ||
+            static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
+          return;
+        }
+        entry.controller_transition = packet->controllerNumber;
+        entry.controller_transition_attached = true;
         break;
       }
       case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
@@ -2423,6 +2459,29 @@ namespace input {
       case hold_transition_e::NONE:
         break;
     }
+  }
+
+  // Requires input_queue_lock to be held.
+  void record_projected_controller_transition(input_t &input, const queued_input_t &entry) {
+    if (entry.controller_transition < 0) {
+      return;
+    }
+    const auto index = static_cast<std::size_t>(entry.controller_transition);
+    input.projected_controller_attached[index] = entry.controller_transition_attached;
+    input.projected_controller_latest_seq[index] = entry.controller_transition_seq;
+  }
+
+  void complete_projected_controller_transition(const std::shared_ptr<input_t> &input, const queued_input_t &entry) {
+    if (entry.controller_transition < 0) {
+      return;
+    }
+    const auto index = static_cast<std::size_t>(entry.controller_transition);
+    std::lock_guard<std::mutex> lg(input->input_queue_lock);
+    if (input->projected_controller_latest_seq[index] != entry.controller_transition_seq) {
+      return;
+    }
+    input->projected_controller_latest_seq[index] = 0;
+    input->projected_controller_attached[index] = input->controller_attached[index];
   }
 
   void complete_projected_hold_transition(const std::shared_ptr<input_t> &input, const queued_input_t &entry) {
@@ -2491,6 +2550,46 @@ namespace input {
         }
         const bool projected_held = input.projected_held_buttons[button];
         return magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 ? !projected_held : projected_held;
+      }
+      case SS_CONTROLLER_ARRIVAL_MAGIC: {
+        if (input_data.size() < sizeof(SS_CONTROLLER_ARRIVAL_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const SS_CONTROLLER_ARRIVAL_PACKET *>(input_data.data());
+        if (packet->controllerNumber < 0 ||
+            static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
+          return true;
+        }
+        return !input.projected_controller_attached[static_cast<std::size_t>(packet->controllerNumber)];
+      }
+      case MULTI_CONTROLLER_MAGIC_GEN5: {
+        if (input_data.size() < sizeof(NV_MULTI_CONTROLLER_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const NV_MULTI_CONTROLLER_PACKET *>(input_data.data());
+        if (packet->controllerNumber < 0 ||
+            static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
+          return true;
+        }
+        const auto index = static_cast<std::size_t>(packet->controllerNumber);
+        if ((packet->activeGamepadMask & (1u << index)) != 0) {
+          // Active reports can update controller state even when already attached.
+          return true;
+        }
+        // Inactive report is a no-op for an absent projected controller.
+        return input.projected_controller_attached[index];
+      }
+      case SS_CONTROLLER_TOUCH_MAGIC: {
+        if (input_data.size() < sizeof(SS_CONTROLLER_TOUCH_PACKET)) {
+          return true;
+        }
+        const auto *packet = reinterpret_cast<const SS_CONTROLLER_TOUCH_PACKET *>(input_data.data());
+        if (packet->controllerNumber < 0 ||
+            static_cast<std::size_t>(packet->controllerNumber) >= MAX_GAMEPADS) {
+          return true;
+        }
+        // Touch events for an absent controller are ignored by dispatch.
+        return input.projected_controller_attached[static_cast<std::size_t>(packet->controllerNumber)];
       }
       default:
         return true;
@@ -2929,6 +3028,7 @@ namespace input {
         state.release_epoch = ++key_release_epoch_counter;
         state.active_count = 1;
         state.pending_release_count = 0;
+        state.desktop_identity = platf::input_desktop_identity();
       }
 
       schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
@@ -3000,6 +3100,7 @@ namespace input {
               released.host_kpid,
               released.backend_kpid,
               sit->second.release_epoch,
+              sit->second.desktop_identity,
             };
             needs_release_attempt = true;
           }
@@ -3136,7 +3237,7 @@ namespace input {
       abort_alloc = input->teardown || input->pending_controller[packet->controllerNumber].detach;
       if (!abort_alloc) {
         input->gamepads[packet->controllerNumber].id = id;
-        input->controller_attached[packet->controllerNumber] = true;
+        set_controller_attached_locked(*input, packet->controllerNumber, true);
         // A lifecycle report recorded while this allocation was in flight is
         // satisfied by the published gamepad.
         input->pending_controller[packet->controllerNumber].attach = false;
@@ -3440,7 +3541,7 @@ namespace input {
         abort_alloc = input->teardown || input->pending_controller[packet->controllerNumber].detach;
         if (!abort_alloc) {
           gamepad.id = id;
-          input->controller_attached[packet->controllerNumber] = true;
+          set_controller_attached_locked(*input, packet->controllerNumber, true);
           // A lifecycle report recorded while this allocation was in flight is
           // satisfied by the published gamepad.
           input->pending_controller[packet->controllerNumber].attach = false;
@@ -3461,7 +3562,7 @@ namespace input {
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         gamepad.id = -1;
-        input->controller_attached[packet->controllerNumber] = false;
+        set_controller_attached_locked(*input, packet->controllerNumber, false);
       }
       cancel_back_timeout(gamepad);
       free_gamepad(platf_input, id);
@@ -4068,6 +4169,7 @@ namespace input {
 
     if (has_entry) {
       complete_projected_hold_transition(input, entry);
+      complete_projected_controller_transition(input, entry);
     }
 
     if (right_button_down_in_flight) {
@@ -4388,11 +4490,15 @@ namespace input {
         if (entry.hold_transition != hold_transition_e::NONE) {
           entry.hold_transition_seq = ++input->next_hold_transition_seq;
         }
+        if (entry.controller_transition >= 0) {
+          entry.controller_transition_seq = ++input->next_controller_transition_seq;
+        }
         return entry;
       };
       auto admit_input = [&](std::vector<uint8_t> &&data) {
         auto entry = make_queued_input(std::move(data));
         record_projected_hold_transition(*input, entry);
+        record_projected_controller_transition(*input, entry);
         input->input_queue.push_back(std::move(entry));
       };
 
@@ -4514,6 +4620,8 @@ namespace input {
       input->projected_key_latest_seq.clear();
       input->projected_held_buttons.fill(false);
       input->projected_button_latest_seq.fill(0);
+      input->projected_controller_attached.fill(false);
+      input->projected_controller_latest_seq.fill(0);
       input->reconcile_pending = true;
       input->reconcile_after_drain = false;
       // Leave drain_scheduled for the pending drain task to clear after it

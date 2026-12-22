@@ -1203,6 +1203,17 @@ namespace http {
       DeleteFileW(probe_path.c_str());
       return false;
     }
+    if (!staging_identity_matches(temp_path)) {
+      if (probe_sd) {
+        LocalFree(probe_sd);
+      }
+      DeleteFileW(probe_path.c_str());
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before metadata application"sv;
+      return false;
+    }
+    // SetNamedSecurityInfoW applies the DACL by pathname, so verify the staging
+    // identity immediately before applying probe metadata. A check-to-open race
+    // remains inherent to the pathname API; the pre-move check narrows it further.
     const DWORD set_acl_result = SetNamedSecurityInfoW(
       const_cast<LPWSTR>(temp_path.c_str()),
       SE_FILE_OBJECT,
@@ -1229,7 +1240,14 @@ namespace http {
       return false;
     }
     if (!staging_identity_matches(target_path)) {
-      BOOST_LOG(error) << "Couldn't verify published cover ["sv << file << "]: live file identity does not match staging"sv;
+      const DWORD verify_error = GetLastError();
+      BOOST_LOG(error) << "Couldn't verify published cover ["sv << file << "]: live file identity does not match staging; rolling back: "sv << verify_error;
+      // The destination was absent before this no-replace MoveFileExW, so the
+      // current name was created by this publication attempt. Roll back to the
+      // prior absent state instead of leaving a changed live cover on failure.
+      if (!DeleteFileW(target_path.c_str())) {
+        BOOST_LOG(warning) << "Couldn't roll back published cover ["sv << file << "]: "sv << GetLastError();
+      }
       return false;
     }
     return true;
@@ -1284,6 +1302,17 @@ namespace http {
         cleanup_staging_inode(temp_file, original_temp_stat);
       }
     });
+    auto work_temp_matches_expected = [&](const struct stat &st, const std::string &path, int fd) {
+      if (!path_matches_fd(path, fd)) {
+        return false;
+      }
+      if (work_temp_file == temp_file) {
+        return identity_matches_stat(st);
+      }
+      return have_work_temp_stat &&
+             st.st_dev == work_temp_stat.st_dev &&
+             st.st_ino == work_temp_stat.st_ino;
+    };
 
     if (target_is_symlink) {
       const int src_fd = ::open(temp_file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -1298,12 +1327,12 @@ namespace http {
         BOOST_LOG(error) << "Couldn't stat staging ["sv << temp_file << "]: "sv << std::strerror(err);
         return false;
       }
-      have_original_temp_stat = true;
       if (!identity_matches_stat(original_temp_stat)) {
         ::close(src_fd);
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
         return false;
       }
+      have_original_temp_stat = true;
       work_temp_file = make_temp_file_path(publish_path);
       std::FILE *dst_file = open_staging_file(work_temp_file);
       if (!dst_file) {
@@ -1345,14 +1374,12 @@ namespace http {
         BOOST_LOG(error) << "Couldn't open ["sv << work_temp_file << "]: "sv << std::strerror(err);
         return false;
       }
-      if (work_temp_file == temp_file) {
-        struct stat opened_temp_stat {};
-        if (::fstat(temp_fd, &opened_temp_stat) != 0 || !identity_matches_stat(opened_temp_stat)) {
-          ::close(temp_fd);
-          ::close(target_fd);
-          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
-          return false;
-        }
+      struct stat opened_temp_stat {};
+      if (::fstat(temp_fd, &opened_temp_stat) != 0 || !work_temp_matches_expected(opened_temp_stat, work_temp_file, temp_fd)) {
+        ::close(temp_fd);
+        ::close(target_fd);
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
+        return false;
       }
 
       // Restore ownership, then the destination ACL, and finally the mode/mask.
@@ -1430,7 +1457,7 @@ namespace http {
         return false;
       }
 
-      if (work_temp_file == temp_file && !staging_path_matches_expected(temp_file)) {
+      if (!path_matches_stat(work_temp_file, staged_stat)) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
         ::close(target_fd);
         return false;
@@ -1551,7 +1578,7 @@ namespace http {
           const int err = errno;
           BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
           new_ok = false;
-        } else if (work_temp_file == temp_file && !identity_matches_stat(staged_stat)) {
+        } else if (!work_temp_matches_expected(staged_stat, work_temp_file, temp_fd)) {
           BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
           new_ok = false;
         } else {
@@ -1583,7 +1610,7 @@ namespace http {
       if (!new_ok) {
         return false;
       }
-      if (work_temp_file == temp_file && !staging_path_matches_expected(temp_file)) {
+      if (!path_matches_stat(work_temp_file, staged_stat)) {
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
         return false;
       }
