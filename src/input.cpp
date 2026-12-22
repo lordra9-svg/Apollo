@@ -2504,19 +2504,32 @@ namespace input {
       }
       if (handle_delayed_left) {
         if (!attempt_button_release(input, BUTTON_LEFT)) {
-          // The delayed up failed; reclaim the retained ownership without a duplicate down.
+          bool reclaimed = false;
           {
             std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
-            auto &state = mouse_press[BUTTON_LEFT];
-            if (state.release_epoch == delayed_epoch && state.active_count == 0) {
-              state.release_epoch = ++mouse_release_epoch_counter;
-              state.pending_release_count = 0;
-              state.active_count = 1;
-              input->pending_button_releases[BUTTON_LEFT] = false;
-              input->held_buttons[BUTTON_LEFT] = true;
+            const auto saved_desktop = input->pending_button_release_desktops[BUTTON_LEFT];
+            const auto current_desktop = saved_desktop != 0 ? platf::input_desktop_identity() : 0;
+            const bool same_known_desktop =
+              saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
+            if (same_known_desktop) {
+              // The delayed up failed on the same known desktop; reclaim retained
+              // ownership without a duplicate down.
+              auto &state = mouse_press[BUTTON_LEFT];
+              if (state.release_epoch == delayed_epoch && state.active_count == 0) {
+                state.release_epoch = ++mouse_release_epoch_counter;
+                state.pending_release_count = 0;
+                state.active_count = 1;
+                input->pending_button_releases[BUTTON_LEFT] = false;
+                input->held_buttons[BUTTON_LEFT] = true;
+                reclaimed = true;
+              }
             }
           }
-          return;
+          if (reclaimed) {
+            return;
+          }
+          // Different or unknown desktop: preserve the pending release and continue
+          // through the replacement-down path below.
         }
       }
     }

@@ -1171,7 +1171,13 @@ namespace http {
       // identity behavior can vary by filesystem; verify source identity before the
       // call rather than asserting a specific post-call file index.
       const std::filesystem::path backup_path {make_temp_file_path(file)};
-      auto cleanup_backup_handle = [&]() -> bool {
+      enum class backup_cleanup_e {
+        deleted,
+        delete_failed,
+        unverified,
+        open_failed,
+      };
+      auto cleanup_backup_handle = [&]() -> backup_cleanup_e {
         HANDLE handle = CreateFileW(
           backup_path.c_str(),
           DELETE | FILE_READ_ATTRIBUTES,
@@ -1182,8 +1188,7 @@ namespace http {
           nullptr
         );
         if (handle == INVALID_HANDLE_VALUE) {
-          BOOST_LOG(warning) << "Couldn't open replacement backup ["sv << backup_path.string() << "] for cleanup: "sv << GetLastError();
-          return false;
+          return backup_cleanup_e::open_failed;
         }
         BY_HANDLE_FILE_INFORMATION info {};
         const bool unchanged = GetFileInformationByHandle(handle, &info) &&
@@ -1195,21 +1200,27 @@ namespace http {
                                CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
         if (!unchanged) {
           CloseHandle(handle);
-          return false;
+          return backup_cleanup_e::unverified;
         }
         FILE_DISPOSITION_INFO disposition {};
         disposition.DeleteFile = TRUE;
-        if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))) {
-          BOOST_LOG(warning) << "Couldn't delete verified replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-        }
+        const BOOL deleted = SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+        const DWORD delete_error = deleted ? ERROR_SUCCESS : GetLastError();
         CloseHandle(handle);
-        return true;
+        if (!deleted) {
+          BOOST_LOG(warning) << "Couldn't delete verified replacement backup ["sv << backup_path.string() << "]: "sv << delete_error;
+          return backup_cleanup_e::delete_failed;
+        }
+        return backup_cleanup_e::deleted;
       };
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        if (cleanup_backup_handle()) {
+        const auto cleanup_result = cleanup_backup_handle();
+        if (cleanup_result == backup_cleanup_e::deleted || cleanup_result == backup_cleanup_e::delete_failed) {
           return true;
         }
-        if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (cleanup_result == backup_cleanup_e::open_failed) {
+          BOOST_LOG(error) << "Couldn't open replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining backup"sv;
+        } else if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
           BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining unexpected backup"sv;
         } else {
           BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; backup missing"sv;
@@ -1230,8 +1241,15 @@ namespace http {
           BOOST_LOG(warning) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "]"sv;
         }
       } else if (original_present && backup_present) {
-        if (is_unchanged_target(target_path) && cleanup_backup_handle()) {
-          // Verified and removed via the locked handle.
+        if (is_unchanged_target(target_path)) {
+          const auto cleanup_result = cleanup_backup_handle();
+          if (cleanup_result == backup_cleanup_e::deleted) {
+            // Verified and removed via the locked handle.
+          } else if (cleanup_result == backup_cleanup_e::delete_failed) {
+            BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after verified deletion failure"sv;
+          } else {
+            BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because backup could not be verified"sv;
+          }
         } else {
           BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because target or backup changed"sv;
         }
