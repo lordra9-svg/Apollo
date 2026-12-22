@@ -1068,8 +1068,7 @@ TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnPostExchangeSubstitut
 
   bool found_substitute = false;
   for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 &&
-        read_contents(entry.path().string()) == "substitute") {
+    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "substitute") {
       found_substitute = true;
     }
   }
@@ -1114,8 +1113,7 @@ TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnStagingSubstitutionBe
 
   bool found_substitute = false;
   for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 &&
-        read_contents(entry.path().string()) == "substitute") {
+    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 && read_contents(entry.path().string()) == "substitute") {
       found_substitute = true;
     }
   }

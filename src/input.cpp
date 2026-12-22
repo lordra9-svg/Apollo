@@ -3019,6 +3019,8 @@ namespace input {
     }
   }
 
+  int pending_shortcut_flags_locked(const input_t &input);
+
   // Requires input_queue_lock to be held.
   bool dropped_packet_changes_hold_locked(const input_t &input, const std::vector<uint8_t> &input_data) {
     if (input_data.size() < sizeof(NV_INPUT_HEADER)) {
@@ -3034,6 +3036,13 @@ namespace input {
         }
         const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(input_data.data());
         const auto keyCode = packet->keyCode & 0x00FF;
+        if (magic == KEY_DOWN_EVENT_MAGIC &&
+            is_shortcut_key(static_cast<short>(keyCode)) &&
+            pending_shortcut_flags_locked(input) == input_t::SHORTCUT) {
+          // Dispatch consumes client shortcuts before establishing a host hold.
+          // Modifier state includes admitted queued/in-flight modifier transitions.
+          return false;
+        }
         const auto client_kpid = make_kpid(keyCode, packet->flags);
         const bool projected_held = input.projected_held_keys.find(client_kpid) != input.projected_held_keys.end();
         return magic == KEY_DOWN_EVENT_MAGIC ? !projected_held : projected_held;
@@ -4708,6 +4717,29 @@ namespace input {
       result.detach_rebuild_preserved_queued_controller_touch =
         input->projected_controller_touch_contacts.find(0) != input->projected_controller_touch_contacts.end() &&
         !input->input_queue.empty();
+    }
+
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->drain_scheduled = false;
+      input->shortcutFlags = 0;
+      input->projected_held_keys.clear();
+      auto modifier_down = [&](std::uint8_t key_code) {
+        auto data = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+        auto *keyboard = reinterpret_cast<NV_KEYBOARD_PACKET *>(data.data());
+        keyboard->keyCode = key_code;
+        queued_input_t entry {};
+        entry.data = std::move(data);
+        classify_queued_input(entry);
+        input->input_queue.push_back(std::move(entry));
+      };
+      modifier_down(0x10);  // Shift
+      modifier_down(0x11);  // Control
+      modifier_down(0x12);  // Alt
+      auto shortcut_down = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+      reinterpret_cast<NV_KEYBOARD_PACKET *>(shortcut_down.data())->keyCode = 0x4E;  // N
+      result.shortcut_key_drop_noop = !dropped_packet_changes_hold_locked(*input, shortcut_down);
     }
 
     result.reconciliation_requested = input->reconcile_pending || input->reconcile_after_drain;

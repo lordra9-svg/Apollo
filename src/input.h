@@ -48,6 +48,7 @@ namespace input {
     bool key_repeat_retained {};
     bool unsupported_controller_touch_pointer_dropped {};
     bool detach_rebuild_preserved_queued_controller_touch {};
+    bool shortcut_key_drop_noop {};
   };
 
   /**

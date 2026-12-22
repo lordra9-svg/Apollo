@@ -323,6 +323,7 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
   EXPECT_TRUE(result.key_repeat_retained);
   EXPECT_TRUE(result.unsupported_controller_touch_pointer_dropped);
   EXPECT_TRUE(result.detach_rebuild_preserved_queued_controller_touch);
+  EXPECT_TRUE(result.shortcut_key_drop_noop);
 }
 
 TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
