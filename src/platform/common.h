@@ -909,6 +909,14 @@ namespace platf {
   std::int64_t controller_touch_max_pointer(input_t &input, int global_index);
 
   /**
+   * @brief Bitmask of controller-touch event types supported by an allocated gamepad.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return Bitmask keyed by LI_TOUCH_EVENT_* value; zero when unsupported.
+   */
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index);
+
+  /**
    * @brief Send a gamepad motion event to the OS.
    * @param input The global input context.
    * @param motion The motion event.

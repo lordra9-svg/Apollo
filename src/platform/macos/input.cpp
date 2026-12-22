@@ -587,6 +587,12 @@ const KeyCodeMap kKeyCodesMap[] = {
     return -1;
   }
 
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return 0;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     // Unimplemented feature - platform_caps::controller_touch
   }

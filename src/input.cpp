@@ -333,6 +333,7 @@ namespace input {
     std::unordered_set<std::uint64_t> projected_controller_touch_contacts;
     std::array<bool, MAX_GAMEPADS> controller_touch_supported_snapshot {};
     std::array<std::int64_t, MAX_GAMEPADS> controller_touch_max_pointer_snapshot {};
+    std::array<std::uint32_t, MAX_GAMEPADS> controller_touch_event_mask_snapshot {};
     std::uint64_t next_hold_transition_seq {};
     controller_projection_t controller_projection {};
     std::map<key_press_id_t, pending_key_release_t> pending_key_releases;
@@ -412,6 +413,14 @@ namespace input {
       return test_controller_touch_supported ? 0xFFFFFFFFLL : -1;
     }
     return platf::controller_touch_max_pointer(platf_input, global_index);
+  }
+
+  std::uint32_t controller_touch_event_mask_for_input(input_t &input, int global_index) {
+    (void) input;
+    if (test_controller_touch_override_enabled) {
+      return test_controller_touch_supported ? 0xFFFFFFFFu : 0;
+    }
+    return platf::controller_touch_event_mask(platf_input, global_index);
   }
 
   bool is_pointer_motion(std::uint32_t magic);
@@ -666,6 +675,7 @@ namespace input {
     if (!attached) {
       input.controller_touch_supported_snapshot[index] = false;
       input.controller_touch_max_pointer_snapshot[index] = -1;
+      input.controller_touch_event_mask_snapshot[index] = 0;
       clear_projected_controller_touch_contacts_locked(input, index);
     }
   }
@@ -1741,6 +1751,7 @@ namespace input {
           } else {
             const bool touch_supported = controller_touch_supported_for_input(*input, id);
             const std::int64_t touch_max_pointer = controller_touch_max_pointer_for_input(*input, id);
+            const std::uint32_t touch_event_mask = controller_touch_event_mask_for_input(*input, id);
             bool abort_alloc = false;
             {
               std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -1754,6 +1765,7 @@ namespace input {
                 set_controller_attached_locked(*input, index, true);
                 input->controller_touch_supported_snapshot[index] = touch_supported;
                 input->controller_touch_max_pointer_snapshot[index] = touch_max_pointer;
+                input->controller_touch_event_mask_snapshot[index] = touch_event_mask;
                 // A lifecycle report recorded while this allocation was in
                 // flight is satisfied by the published gamepad.
                 input->pending_controller[index].attach = false;
@@ -3738,6 +3750,7 @@ namespace input {
 
     const bool touch_supported = controller_touch_supported_for_input(*input, id);
     const std::int64_t touch_max_pointer = controller_touch_max_pointer_for_input(*input, id);
+    const std::uint32_t touch_event_mask = controller_touch_event_mask_for_input(*input, id);
     bool abort_alloc = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -3748,6 +3761,7 @@ namespace input {
         set_controller_attached_locked(*input, packet->controllerNumber, true);
         input->controller_touch_supported_snapshot[packet->controllerNumber] = touch_supported;
         input->controller_touch_max_pointer_snapshot[packet->controllerNumber] = touch_max_pointer;
+        input->controller_touch_event_mask_snapshot[packet->controllerNumber] = touch_event_mask;
         // A lifecycle report recorded while this allocation was in flight is
         // satisfied by the published gamepad.
         input->pending_controller[packet->controllerNumber].attach = false;
@@ -3949,6 +3963,10 @@ namespace input {
         input->projected_controller_touch_contacts.erase(contact_key);
         return;
       }
+      const std::uint32_t event_mask = input->controller_touch_event_mask_snapshot[packet->controllerNumber];
+      if (packet->eventType >= 32 || (event_mask & (1u << packet->eventType)) == 0) {
+        return;
+      }
     }
 
     platf::gamepad_touch_t touch {
@@ -4072,6 +4090,7 @@ namespace input {
 
       const bool touch_supported = controller_touch_supported_for_input(*input, id);
       const std::int64_t touch_max_pointer = controller_touch_max_pointer_for_input(*input, id);
+      const std::uint32_t touch_event_mask = controller_touch_event_mask_for_input(*input, id);
       bool abort_alloc = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -4082,6 +4101,7 @@ namespace input {
           set_controller_attached_locked(*input, packet->controllerNumber, true);
           input->controller_touch_supported_snapshot[packet->controllerNumber] = touch_supported;
           input->controller_touch_max_pointer_snapshot[packet->controllerNumber] = touch_max_pointer;
+          input->controller_touch_event_mask_snapshot[packet->controllerNumber] = touch_event_mask;
           // A lifecycle report recorded while this allocation was in flight is
           // satisfied by the published gamepad.
           input->pending_controller[packet->controllerNumber].attach = false;
@@ -4683,6 +4703,7 @@ namespace input {
       input->controller_projection.attached[0] = true;
       input->controller_touch_supported_snapshot[0] = true;
       input->controller_touch_max_pointer_snapshot[0] = 1;
+      input->controller_touch_event_mask_snapshot[0] = 0xFFFFFFFFu;
     }
     auto unsupported_touch = header_bytes(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
     auto *unsupported_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(unsupported_touch.data());
@@ -4697,6 +4718,21 @@ namespace input {
 
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->controller_touch_event_mask_snapshot[0] = 1u << LI_TOUCH_EVENT_DOWN;
+    }
+    auto unsupported_event = header_bytes(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
+    auto *unsupported_event_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(unsupported_event.data());
+    unsupported_event_packet->controllerNumber = 0;
+    unsupported_event_packet->eventType = LI_TOUCH_EVENT_HOVER;
+    unsupported_event_packet->pointerId = util::endian::little(static_cast<std::uint32_t>(0));
+    admit(std::move(unsupported_event));
+    result.unsupported_controller_touch_event_dropped =
+      input->input_queue.size() == MAX_INPUT_QUEUE_DEPTH &&
+      !input->reconcile_pending &&
+      !input->reconcile_after_drain;
+
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->input_queue.clear();
       input->drain_scheduled = false;
       input->projected_controller_touch_contacts.clear();
@@ -4704,6 +4740,7 @@ namespace input {
       input->controller_projection.attached[0] = true;
       input->controller_touch_supported_snapshot[0] = true;
       input->controller_touch_max_pointer_snapshot[0] = 1;
+      input->controller_touch_event_mask_snapshot[0] = 0xFFFFFFFFu;
     }
     auto replacement_down = header_bytes(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
     auto *replacement_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(replacement_down.data());
@@ -5478,10 +5515,15 @@ namespace input {
           touch_packet->eventType != LI_TOUCH_EVENT_CANCEL_ALL &&
           max_pointer >= 0 &&
           static_cast<std::uint64_t>(pointer_id) > static_cast<std::uint64_t>(max_pointer);
+        const std::uint32_t event_mask = input->controller_touch_event_mask_snapshot[index];
+        const bool unsupported_event =
+          input->controller_touch_supported_snapshot[index] &&
+          touch_packet->eventType < 32 &&
+          (event_mask & (1u << touch_packet->eventType)) == 0;
         stable_unsupported_controller_touch =
           input->controller_attached[index] &&
           !lifecycle_pending &&
-          (!input->controller_touch_supported_snapshot[index] || unsupported_pointer);
+          (!input->controller_touch_supported_snapshot[index] || unsupported_pointer || unsupported_event);
       }
 
       if (stable_unsupported_controller_touch) {
@@ -5608,6 +5650,7 @@ namespace input {
       input->controller_projection = controller_projection_t {};
       input->controller_touch_supported_snapshot.fill(false);
       input->controller_touch_max_pointer_snapshot.fill(-1);
+      input->controller_touch_event_mask_snapshot.fill(0);
       input->projected_touch_contacts.clear();
       input->accepted_touch_contacts.clear();
       input->projected_pen_contact = false;

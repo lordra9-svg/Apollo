@@ -1171,11 +1171,42 @@ namespace http {
       // identity behavior can vary by filesystem; verify source identity before the
       // call rather than asserting a specific post-call file index.
       const std::filesystem::path backup_path {make_temp_file_path(file)};
+      auto cleanup_backup_handle = [&]() -> bool {
+        HANDLE handle = CreateFileW(
+          backup_path.c_str(),
+          DELETE | FILE_READ_ATTRIBUTES,
+          0,
+          nullptr,
+          OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+        );
+        if (handle == INVALID_HANDLE_VALUE) {
+          BOOST_LOG(warning) << "Couldn't open replacement backup ["sv << backup_path.string() << "] for cleanup: "sv << GetLastError();
+          return false;
+        }
+        BY_HANDLE_FILE_INFORMATION info {};
+        const bool unchanged = GetFileInformationByHandle(handle, &info) &&
+                               info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
+                               info.nFileIndexHigh == target_info.nFileIndexHigh &&
+                               info.nFileIndexLow == target_info.nFileIndexLow &&
+                               info.nFileSizeHigh == target_info.nFileSizeHigh &&
+                               info.nFileSizeLow == target_info.nFileSizeLow &&
+                               CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
+        if (!unchanged) {
+          CloseHandle(handle);
+          return false;
+        }
+        FILE_DISPOSITION_INFO disposition {};
+        disposition.DeleteFile = TRUE;
+        if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))) {
+          BOOST_LOG(warning) << "Couldn't delete verified replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
+        }
+        CloseHandle(handle);
+        return true;
+      };
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        if (is_unchanged_target(backup_path)) {
-          if (!DeleteFileW(backup_path.c_str())) {
-            BOOST_LOG(warning) << "Couldn't remove replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-          }
+        if (cleanup_backup_handle()) {
           return true;
         }
         if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -1199,10 +1230,8 @@ namespace http {
           BOOST_LOG(warning) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "]"sv;
         }
       } else if (original_present && backup_present) {
-        if (matches_target_identity(backup_path) && is_unchanged_target(target_path)) {
-          if (!DeleteFileW(backup_path.c_str())) {
-            BOOST_LOG(warning) << "Couldn't remove failed replacement backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-          }
+        if (is_unchanged_target(target_path) && cleanup_backup_handle()) {
+          // Verified and removed via the locked handle.
         } else {
           BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] because target or backup changed"sv;
         }

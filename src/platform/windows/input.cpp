@@ -1797,6 +1797,17 @@ namespace platf {
     return controller_touch_supported(input, global_index) ? 0xFFFFFFFFLL : -1;
   }
 
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index) {
+    if (!controller_touch_supported(input, global_index)) {
+      return 0;
+    }
+    return (1u << LI_TOUCH_EVENT_DOWN) |
+           (1u << LI_TOUCH_EVENT_MOVE) |
+           (1u << LI_TOUCH_EVENT_UP) |
+           (1u << LI_TOUCH_EVENT_CANCEL) |
+           (1u << LI_TOUCH_EVENT_CANCEL_ALL);
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto vigem = ((input_raw_t *) input.get())->vigem;
 
