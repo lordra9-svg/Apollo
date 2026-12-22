@@ -1036,6 +1036,52 @@ TEST(CoverFileReplaceTest, AbsentTargetReplacesStaleInheritedAclWithProbeAcl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnPostExchangeSubstitution) {
+#if defined(__linux__)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string staged_side = target + ".captured-staged";
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  http::set_replace_file_test_hook([&]() {
+    std::error_code ec;
+    std::filesystem::rename(target, staged_side, ec);
+    std::ofstream substitute(target, std::ios::binary | std::ios::trunc);
+    substitute << "substitute";
+  });
+
+  EXPECT_FALSE(http::replace_file(temp, target));
+  http::set_replace_file_test_hook(nullptr);
+  EXPECT_EQ(read_contents(target), "old");
+
+  bool found_substitute = false;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.path().filename().string().rfind(".rescued-", 0) == 0 &&
+        read_contents(entry.path().string()) == "substitute") {
+      found_substitute = true;
+    }
+  }
+  EXPECT_TRUE(found_substitute);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "Linux-only post-exchange rollback check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
 #if defined(__linux__)
   const auto dir = std::filesystem::temp_directory_path() /

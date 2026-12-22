@@ -323,6 +323,12 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
   EXPECT_TRUE(result.key_repeat_retained);
 }
 
+TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
+  const auto result = input::run_touch_projection_regression();
+  EXPECT_TRUE(result.rejected_contact_removed);
+  EXPECT_TRUE(result.later_queued_down_preserved);
+}
+
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
   EXPECT_TRUE(input::is_replaceable_motion(MOUSE_MOVE_ABS_MAGIC));
   EXPECT_TRUE(input::is_replaceable_motion(SS_CONTROLLER_MOTION_MAGIC));

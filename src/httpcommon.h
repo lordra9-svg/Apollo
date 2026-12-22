@@ -7,6 +7,7 @@
 // standard includes
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 
 // lib includes
 #include <curl/curl.h>
@@ -42,6 +43,7 @@ namespace http {
   staging_file_identity_t get_staging_file_identity(std::FILE *file);
   void cleanup_staging_file(const std::string &path, const staging_file_identity_t &identity);
   bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path = nullptr, const staging_file_identity_t *expected_staging_identity = nullptr);
+  void set_replace_file_test_hook(std::function<void()> hook);
   std::string url_escape(const std::string &url);
   std::string url_get_host(const std::string &url);
 

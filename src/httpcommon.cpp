@@ -72,6 +72,7 @@ namespace {
   constexpr long DOWNLOAD_MAX_FILE_SIZE = 10L * 1024L * 1024L;
   constexpr long DOWNLOAD_LOW_SPEED_LIMIT = 1024;
   constexpr long DOWNLOAD_LOW_SPEED_TIME_SECONDS = 10;
+  std::function<void()> replace_file_test_hook;
 #if defined(__APPLE__)
   constexpr const char *MACOS_STAGING_DIR_PREFIX = ".stage-";
 #endif
@@ -1060,6 +1061,10 @@ namespace http {
     cleanup_staging_file(path);
   }
 
+  void set_replace_file_test_hook(std::function<void()> hook) {
+    replace_file_test_hook = std::move(hook);
+  }
+
   bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path, const staging_file_identity_t *expected_staging_identity) {
     if (retained_temp_path) {
       *retained_temp_path = false;
@@ -1520,6 +1525,21 @@ namespace http {
 
       auto rollback_published_exchange = [&](const char *reason) {
         bool restored = false;
+        if (!path_matches_stat(publish_path, staged_stat) &&
+            path_matches_fd(work_temp_file, target_fd)) {
+          int restore_error = 0;
+          if (exchange_paths(work_temp_file, publish_path, restore_error) == 1 &&
+              path_matches_fd(publish_path, target_fd)) {
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; restored previous cover"sv;
+            const bool rescued = rescue_displaced_staging_path(work_temp_file, staged_stat);
+            if (!rescued && work_temp_file == temp_file && retained_temp_path) {
+              *retained_temp_path = true;
+            }
+            ::close(target_fd);
+            return false;
+          }
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << reason << "; failed to restore previous cover: "sv << std::strerror(restore_error);
+        }
         if (path_matches_stat(publish_path, staged_stat)) {
           struct stat displaced_stat {};
           const bool displaced_valid =
@@ -1558,6 +1578,10 @@ namespace http {
       // directory operations, so a narrow post-verification swap window remains.
       const int published = exchange_paths(work_temp_file, publish_path, publish_error);
       if (published == 1) {
+        if (replace_file_test_hook) {
+          auto hook = replace_file_test_hook;
+          hook();
+        }
         if (!path_matches_stat(publish_path, staged_stat)) {
           return rollback_published_exchange("published path identity changed after exchange");
         }

@@ -811,6 +811,59 @@ namespace input {
     }
   }
 
+  // Requires input_queue_lock to be held.
+  bool has_queued_touch_membership_transition_locked(const input_t &input, std::uint32_t pointer_id) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(SS_TOUCH_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) != SS_TOUCH_MAGIC) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(queued.data.data());
+      if (util::endian::little(packet->pointerId) != pointer_id) {
+        continue;
+      }
+      if (packet->eventType == LI_TOUCH_EVENT_DOWN ||
+          packet->eventType == LI_TOUCH_EVENT_UP ||
+          packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+          packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Requires input_queue_lock to be held.
+  bool has_queued_pen_packet_locked(const input_t &input) {
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(SS_PEN_PACKET)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) == SS_PEN_MAGIC) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, bool terminal_event) {
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (terminal_event) {
+        input->touch_cancel_pending = true;
+        discard_queued_contact_input_locked(*input, true, false);
+      } else if (!has_queued_touch_membership_transition_locked(*input, pointer_id)) {
+        input->projected_touch_contacts.erase(pointer_id);
+      }
+    }
+    if (terminal_event) {
+      schedule_contact_cancel_retry(input);
+    }
+  }
+
   bool update_contact_cancellations(
     const std::shared_ptr<input_t> &input,
     bool attempt_touch,
@@ -3590,20 +3643,7 @@ namespace input {
       touch.eventType == LI_TOUCH_EVENT_CANCEL ||
       touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
     if (!delivered) {
-      {
-        std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        input->projected_touch_contacts.erase(touch.pointerId);
-        if (terminal_event) {
-          // A failed UP or per-pointer CANCEL cannot simply be refreshed: the host may
-          // still hold the old contact. Recover through CANCEL_ALL so every active
-          // contact is terminated before new touch input is admitted.
-          input->touch_cancel_pending = true;
-          discard_queued_contact_input_locked(*input, true, false);
-        }
-      }
-      if (terminal_event) {
-        schedule_contact_cancel_retry(input);
-      }
+      sync_failed_touch_delivery(input, touch.pointerId, terminal_event);
     }
   }
 
@@ -3662,8 +3702,10 @@ namespace input {
       input->accepted_pen_buttons = pen.penButtons;
     } else {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      input->projected_pen_contact = false;
-      input->projected_pen_buttons = previously_accepted_pen_buttons;
+      if (!has_queued_pen_packet_locked(*input)) {
+        input->projected_pen_contact = false;
+        input->projected_pen_buttons = previously_accepted_pen_buttons;
+      }
     }
     // Any event (including motion/hover) that drops a previously accepted
     // button is a release that must be recovered if the platform delivery fails.
@@ -4461,6 +4503,48 @@ namespace input {
     test_controller_touch_override_enabled = old_test_touch_override;
     test_controller_touch_supported = old_test_touch_supported;
     test_suppress_input_scheduling = old_test_suppress;
+    return result;
+  }
+
+  touch_projection_regression_result_t run_touch_projection_regression() {
+    const bool old_mouse = config::input.mouse;
+    const bool old_suppress = test_suppress_input_scheduling;
+    config::input.mouse = true;
+    test_suppress_input_scheduling = true;
+
+    auto input = std::make_shared<input_t>();
+    input->platform_capabilities = platf::platform_caps::pen_touch;
+    touch_projection_regression_result_t result {};
+
+    auto touch_packet = [](std::uint32_t pointer_id, std::uint8_t event_type) {
+      std::vector<std::uint8_t> data(sizeof(SS_TOUCH_PACKET), 0);
+      auto *header = reinterpret_cast<NV_INPUT_HEADER *>(data.data());
+      header->size = util::endian::big(static_cast<std::uint32_t>(sizeof(SS_TOUCH_PACKET) - sizeof(std::uint32_t)));
+      header->magic = util::endian::little(SS_TOUCH_MAGIC);
+      auto *packet = reinterpret_cast<SS_TOUCH_PACKET *>(data.data());
+      packet->eventType = event_type;
+      packet->pointerId = util::endian::little(pointer_id);
+      return data;
+    };
+
+    passthrough(input, touch_packet(1, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    const bool admitted = input->projected_touch_contacts.find(1) != input->projected_touch_contacts.end();
+    input->input_queue.clear();
+    input->drain_scheduled = false;
+    sync_failed_touch_delivery(input, 1, false);
+    result.rejected_contact_removed =
+      admitted && input->projected_touch_contacts.find(1) == input->projected_touch_contacts.end();
+
+    passthrough(input, touch_packet(2, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    passthrough(input, touch_packet(2, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
+    const bool later_down_queued = !input->input_queue.empty();
+    sync_failed_touch_delivery(input, 2, false);
+    result.later_queued_down_preserved =
+      later_down_queued &&
+      input->projected_touch_contacts.find(2) != input->projected_touch_contacts.end();
+
+    config::input.mouse = old_mouse;
+    test_suppress_input_scheduling = old_suppress;
     return result;
   }
 

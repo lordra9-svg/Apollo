@@ -54,6 +54,13 @@ namespace input {
    */
   controller_overflow_regression_result_t run_controller_overflow_regression();
 
+  struct touch_projection_regression_result_t {
+    bool rejected_contact_removed {};
+    bool later_queued_down_preserved {};
+  };
+
+  touch_projection_regression_result_t run_touch_projection_regression();
+
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
 
