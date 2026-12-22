@@ -1156,7 +1156,10 @@ TEST(CoverFileReplaceTest, RejectsChangedStagingIdentityBeforePublication) {
     ASSERT_EQ(std::fclose(staged), 0);
   }
 
-  ASSERT_EQ(::unlink(temp.c_str()), 0);
+  const std::string moved = temp + ".moved";
+  std::error_code ec;
+  std::filesystem::rename(temp, moved, ec);
+  ASSERT_FALSE(ec);
   {
     std::ofstream replacement(temp, std::ios::binary | std::ios::trunc);
     replacement << "other";
@@ -1165,7 +1168,6 @@ TEST(CoverFileReplaceTest, RejectsChangedStagingIdentityBeforePublication) {
   EXPECT_FALSE(http::replace_file(temp, target, nullptr, &staging_identity));
   EXPECT_EQ(read_contents(target), "old");
 
-  std::error_code ec;
   ASSERT_TRUE(std::filesystem::remove(temp, ec));
   http::staging_file_identity_t fresh_identity {};
   {

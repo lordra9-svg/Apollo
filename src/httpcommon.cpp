@@ -1013,18 +1013,16 @@ namespace http {
         return;
       }
       struct stat moved {};
-      if (::lstat(cleanup_path.c_str(), &moved) == 0 &&
-          moved.st_dev == expected.st_dev &&
-          moved.st_ino == expected.st_ino) {
+      if (::lstat(cleanup_path.c_str(), &moved) == 0 && moved.st_dev == expected.st_dev && moved.st_ino == expected.st_ino) {
         if (::unlink(cleanup_path.c_str()) != 0) {
           BOOST_LOG(warning) << "Couldn't remove isolated staging file [" << cleanup_path << "]: " << std::strerror(errno);
         }
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
         const auto staging_dir = target_path.parent_path();
         if (!staging_dir.empty() && staging_dir.filename().string().rfind(MACOS_STAGING_DIR_PREFIX, 0) == 0) {
           std::filesystem::remove(staging_dir, ec);
         }
-#endif
+  #endif
       } else {
         BOOST_LOG(warning) << "Retaining unexpected staging replacement [" << cleanup_path << "]"sv;
       }
@@ -1216,12 +1214,11 @@ namespace http {
       BOOST_LOG(error) << "Couldn't create ["sv << probe_path.string() << "]: "sv << probe_error;
       return false;
     }
-    CloseHandle(probe);
 
     PSECURITY_DESCRIPTOR probe_sd = nullptr;
     PACL probe_dacl = nullptr;
-    const DWORD get_acl_result = GetNamedSecurityInfoW(
-      probe_path.c_str(),
+    const DWORD get_acl_result = GetSecurityInfo(
+      probe,
       SE_FILE_OBJECT,
       DACL_SECURITY_INFORMATION,
       nullptr,
@@ -1230,6 +1227,7 @@ namespace http {
       nullptr,
       &probe_sd
     );
+    CloseHandle(probe);
     if (get_acl_result != ERROR_SUCCESS || !probe_dacl) {
       BOOST_LOG(error) << "Couldn't read inherited policy for ["sv << file << "]: "sv << get_acl_result;
       if (probe_sd) {
@@ -1556,8 +1554,13 @@ namespace http {
       };
 
       int publish_error = 0;
+      // Verification uses pathname observations rather than descriptor-anchored
+      // directory operations, so a narrow post-verification swap window remains.
       const int published = exchange_paths(work_temp_file, publish_path, publish_error);
       if (published == 1) {
+        if (!path_matches_stat(publish_path, staged_stat)) {
+          return rollback_published_exchange("published path identity changed after exchange");
+        }
         if (!path_matches_fd(work_temp_file, target_fd)) {
           return rollback_published_exchange("destination changed before publication");
         }
@@ -1675,6 +1678,10 @@ namespace http {
       int publish_error = 0;
       const int renamed = rename_exclusive_path(work_temp_file, publish_path, publish_error);
       if (renamed == 1) {
+        if (!path_matches_stat(publish_path, staged_stat)) {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after rename"sv;
+          return false;
+        }
         cleanup_staging_inode(work_temp_file, staged_stat);
         if (have_original_temp_stat) {
           cleanup_staging_inode(temp_file, original_temp_stat);
@@ -1690,6 +1697,10 @@ namespace http {
       // Fallback for platforms/filesystems without exclusive rename. Publish by
       // hard link first so an existing destination fails atomically with EEXIST.
       if (::link(work_temp_file.c_str(), publish_path.c_str()) == 0) {
+        if (!path_matches_stat(publish_path, staged_stat)) {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: published path identity changed after hard link"sv;
+          return false;
+        }
         cleanup_staging_inode(work_temp_file, staged_stat);
         if (have_original_temp_stat) {
           cleanup_staging_inode(temp_file, original_temp_stat);
