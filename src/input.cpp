@@ -251,8 +251,10 @@ namespace input {
    * @param f Netfloat value.
    * @return The native endianness float value.
    */
-  float from_netfloat(netfloat f) {
-    return boost::endian::endian_load<float, sizeof(float), boost::endian::order::little>(f);
+  float from_netfloat(const netfloat f) {
+    netfloat bytes {};
+    std::memcpy(bytes, f, sizeof(bytes));
+    return boost::endian::endian_load<float, sizeof(float), boost::endian::order::little>(bytes);
   }
 
   /**
@@ -262,7 +264,7 @@ namespace input {
    * @param max The maximum value for clamping.
    * @return Clamped native endianness float value.
    */
-  float from_clamped_netfloat(netfloat f, float min, float max) {
+  float from_clamped_netfloat(const netfloat f, float min, float max) {
     return std::clamp(from_netfloat(f), min, max);
   }
 
