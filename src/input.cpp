@@ -2527,6 +2527,8 @@ namespace input {
       bool attempt_release = false;
       std::uint64_t release_desktop = 0;
       bool delayed_left = false;
+      bool displaced_left_release = false;
+      std::uint64_t displaced_left_desktop = 0;
       {
         std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
         if (!input->held_buttons[button]) {
@@ -2577,6 +2579,12 @@ namespace input {
               }, 10ms).task_id;
             } else {
               const bool had_pending_left_release = input->left_release_pending;
+              if (had_pending_left_release && input->left_release_desktop != released_desktop) {
+                // Invalidate the old timer via the generation bump, but keep the
+                // displaced desktop's pending release processable.
+                displaced_left_release = true;
+                displaced_left_desktop = input->left_release_desktop;
+              }
               ++input->left_release_generation;
               input->left_release_pending = false;
               clear_deferred_right_click_locked(*input);
@@ -2587,7 +2595,17 @@ namespace input {
           }
         }
       }
-      if (!delayed_left && attempt_release && !attempt_button_release(input, button, release_desktop)) {
+      bool retry_needed = false;
+      if (!delayed_left) {
+        if (attempt_release && !attempt_button_release(input, button, release_desktop)) {
+          retry_needed = true;
+        }
+        if (displaced_left_release &&
+            !attempt_button_release(input, BUTTON_LEFT, displaced_left_desktop)) {
+          retry_needed = true;
+        }
+      }
+      if (retry_needed) {
         schedule_release_retry(input);
       }
       return;

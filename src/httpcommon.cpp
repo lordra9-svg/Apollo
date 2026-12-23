@@ -1230,12 +1230,15 @@ namespace http {
         }
         if (cleanup_result == backup_cleanup_e::open_failed) {
           BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; cleanup handle unavailable"sv;
-        } else if (cleanup_result == backup_cleanup_e::delete_failed) {
-          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; deletion failed"sv;
-        } else {
-          BOOST_LOG(error) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; backup changed or could not be verified"sv;
+          return true;
         }
-        return true;
+        if (cleanup_result == backup_cleanup_e::delete_failed) {
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; deletion failed"sv;
+          return true;
+        }
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
+                         << "] was not the displaced target; retaining backup"sv;
+        return false;
       }
 
       const DWORD replace_error = GetLastError();
@@ -1715,8 +1718,8 @@ namespace http {
       if (::fstat(probe_fd, &probe_stat) != 0) {
         const int err = errno;
         ::close(probe_fd);
-        ::unlink(probe_path.c_str());
         BOOST_LOG(error) << "Couldn't stat probe ["sv << probe_path << "]: "sv << std::strerror(err);
+        BOOST_LOG(warning) << "Retaining probe ["sv << probe_path << "] because its identity was unavailable for safe cleanup"sv;
         return false;
       }
 
@@ -1756,10 +1759,14 @@ namespace http {
         ::close(temp_fd);
       }
       ::close(probe_fd);
-      if (::unlink(probe_path.c_str()) != 0) {
-        const int err = errno;
-        BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
-        new_ok = false;
+      if (path_matches_stat(probe_path, probe_stat)) {
+        if (::unlink(probe_path.c_str()) != 0) {
+          const int err = errno;
+          BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
+          new_ok = false;
+        }
+      } else {
+        BOOST_LOG(warning) << "Retaining unexpected probe replacement ["sv << probe_path << "]"sv;
       }
       if (!new_ok) {
         return false;
