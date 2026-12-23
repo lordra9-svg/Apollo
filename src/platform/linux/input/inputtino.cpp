@@ -150,11 +150,13 @@ namespace platf {
   }
 
   bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
-    return a == b;
+    constexpr std::uint8_t supported = LI_PEN_BUTTON_PRIMARY | LI_PEN_BUTTON_SECONDARY | LI_PEN_BUTTON_TERTIARY;
+    return (a & supported) == (b & supported);
   }
 
   bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
-    return (previous & static_cast<std::uint8_t>(~current)) != 0;
+    constexpr std::uint8_t supported = LI_PEN_BUTTON_PRIMARY | LI_PEN_BUTTON_SECONDARY | LI_PEN_BUTTON_TERTIARY;
+    return ((previous & supported) & static_cast<std::uint8_t>(~current)) != 0;
   }
 
   bool controller_touch_supported(input_t &input, int global_index) {

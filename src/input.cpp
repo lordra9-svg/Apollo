@@ -119,6 +119,7 @@ namespace input {
     std::uint64_t release_epoch {};
     std::uint64_t desktop_identity {};
     std::unordered_map<std::uint64_t, std::size_t> desktop_active_counts;
+    std::unordered_map<std::uint64_t, std::uint64_t> desktop_release_epochs;
   };
 
   struct mouse_button_state_t {
@@ -157,6 +158,8 @@ namespace input {
     }
   }
 
+  static std::uint64_t mouse_release_epoch_counter {};
+
   std::uint64_t mouse_epoch_for(const mouse_button_state_t &state, std::uint64_t desktop) {
     auto it = state.desktop_release_epochs.find(desktop);
     return it == state.desktop_release_epochs.end() ? 0 : it->second;
@@ -172,6 +175,23 @@ namespace input {
 
   std::pair<std::size_t, std::uint64_t> button_release_key(std::size_t button, std::uint64_t desktop) {
     return {button, desktop};
+  }
+
+  std::uint64_t key_epoch_for(const key_press_state_t &state, std::uint64_t desktop) {
+    auto it = state.desktop_release_epochs.find(desktop);
+    return it == state.desktop_release_epochs.end() ? 0 : it->second;
+  }
+
+  std::uint64_t bump_key_epoch(key_press_state_t &state, std::uint64_t desktop) {
+    const auto epoch = ++key_release_epoch_counter;
+    state.desktop_release_epochs[desktop] = epoch;
+    state.release_epoch = epoch;
+    state.desktop_identity = desktop;
+    return epoch;
+  }
+
+  std::pair<key_press_id_t, std::uint64_t> key_release_key(key_press_id_t client_kpid, std::uint64_t desktop) {
+    return {client_kpid, desktop};
   }
 
   key_press_id_t make_kpid(uint16_t vk, uint8_t flags) {
@@ -215,7 +235,6 @@ namespace input {
   static std::uint64_t key_release_epoch_counter {};
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
   static std::mutex mouse_press_mutex;
-  static std::uint64_t mouse_release_epoch_counter {};
   // Indexed by Moonlight button id (BUTTON_LEFT = 1 .. BUTTON_X2 = 5); slot 0 is unused.
   static std::array<mouse_button_state_t, BUTTON_X2 + 1> mouse_press {};
 
@@ -384,8 +403,8 @@ namespace input {
     std::array<std::uint32_t, MAX_GAMEPADS> controller_touch_event_mask_snapshot {};
     std::uint64_t next_hold_transition_seq {};
     controller_projection_t controller_projection {};
-    std::map<key_press_id_t, pending_key_release_t> pending_key_releases;
-    key_press_id_t pending_key_release_cursor {};
+    std::map<std::pair<key_press_id_t, std::uint64_t>, pending_key_release_t> pending_key_releases;
+    std::pair<key_press_id_t, std::uint64_t> pending_key_release_cursor {};
     std::array<bool, BUTTON_X2 + 1> held_buttons {};
     std::array<std::uint64_t, BUTTON_X2 + 1> held_button_desktops {};
     std::map<std::pair<std::size_t, std::uint64_t>, pending_button_release_t> pending_button_releases;
@@ -1215,13 +1234,13 @@ namespace input {
     }
   }
 
-  bool attempt_key_release(const std::shared_ptr<input_t> &input, key_press_id_t client_kpid) {
+  bool attempt_key_release(const std::shared_ptr<input_t> &input, key_press_id_t client_kpid, std::uint64_t desktop) {
     key_press_id_t host_kpid = 0;
     key_press_id_t backend_kpid = 0;
     std::uint64_t epoch = 0;
     {
       std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
-      auto pit = input->pending_key_releases.find(client_kpid);
+      auto pit = input->pending_key_releases.find(key_release_key(client_kpid, desktop));
       if (pit == input->pending_key_releases.end()) {
         return true;
       }
@@ -1234,14 +1253,12 @@ namespace input {
         input->pending_key_releases.erase(pit);
         return true;
       }
-      if (sit->second.release_epoch != epoch) {
-        // A newer press superseded this pending cleanup; discard without touching it.
+      if (key_epoch_for(sit->second, desktop) != epoch) {
         input->pending_key_releases.erase(pit);
         prune_key_press_state_locked(backend_kpid);
         return true;
       }
-      if (desktop_active_count(sit->second.desktop_active_counts, pit->second.desktop_identity) > 0) {
-        // Never release a newer active hold through a stale cleanup record.
+      if (desktop_active_count(sit->second.desktop_active_counts, desktop) > 0) {
         input->pending_key_releases.erase(pit);
         if (sit->second.pending_release_count > 0) {
           --sit->second.pending_release_count;
@@ -1255,19 +1272,16 @@ namespace input {
         return true;
       }
       pit->second.attempted = true;
-      if (pit->second.desktop_identity != 0) {
+      if (desktop != 0) {
         const auto current_desktop = platf::input_desktop_identity();
-        if (current_desktop != 0 && current_desktop != pit->second.desktop_identity) {
-          // Retain the original-desktop release obligation and retry later instead
-          // of injecting an up event on the wrong desktop or discarding it. The
-          // attempted marker still lets bounded teardown reach its cutoff.
+        if (current_desktop != 0 && current_desktop != desktop) {
           return false;
         }
       }
       const bool delivered = platf_input.get() &&
         platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid));
       if (!delivered) {
-        if (sit->second.release_epoch == epoch) {
+        if (key_epoch_for(sit->second, desktop) == epoch) {
           if (sit->second.pending_release_count == 0) {
             sit->second.pending_release_count = 1;
           }
@@ -1275,14 +1289,14 @@ namespace input {
         return false;
       }
 
-      if (sit->second.release_epoch == epoch) {
+      if (key_epoch_for(sit->second, desktop) == epoch) {
         if (sit->second.pending_release_count > 0) {
           --sit->second.pending_release_count;
         }
-        input->pending_key_releases.erase(client_kpid);
+        input->pending_key_releases.erase(key_release_key(client_kpid, desktop));
         prune_key_press_state_locked(backend_kpid);
       } else {
-        input->pending_key_releases.erase(client_kpid);
+        input->pending_key_releases.erase(key_release_key(client_kpid, desktop));
       }
       return true;
     }
@@ -1354,10 +1368,10 @@ namespace input {
 
   void discard_pending_releases(input_t &input) {
     std::scoped_lock lg(key_press_mutex, mouse_press_mutex, input.input_queue_lock);
-    for (const auto &[client_kpid, pending] : input.pending_key_releases) {
-      (void) client_kpid;
+    for (const auto &[key, pending] : input.pending_key_releases) {
+      (void) key;
       auto sit = key_press.find(pending.backend_kpid);
-      if (sit != key_press.end() && sit->second.release_epoch == pending.epoch &&
+      if (sit != key_press.end() && key_epoch_for(sit->second, pending.desktop_identity) == pending.epoch &&
           desktop_active_count(sit->second.desktop_active_counts, pending.desktop_identity) == 0 &&
           sit->second.pending_release_count > 0) {
         --sit->second.pending_release_count;
@@ -1365,7 +1379,7 @@ namespace input {
       prune_key_press_state_locked(pending.backend_kpid);
     }
     input.pending_key_releases.clear();
-    input.pending_key_release_cursor = 0;
+    input.pending_key_release_cursor = {};
     for (const auto &entry : input.pending_button_releases) {
       const auto button = entry.first.first;
       const auto desktop = entry.second.desktop_identity;
@@ -1409,18 +1423,18 @@ namespace input {
   }
 
   void retry_pending_releases(const std::shared_ptr<input_t> &input, bool reschedule) {
-    std::vector<key_press_id_t> key_releases;
+    std::vector<std::pair<key_press_id_t, std::uint64_t>> key_releases;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       auto &pending = input->pending_key_releases;
       if (pending.empty()) {
-        input->pending_key_release_cursor = 0;
+        input->pending_key_release_cursor = {};
       } else {
         key_releases.reserve(std::min(pending.size(), RELEASE_RETRY_BATCH_LIMIT));
         const auto start = pending.lower_bound(input->pending_key_release_cursor);
         auto it = start;
         bool wrapped = false;
-        key_press_id_t last_processed = 0;
+        std::pair<key_press_id_t, std::uint64_t> last_processed {};
         while (key_releases.size() < RELEASE_RETRY_BATCH_LIMIT) {
           if (it == pending.end()) {
             if (wrapped || start == pending.begin()) {
@@ -1435,19 +1449,20 @@ namespace input {
         }
         if (!key_releases.empty()) {
           const auto next = pending.upper_bound(last_processed);
-          input->pending_key_release_cursor = next == pending.end() ? 0 : next->first;
+          input->pending_key_release_cursor = next == pending.end() ?
+            std::pair<key_press_id_t, std::uint64_t> {} : next->first;
         }
       }
     }
 
-    for (const auto client_kpid : key_releases) {
+    for (const auto &[client_kpid, desktop] : key_releases) {
       bool still_pending = false;
       {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        still_pending = input->pending_key_releases.find(client_kpid) != input->pending_key_releases.end();
+        still_pending = input->pending_key_releases.find(key_release_key(client_kpid, desktop)) != input->pending_key_releases.end();
       }
       if (still_pending) {
-        attempt_key_release(input, client_kpid);
+        attempt_key_release(input, client_kpid, desktop);
       }
     }
 
@@ -1532,6 +1547,7 @@ namespace input {
 
     bool attempt_superseded_release = false;
     bool schedule_retry = false;
+    std::uint64_t previous_desktop = 0;
     {
       // Apply the same shared right-button ownership rules as normal temporary
       // right-click dispatch. Keep ownership serialized across the synthetic
@@ -1550,7 +1566,7 @@ namespace input {
       const auto pending_key = button_release_key(BUTTON_RIGHT, current_desktop);
       const auto pending_it = input->pending_button_releases.find(pending_key);
       const bool superseded_pending = pending_it != input->pending_button_releases.end();
-      const auto previous_desktop = current_desktop;
+      previous_desktop = current_desktop;
       std::uint64_t superseded_epoch = superseded_pending ? pending_it->second.epoch : mouse_epoch_for(state, current_desktop);
       if (superseded_pending) {
         input->pending_button_releases.erase(pending_it);
@@ -1698,7 +1714,7 @@ namespace input {
   }
 
   void release_owned_keys(const std::shared_ptr<input_t> &input) {
-    std::vector<key_press_id_t> release_attempts;
+    std::vector<std::pair<key_press_id_t, std::uint64_t>> release_attempts;
     bool cancel_repeat = false;
     {
       std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
@@ -1710,13 +1726,17 @@ namespace input {
         --sit->second.active_count;
         decrement_desktop_active(sit->second.desktop_active_counts, hold.desktop_identity);
         if (desktop_active_count(sit->second.desktop_active_counts, hold.desktop_identity) == 0) {
-          ++sit->second.pending_release_count;
-          input->pending_key_releases[client_kpid] = pending_key_release_t {
-            hold.host_kpid,
-            hold.backend_kpid,
-            sit->second.release_epoch,
-            hold.desktop_identity,
-          };
+          const auto key = key_release_key(client_kpid, hold.desktop_identity);
+          auto existing = input->pending_key_releases.find(key);
+          if (existing == input->pending_key_releases.end()) {
+            ++sit->second.pending_release_count;
+            input->pending_key_releases[key] = pending_key_release_t {
+              hold.host_kpid,
+              hold.backend_kpid,
+              key_epoch_for(sit->second, hold.desktop_identity),
+              hold.desktop_identity,
+            };
+          }
         }
       }
       if (key_press_repeat_owner == input.get()) {
@@ -1727,8 +1747,9 @@ namespace input {
       input->projected_held_keys.clear();
       input->projected_key_latest_seq.clear();
       release_attempts.reserve(std::min(input->pending_key_releases.size(), RELEASE_RETRY_BATCH_LIMIT));
-      for (const auto &[client_kpid, pending] : input->pending_key_releases) {
-        release_attempts.push_back(client_kpid);
+      for (const auto &[key, pending] : input->pending_key_releases) {
+        (void) pending;
+        release_attempts.push_back(key);
         if (release_attempts.size() >= RELEASE_RETRY_BATCH_LIMIT) {
           break;
         }
@@ -1737,8 +1758,8 @@ namespace input {
     if (cancel_repeat) {
       cancel_key_repeat();
     }
-    for (const auto client_kpid : release_attempts) {
-      attempt_key_release(input, client_kpid);
+    for (const auto &[client_kpid, desktop] : release_attempts) {
+      attempt_key_release(input, client_kpid, desktop);
     }
     schedule_release_retry(input);
   }
@@ -2753,16 +2774,15 @@ namespace input {
         }
       }
       bump_mouse_epoch(state, down_desktop);
-      if (action == mouse_press_action_e::SHARED_ACTIVE_FRESH_DOWN) {
+      if (action == mouse_press_action_e::SHARED_ACTIVE_FRESH_DOWN || state.active_count > 0) {
         ++state.active_count;
         increment_desktop_active(state.desktop_active_counts, down_desktop);
-        state.desktop_identity = down_desktop;
       } else {
         state.active_count = 1;
         state.desktop_active_counts.clear();
         increment_desktop_active(state.desktop_active_counts, down_desktop);
-        state.desktop_identity = down_desktop;
       }
+      state.desktop_identity = down_desktop;
       input->held_buttons[button] = true;
       input->held_button_desktops[button] = down_desktop;
     }
@@ -3535,7 +3555,8 @@ namespace input {
 
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
-        auto local_pending = input->pending_key_releases.find(client_kpid);
+        const auto current_desktop = platf::input_desktop_identity();
+        auto local_pending = input->pending_key_releases.find(key_release_key(client_kpid, current_desktop));
         if (local_pending != input->pending_key_releases.end() &&
             local_pending->second.backend_kpid != backend_kpid) {
           local_pending = input->pending_key_releases.end();
@@ -3544,8 +3565,9 @@ namespace input {
           local_pending = std::find_if(
             input->pending_key_releases.begin(),
             input->pending_key_releases.end(),
-            [backend_kpid](const auto &entry) {
-              return entry.second.backend_kpid == backend_kpid;
+            [backend_kpid, current_desktop](const auto &entry) {
+              return entry.second.backend_kpid == backend_kpid &&
+                entry.second.desktop_identity == current_desktop;
             }
           );
         }
@@ -3554,7 +3576,8 @@ namespace input {
 
         auto erase_local_backend_pending = [&]() {
           for (auto it = input->pending_key_releases.begin(); it != input->pending_key_releases.end();) {
-            if (it->second.backend_kpid == backend_kpid) {
+            if (it->second.backend_kpid == backend_kpid &&
+                it->second.desktop_identity == current_desktop) {
               it = input->pending_key_releases.erase(it);
             } else {
               ++it;
@@ -3566,28 +3589,29 @@ namespace input {
         const bool state_active = state_it != key_press.end() && state_it->second.active_count > 0;
         const bool state_pending = state_it != key_press.end() && state_it->second.pending_release_count > 0;
 
-        if (has_local_pending && state_pending && state_it->second.active_count == 0 &&
-            state_it->second.release_epoch == local_pending_epoch) {
-          const auto saved_desktop = local_pending->second.desktop_identity;
-          const auto current_desktop = saved_desktop != 0 ? platf::input_desktop_identity() : 0;
+        if (has_local_pending && state_pending &&
+            desktop_active_count(state_it->second.desktop_active_counts, current_desktop) == 0 &&
+            key_epoch_for(state_it->second, current_desktop) == local_pending_epoch) {
+          const auto saved_desktop = current_desktop;
+          const auto known_desktop = platf::input_desktop_identity();
           const bool same_known_desktop =
-            saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
+            saved_desktop != 0 && known_desktop != 0 && known_desktop == saved_desktop;
           if (!same_known_desktop) {
-            // Keep the previous pending cleanup intact until the replacement
-            // keydown succeeds so a rejected press does not lose the release.
             action = key_press_action_e::RESUMED_AFTER_PENDING;
           } else {
-            // Reclaiming this session's own pending release: the backend key is still down,
-            // so restore the hold without injecting a duplicate keydown.
-            state_it->second.release_epoch = ++key_release_epoch_counter;
-            state_it->second.pending_release_count = (state_it->second.pending_release_count > 1 ? state_it->second.pending_release_count - 1 : 0);
-            state_it->second.active_count = 1;
-            state_it->second.desktop_active_counts.clear();
+            bump_key_epoch(state_it->second, saved_desktop);
+            if (state_it->second.pending_release_count > 0) {
+              --state_it->second.pending_release_count;
+            }
+            if (state_it->second.active_count == 0) {
+              state_it->second.desktop_active_counts.clear();
+            }
+            ++state_it->second.active_count;
             increment_desktop_active(state_it->second.desktop_active_counts, saved_desktop);
+            input->pending_key_releases.erase(local_pending);
             action = key_press_action_e::RECLAIMED_PENDING;
           }
         } else if (state_active) {
-          const auto current_desktop = platf::input_desktop_identity();
           const bool same_desktop_active =
             desktop_active_count(state_it->second.desktop_active_counts, current_desktop) > 0;
           if (!same_desktop_active) {
@@ -3647,11 +3671,7 @@ namespace input {
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
         auto &state = key_press[backend_kpid];
-        const bool needs_new_epoch = action != key_press_action_e::SHARED_ACTIVE_FRESH_DOWN;
-        if (needs_new_epoch) {
-          state.release_epoch = ++key_release_epoch_counter;
-        }
-        std::size_t remaining_pending = 0;
+        std::size_t removed_pending = 0;
         for (auto it = input->pending_key_releases.begin(); it != input->pending_key_releases.end();) {
           if (it->second.backend_kpid != backend_kpid) {
             ++it;
@@ -3659,21 +3679,25 @@ namespace input {
           }
           if (it->second.desktop_identity == down_desktop) {
             it = input->pending_key_releases.erase(it);
+            ++removed_pending;
           } else {
-            it->second.epoch = state.release_epoch;
-            ++remaining_pending;
             ++it;
           }
         }
-        if (needs_new_epoch) {
+        bump_key_epoch(state, down_desktop);
+        if (action == key_press_action_e::SHARED_ACTIVE_FRESH_DOWN || state.active_count > 0) {
+          ++state.active_count;
+          increment_desktop_active(state.desktop_active_counts, down_desktop);
+        } else {
           state.active_count = 1;
           state.desktop_active_counts.clear();
           increment_desktop_active(state.desktop_active_counts, down_desktop);
-        } else {
-          ++state.active_count;
-          increment_desktop_active(state.desktop_active_counts, down_desktop);
         }
-        state.pending_release_count = remaining_pending;
+        if (removed_pending <= state.pending_release_count) {
+          state.pending_release_count -= removed_pending;
+        } else {
+          state.pending_release_count = 0;
+        }
         state.desktop_identity = down_desktop;
       }
 
@@ -3735,6 +3759,7 @@ namespace input {
       input->held_key_synthetic_modifiers.erase(client_kpid);
 
       bool needs_release_attempt = false;
+      std::uint64_t release_desktop = 0;
       {
         std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
         auto sit = key_press.find(released.backend_kpid);
@@ -3742,14 +3767,19 @@ namespace input {
           --sit->second.active_count;
           decrement_desktop_active(sit->second.desktop_active_counts, released.desktop_identity);
           if (desktop_active_count(sit->second.desktop_active_counts, released.desktop_identity) == 0) {
-            ++sit->second.pending_release_count;
-            input->pending_key_releases[client_kpid] = pending_key_release_t {
-              released.host_kpid,
-              released.backend_kpid,
-              sit->second.release_epoch,
-              released.desktop_identity,
-            };
+            const auto key = key_release_key(client_kpid, released.desktop_identity);
+            auto existing = input->pending_key_releases.find(key);
+            if (existing == input->pending_key_releases.end()) {
+              ++sit->second.pending_release_count;
+              input->pending_key_releases[key] = pending_key_release_t {
+                released.host_kpid,
+                released.backend_kpid,
+                key_epoch_for(sit->second, released.desktop_identity),
+                released.desktop_identity,
+              };
+            }
             needs_release_attempt = true;
+            release_desktop = released.desktop_identity;
           }
         }
       }
@@ -3757,7 +3787,7 @@ namespace input {
         cancel_key_repeat();
       }
 
-      if (needs_release_attempt && !attempt_key_release(input, client_kpid)) {
+      if (needs_release_attempt && !attempt_key_release(input, client_kpid, release_desktop)) {
         schedule_release_retry(input);
       }
       if (!another_same_modifier_held) {
