@@ -1161,6 +1161,36 @@ TEST(CoverFileReplaceTest, ExchangeRollsBackPreviousCoverOnMetadataChange) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, ReplaceFileRejectsSuppliedInvalidStagingIdentity) {
+#if defined(__linux__) || defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::FILE *staged = http::open_staging_file(temp);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_EQ(std::fwrite("new", 1, 3, staged), 3u);
+    ASSERT_EQ(std::fclose(staged), 0);
+  }
+
+  http::staging_file_identity_t invalid_identity {};
+  EXPECT_FALSE(http::replace_file(temp, target, nullptr, &invalid_identity));
+  EXPECT_EQ(read_contents(target), "old");
+  EXPECT_EQ(read_contents(temp), "new");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX/Windows staging identity check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, AbsentTargetCopiesProbeGroup) {
 #if defined(__linux__)
   const auto dir = std::filesystem::temp_directory_path() /

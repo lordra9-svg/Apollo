@@ -1074,6 +1074,13 @@ namespace http {
     if (retained_temp_path) {
       *retained_temp_path = false;
     }
+    if (expected_staging_identity && !expected_staging_identity->valid) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging identity was unavailable"sv;
+      return false;
+    }
+    // Cover publication requires atomic filesystem support on the configured
+    // cover filesystem: first-cover saves need exclusive rename/hard-link
+    // publication, and existing-cover replacement requires atomic exchange.
 #ifdef _WIN32
     std::string publish_file = file;
     {
@@ -1107,8 +1114,11 @@ namespace http {
       return ok;
     };
     auto staging_identity_matches = [&](const std::filesystem::path &path) {
-      if (!expected_staging_identity || !expected_staging_identity->valid) {
+      if (!expected_staging_identity) {
         return true;
+      }
+      if (!expected_staging_identity->valid) {
+        return false;
       }
       BY_HANDLE_FILE_INFORMATION info {};
       return query_file_info(path, info) &&
@@ -1369,15 +1379,21 @@ namespace http {
     return true;
 #else
     auto identity_matches_stat = [&](const struct stat &st) {
-      if (!expected_staging_identity || !expected_staging_identity->valid) {
+      if (!expected_staging_identity) {
         return true;
+      }
+      if (!expected_staging_identity->valid) {
+        return false;
       }
       return static_cast<std::uint64_t>(st.st_dev) == expected_staging_identity->device &&
              static_cast<std::uint64_t>(st.st_ino) == expected_staging_identity->inode;
     };
     auto staging_path_matches_expected = [&](const std::string &path) {
-      if (!expected_staging_identity || !expected_staging_identity->valid) {
+      if (!expected_staging_identity) {
         return true;
+      }
+      if (!expected_staging_identity->valid) {
+        return false;
       }
       struct stat st {};
       return ::lstat(path.c_str(), &st) == 0 && identity_matches_stat(st);
