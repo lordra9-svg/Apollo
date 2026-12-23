@@ -1319,12 +1319,12 @@ namespace input {
       pit->second.attempted = true;
       if (desktop != 0) {
         const auto current_desktop = platf::input_desktop_identity();
-        if (current_desktop != 0 && current_desktop != desktop) {
+        if (current_desktop != desktop) {
           return false;
         }
       }
       const bool delivered = platf_input.get() &&
-        platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid));
+        platf::keyboard_update(platf_input, vk_from_kpid(host_kpid), true, flags_from_kpid(host_kpid), desktop);
       if (!delivered) {
         if (key_epoch_for(sit->second, desktop) == epoch) {
           if (sit->second.pending_release_count == 0) {
@@ -1385,14 +1385,14 @@ namespace input {
     }
     if (desktop != 0) {
       const auto current_desktop = platf::input_desktop_identity();
-      if (current_desktop != 0 && current_desktop != desktop) {
+      if (current_desktop != desktop) {
         // Retain the original-desktop release obligation and retry later instead
         // of injecting an up event on the wrong desktop or discarding it.
         return false;
       }
     }
 
-    const bool delivered = platf_input.get() && platf::button_mouse(platf_input, static_cast<int>(button), true);
+    const bool delivered = platf_input.get() && platf::button_mouse(platf_input, static_cast<int>(button), true, desktop);
     if (!delivered) {
       if (mouse_epoch_for(state, desktop) == epoch && state.pending_release_count == 0) {
         state.pending_release_count = 1;
@@ -1616,7 +1616,7 @@ namespace input {
         superseded_epoch = bump_mouse_epoch(state, current_desktop);
       }
 
-      if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false)) {
+      if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false, current_desktop)) {
         if (superseded_pending && mouse_epoch_for(state, current_desktop) == superseded_epoch &&
             desktop_active_count(state.desktop_active_counts, current_desktop) == 0) {
           input->pending_button_releases[pending_key] = pending_button_release_t {previous_desktop, superseded_epoch, false};
@@ -1625,7 +1625,7 @@ namespace input {
         }
       } else {
         const auto down_desktop = platf::input_desktop_identity();
-        if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
+        if (platf::button_mouse(platf_input, BUTTON_RIGHT, true, down_desktop)) {
           if (desktop_active_count(state.desktop_active_counts, down_desktop) == 0) {
             prune_mouse_press_state_locked(BUTTON_RIGHT);
           }
@@ -2360,7 +2360,7 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
     }
-    const bool delivered = platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
+    const bool delivered = platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY), 0);
     record_pointer_motion_result(input, motion_sequence, pointer_motion_dropped_before, delivered, false);
   }
 
@@ -2521,7 +2521,7 @@ namespace input {
 
     auto abs_port = platform_touch_port(input->touch_port);
 
-    const bool delivered = platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
+    const bool delivered = platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second, 0);
     record_pointer_motion_result(input, motion_sequence, pointer_motion_dropped_before, delivered, true);
   }
 
@@ -2773,7 +2773,7 @@ namespace input {
         left_delay_pending = input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY;
       }
       if (left_delay_pending) {
-        const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false);
+        const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false, 0);
         if (!down_ok) {
           // Rejected replacement down: leave the previous pending cleanup intact.
           return;
@@ -2793,7 +2793,7 @@ namespace input {
           }
           return bump_mouse_epoch(state, down_desktop);
         }();
-        const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true);
+        const bool up_ok = platf::button_mouse(platf_input, BUTTON_RIGHT, true, down_desktop);
         if (!up_ok) {
           bool schedule_retry = false;
           {
@@ -2816,9 +2816,23 @@ namespace input {
       }
     }
 
-    const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, button, false);
+    const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, button, false, 0);
     if (!down_ok) {
-      // Rejected replacement down: leave the previous pending cleanup intact.
+      // Rejected replacement down: leave the previous pending cleanup intact,
+      // but ensure any retained pending release still has a retry path.
+      bool has_retained_pending = false;
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        for (const auto &entry : input->pending_button_releases) {
+          if (entry.first.first == button) {
+            has_retained_pending = true;
+            break;
+          }
+        }
+      }
+      if (has_retained_pending) {
+        schedule_release_retry(input);
+      }
       return;
     }
     const auto down_desktop = platf::input_desktop_identity();
@@ -3478,7 +3492,7 @@ namespace input {
   }
 
   // Requires key_press_mutex to be held.
-  bool send_key_and_modifiers_locked(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers) {
+  bool send_key_and_modifiers_locked(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers, std::uint64_t expected_desktop) {
     bool sent_shift = false;
     bool sent_ctrl = false;
     bool sent_alt = false;
@@ -3487,36 +3501,36 @@ namespace input {
       // modifier identity, so the matching temporary release cannot clear another
       // session's shared hold (including generic vs left/right normalization).
       if ((synthetic_modifiers & MODIFIER_SHIFT) && !modifier_held_locked(VKEY_SHIFT, flags)) {
-        sent_shift = platf_input.get() && platf::keyboard_update(platf_input, VKEY_SHIFT, false, flags);
+        sent_shift = platf_input.get() && platf::keyboard_update(platf_input, VKEY_SHIFT, false, flags, expected_desktop);
       }
       if ((synthetic_modifiers & MODIFIER_CTRL) && !modifier_held_locked(VKEY_CONTROL, flags)) {
-        sent_ctrl = platf_input.get() && platf::keyboard_update(platf_input, VKEY_CONTROL, false, flags);
+        sent_ctrl = platf_input.get() && platf::keyboard_update(platf_input, VKEY_CONTROL, false, flags, expected_desktop);
       }
       if ((synthetic_modifiers & MODIFIER_ALT) && !modifier_held_locked(VKEY_MENU, flags)) {
-        sent_alt = platf_input.get() && platf::keyboard_update(platf_input, VKEY_MENU, false, flags);
+        sent_alt = platf_input.get() && platf::keyboard_update(platf_input, VKEY_MENU, false, flags, expected_desktop);
       }
     }
 
-    const bool delivered = platf_input.get() && platf::keyboard_update(platf_input, host_key, release, flags);
+    const bool delivered = platf_input.get() && platf::keyboard_update(platf_input, host_key, release, flags, expected_desktop);
 
     if (!release) {
       // Raise any synthetic modifier keys we pressed, including rollback on main failure.
       if (sent_shift) {
-        platf::keyboard_update(platf_input, VKEY_SHIFT, true, flags);
+        platf::keyboard_update(platf_input, VKEY_SHIFT, true, flags, expected_desktop);
       }
       if (sent_ctrl) {
-        platf::keyboard_update(platf_input, VKEY_CONTROL, true, flags);
+        platf::keyboard_update(platf_input, VKEY_CONTROL, true, flags, expected_desktop);
       }
       if (sent_alt) {
-        platf::keyboard_update(platf_input, VKEY_MENU, true, flags);
+        platf::keyboard_update(platf_input, VKEY_MENU, true, flags, expected_desktop);
       }
     }
     return delivered;
   }
 
-  bool send_key_and_modifiers(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers) {
+  bool send_key_and_modifiers(uint16_t host_key, bool release, uint8_t flags, uint8_t synthetic_modifiers, std::uint64_t expected_desktop) {
     std::lock_guard<std::mutex> lg(key_press_mutex);
-    return send_key_and_modifiers_locked(host_key, release, flags, synthetic_modifiers);
+    return send_key_and_modifiers_locked(host_key, release, flags, synthetic_modifiers, expected_desktop);
   }
 
   void repeat_key(std::shared_ptr<input_t> owner, std::uint64_t generation, key_press_id_t client_kpid, key_press_id_t host_kpid, key_press_id_t backend_kpid) {
@@ -3559,7 +3573,8 @@ namespace input {
         vk_from_kpid(host_kpid),
         false,
         flags_from_kpid(host_kpid),
-        synthetic_modifiers
+        synthetic_modifiers,
+        repeat_desktop
       );
     }
 
@@ -3738,7 +3753,7 @@ namespace input {
         return;
       }
 
-      if (!send_key_and_modifiers(host_key, false, packet->flags, synthetic_modifiers)) {
+      if (!send_key_and_modifiers(host_key, false, packet->flags, synthetic_modifiers, 0)) {
         // Rejected replacement keydown: preserve the previous pending cleanup
         // and do not record ownership for the rejected press.
         if (action == key_press_action_e::RESUMED_AFTER_PENDING) {
@@ -6025,8 +6040,8 @@ namespace input {
 
     // Workaround to ensure new frames will be captured when a client connects
     task_pool.pushDelayed([]() {
-      platf::move_mouse(platf_input, 1, 1);
-      platf::move_mouse(platf_input, -1, -1);
+      platf::move_mouse(platf_input, 1, 1, 0);
+      platf::move_mouse(platf_input, -1, -1, 0);
     },
                           100ms);
 

@@ -500,12 +500,17 @@ namespace platf {
   /**
    * @brief Calls SendInput() and switches input desktops if required.
    * @param i The `INPUT` struct to send.
+   * @param expected_desktop Expected desktop identity, or zero when no check applies.
    */
-  bool send_input(INPUT &i) {
+  bool send_input(INPUT &i, std::uint64_t expected_desktop) {
   retry:
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
       auto hDesk = syncThreadDesktop();
+      if (expected_desktop != 0 && input_desktop_identity() != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: active desktop changed"sv;
+        return false;
+      }
       if (_lastKnownInputDesktop != hDesk) {
         _lastKnownInputDesktop = hDesk;
         goto retry;
@@ -538,7 +543,7 @@ namespace platf {
     return true;
   }
 
-  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y, std::uint64_t expected_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -557,10 +562,10 @@ namespace platf {
     mi.dx = scaled_x;
     mi.dy = scaled_y;
 
-    return send_input(i);
+    return send_input(i, expected_desktop);
   }
 
-  bool move_mouse(input_t &input, int deltaX, int deltaY) {
+  bool move_mouse(input_t &input, int deltaX, int deltaY, std::uint64_t expected_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -570,7 +575,7 @@ namespace platf {
     mi.dx = deltaX;
     mi.dy = deltaY;
 
-    return send_input(i);
+    return send_input(i, expected_desktop);
   }
 
   util::point_t get_mouse_loc(input_t &input) {
@@ -587,7 +592,7 @@ namespace platf {
     };
   }
 
-  bool button_mouse(input_t &input, int button, bool release) {
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -607,7 +612,7 @@ namespace platf {
       mi.mouseData = XBUTTON2;
     }
 
-    return send_input(i);
+    return send_input(i, expected_desktop);
   }
 
   bool mouse_button_supported(int button) {
@@ -623,7 +628,7 @@ namespace platf {
     mi.dwFlags = MOUSEEVENTF_WHEEL;
     mi.mouseData = distance;
 
-    send_input(i);
+    send_input(i, 0);
   }
 
   void hscroll(input_t &input, int distance) {
@@ -635,7 +640,7 @@ namespace platf {
     mi.dwFlags = MOUSEEVENTF_HWHEEL;
     mi.mouseData = distance;
 
-    send_input(i);
+    send_input(i, 0);
   }
 
   struct keyboard_event_descriptor_t {
@@ -716,7 +721,7 @@ namespace platf {
     return 0;
   }
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop) {
     INPUT i {};
     i.type = INPUT_KEYBOARD;
     auto &ki = i.ki;
@@ -736,7 +741,7 @@ namespace platf {
       ki.dwFlags |= KEYEVENTF_KEYUP;
     }
 
-    return send_input(i);
+    return send_input(i, expected_desktop);
   }
 
   struct client_input_raw_t: public client_input_t {
@@ -1517,7 +1522,7 @@ namespace platf {
       input.type = INPUT_KEYBOARD;
       input.ki.wScan = wide[i];
       input.ki.dwFlags = KEYEVENTF_UNICODE;
-      send_input(input);
+      send_input(input, 0);
     }
 
     // Send all key up events
@@ -1526,7 +1531,7 @@ namespace platf {
       input.type = INPUT_KEYBOARD;
       input.ki.wScan = wide[i];
       input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-      send_input(input);
+      send_input(input, 0);
     }
   }
 

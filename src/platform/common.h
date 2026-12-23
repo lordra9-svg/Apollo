@@ -807,9 +807,9 @@ namespace platf {
    * @examples_end
    */
   util::point_t get_mouse_loc(input_t &input);
-  bool move_mouse(input_t &input, int deltaX, int deltaY);
-  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
-  bool button_mouse(input_t &input, int button, bool release);
+  bool move_mouse(input_t &input, int deltaX, int deltaY, std::uint64_t expected_desktop = 0);
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y, std::uint64_t expected_desktop = 0);
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop = 0);
 
   /**
    * @brief Check whether the platform backend can inject a mouse button.
@@ -819,7 +819,7 @@ namespace platf {
   bool mouse_button_supported(int button);
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop = 0);
 
   /**
    * @brief Identify the active input desktop for deferred-release retry safety.

@@ -272,7 +272,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     return macos_input->kb_flags | caps_lock_flags;
   }
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/) {
     auto key = keysym(modcode);
 
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
@@ -446,7 +446,8 @@ const KeyCodeMap kKeyCodesMap[] = {
   bool move_mouse(
     input_t &input,
     const int deltaX,
-    const int deltaY
+    const int deltaY,
+    std::uint64_t /*expected_desktop*/
   ) {
     const auto current = get_mouse_loc(input);
 
@@ -459,7 +460,8 @@ const KeyCodeMap kKeyCodesMap[] = {
     input_t &input,
     const touch_port_t &touch_port,
     const float x,
-    const float y
+    const float y,
+    std::uint64_t /*expected_desktop*/
   ) {
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto scaling = macos_input->displayScaling;
@@ -479,7 +481,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     return button >= 1 && button <= 3;
   }
 
-  bool button_mouse(input_t &input, const int button, const bool release) {
+  bool button_mouse(input_t &input, const int button, const bool release, std::uint64_t /*expected_desktop*/) {
     CGMouseButton mac_button;
     CGEventType event;
 

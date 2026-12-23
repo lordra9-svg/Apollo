@@ -34,7 +34,7 @@ namespace platf {
     delete input;
   }
 
-  bool move_mouse(input_t &input, int deltaX, int deltaY) {
+  bool move_mouse(input_t &input, int deltaX, int deltaY, std::uint64_t /*expected_desktop*/) {
     auto raw = (input_raw_t *) input.get();
     if (!raw->mouse) {
       return false;
@@ -43,7 +43,7 @@ namespace platf {
     return true;
   }
 
-  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y, std::uint64_t /*expected_desktop*/) {
     auto raw = (input_raw_t *) input.get();
     if (!raw->mouse) {
       return false;
@@ -52,7 +52,7 @@ namespace platf {
     return true;
   }
 
-  bool button_mouse(input_t &input, int button, bool release) {
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t /*expected_desktop*/) {
     auto raw = (input_raw_t *) input.get();
     if (!raw->mouse) {
       return false;
@@ -95,7 +95,7 @@ namespace platf {
     }
   }  // namespace
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/) {
     auto raw = (input_raw_t *) input.get();
     if (!raw->keyboard) {
       return false;

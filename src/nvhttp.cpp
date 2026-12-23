@@ -6,9 +6,12 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <cstdint>
 #include <filesystem>
 #include <format>
+#include <istream>
 #include <limits>
+#include <streambuf>
 #include <string>
 #include <utility>
 #include <string>
@@ -1649,6 +1652,105 @@ namespace nvhttp {
     display_device::revert_configuration();
   }
 
+#ifdef _WIN32
+  class shared_delete_filebuf_t: public std::streambuf {
+  public:
+    explicit shared_delete_filebuf_t(const std::string &path) {
+      handle = CreateFileW(
+        std::filesystem::path {path}.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+      );
+      if (handle == INVALID_HANDLE_VALUE) {
+        return;
+      }
+      LARGE_INTEGER size {};
+      if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0 ||
+          size.QuadPart > static_cast<LONGLONG>((std::numeric_limits<std::streamsize>::max)())) {
+        close();
+        return;
+      }
+      file_size = static_cast<std::uint64_t>(size.QuadPart);
+      setg(buffer, buffer, buffer);
+    }
+
+    ~shared_delete_filebuf_t() override {
+      close();
+    }
+
+    shared_delete_filebuf_t(const shared_delete_filebuf_t &) = delete;
+    shared_delete_filebuf_t &operator=(const shared_delete_filebuf_t &) = delete;
+
+  protected:
+    int_type underflow() override {
+      if (gptr() < egptr()) {
+        return traits_type::to_int_type(*gptr());
+      }
+      if (handle == INVALID_HANDLE_VALUE || position >= file_size) {
+        return traits_type::eof();
+      }
+      const std::uint64_t remaining = file_size - position;
+      const DWORD to_read = static_cast<DWORD>(remaining < sizeof(buffer) ? remaining : sizeof(buffer));
+      DWORD read = 0;
+      if (!ReadFile(handle, buffer, to_read, &read, nullptr) || read == 0) {
+        return traits_type::eof();
+      }
+      position += read;
+      setg(buffer, buffer, buffer + read);
+      return traits_type::to_int_type(*gptr());
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override {
+      if (!(which & std::ios_base::in) || handle == INVALID_HANDLE_VALUE) {
+        return pos_type(off_type(-1));
+      }
+      std::int64_t base = 0;
+      if (dir == std::ios_base::beg) {
+        base = 0;
+      } else if (dir == std::ios_base::cur) {
+        base = static_cast<std::int64_t>(position) - static_cast<std::int64_t>(egptr() - gptr());
+      } else if (dir == std::ios_base::end) {
+        base = static_cast<std::int64_t>(file_size);
+      } else {
+        return pos_type(off_type(-1));
+      }
+      const std::int64_t target = base + off;
+      if (target < 0 || static_cast<std::uint64_t>(target) > file_size) {
+        return pos_type(off_type(-1));
+      }
+      LARGE_INTEGER position_arg {};
+      position_arg.QuadPart = target;
+      if (!SetFilePointerEx(handle, position_arg, nullptr, FILE_BEGIN)) {
+        return pos_type(off_type(-1));
+      }
+      position = static_cast<std::uint64_t>(target);
+      setg(buffer, buffer, buffer);
+      return pos_type(target);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
+      return seekoff(static_cast<off_type>(pos), std::ios_base::beg, which);
+    }
+
+  private:
+    void close() {
+      if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+      }
+    }
+
+    HANDLE handle {INVALID_HANDLE_VALUE};
+    std::uint64_t file_size {};
+    std::uint64_t position {};
+    char buffer[4096] {};
+  };
+#endif
+
   void appasset(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1673,7 +1775,12 @@ namespace nvhttp {
 
     fg.disable();
 
+#ifdef _WIN32
+    shared_delete_filebuf_t filebuf(app_image);
+    std::istream in(&filebuf);
+#else
     std::ifstream in(app_image, std::ios::binary);
+#endif
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     response->write(SimpleWeb::StatusCode::success_ok, in, headers);
