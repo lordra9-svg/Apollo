@@ -2020,11 +2020,7 @@ namespace http {
       curl_easy_cleanup(curl);
       return false;
     }
-#ifdef _WIN32
     const std::string temp_file = make_temp_file_path(target_snapshot.resolved_path);
-#else
-    const std::string temp_file = make_temp_file_path(file);
-#endif
     std::FILE *fp = open_staging_file(temp_file);
     if (!fp) {
       BOOST_LOG(error) << "Couldn't open ["sv << temp_file << ']';

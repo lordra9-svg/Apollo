@@ -1158,11 +1158,7 @@ namespace confighttp {
           bad_request(response, request, "Failed to save cover");
           return;
         }
-#ifdef _WIN32
         const std::string temp_path = http::make_temp_file_path(target_snapshot.resolved_path);
-#else
-        const std::string temp_path = http::make_temp_file_path(path);
-#endif
         bool staging_created = false;
         bool retained_temp_path = false;
         http::staging_file_identity_t staging_identity {};

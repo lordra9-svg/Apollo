@@ -77,6 +77,13 @@ namespace input {
 
   touch_projection_regression_result_t run_touch_projection_regression();
 
+  struct modifier_pending_regression_result_t {
+    bool obsolete_pending_not_suppressing {};
+    bool current_pending_suppressing {};
+  };
+
+  modifier_pending_regression_result_t run_modifier_pending_regression();
+
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
 

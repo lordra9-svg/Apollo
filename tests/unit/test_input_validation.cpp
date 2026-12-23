@@ -327,6 +327,12 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
   EXPECT_TRUE(result.unsupported_controller_touch_event_dropped);
 }
 
+TEST(InputOverflowPriorityTest, ObsoletePendingModifierCleanupDoesNotSuppressSyntheticModifier) {
+  const auto result = input::run_modifier_pending_regression();
+  EXPECT_TRUE(result.obsolete_pending_not_suppressing);
+  EXPECT_TRUE(result.current_pending_suppressing);
+}
+
 TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   const auto result = input::run_touch_projection_regression();
   EXPECT_TRUE(result.rejected_new_contact_removed);
