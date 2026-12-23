@@ -4131,7 +4131,14 @@ namespace input {
     };
 
     const std::uint8_t previously_accepted_pen_buttons = input->accepted_pen_buttons;
-    const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
+    bool completed_cancellation = false;
+    const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen, &completed_cancellation);
+    const std::uint8_t effective_accepted_pen_buttons =
+      completed_cancellation ? 0 : previously_accepted_pen_buttons;
+    if (completed_cancellation) {
+      input->accepted_pen_buttons = 0;
+      input->accepted_pen_contact = false;
+    }
     if (delivered) {
       input->accepted_pen_buttons = pen.penButtons;
       input->accepted_pen_contact =
@@ -4143,13 +4150,13 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!has_queued_pen_packet_locked(*input)) {
         input->projected_pen_contact = false;
-        input->projected_pen_buttons = previously_accepted_pen_buttons;
+        input->projected_pen_buttons = effective_accepted_pen_buttons;
       }
     }
     // Any event (including motion/hover) that drops a previously accepted
     // button is a release that must be recovered if the platform delivery fails.
     const bool pen_button_release =
-      platf::pen_button_released(previously_accepted_pen_buttons, pen.penButtons);
+      platf::pen_button_released(effective_accepted_pen_buttons, pen.penButtons);
     const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||

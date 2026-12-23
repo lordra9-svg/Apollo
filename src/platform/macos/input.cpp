@@ -565,8 +565,11 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation) {
     // Unimplemented feature - platform_caps::pen_touch
+    if (completed_cancellation) {
+      *completed_cancellation = false;
+    }
     return true;
   }
 

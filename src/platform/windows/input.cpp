@@ -1318,8 +1318,11 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation) {
     auto raw = (client_input_raw_t *) input;
+    if (completed_cancellation) {
+      *completed_cancellation = false;
+    }
 
     // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
@@ -1352,8 +1355,13 @@ namespace platf {
     }
 
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
-    if (!cancel_all && raw->penCancellationOnly && !complete_cancellation_only_pen(raw)) {
-      return false;
+    if (!cancel_all && raw->penCancellationOnly) {
+      if (!complete_cancellation_only_pen(raw)) {
+        return false;
+      }
+      if (completed_cancellation) {
+        *completed_cancellation = true;
+      }
     }
     if (cancel_all &&
         !raw->penCancellationPending &&

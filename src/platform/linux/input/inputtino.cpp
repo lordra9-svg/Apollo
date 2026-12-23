@@ -129,7 +129,10 @@ namespace platf {
     return platf::touch::update(raw, touch_port, touch, cancelled_all);
   }
 
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation) {
+    if (completed_cancellation) {
+      *completed_cancellation = false;
+    }
     auto raw = (client_input_raw_t *) input;
     return platf::pen::update(raw, touch_port, pen);
   }

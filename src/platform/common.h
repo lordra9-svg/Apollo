@@ -881,9 +881,11 @@ namespace platf {
    * @param input The client-specific input context.
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
+   * @param completed_cancellation Optional output set true when a pending
+   * cancellation completed before the requested event was attempted.
    * @return False when a cancellation could not be injected and should be retried.
    */
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen);
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation = nullptr);
 
   /**
    * @brief Send a gamepad touch event to the OS.

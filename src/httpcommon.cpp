@@ -1601,6 +1601,10 @@ namespace http {
         return false;
       }
       if (work_temp_file == temp_file) {
+        if (have_original_temp_stat &&
+            (st.st_dev != original_temp_stat.st_dev || st.st_ino != original_temp_stat.st_ino)) {
+          return false;
+        }
         return identity_matches_stat(st);
       }
       return have_work_temp_stat &&
@@ -1627,35 +1631,45 @@ namespace http {
         return false;
       }
       have_original_temp_stat = true;
-      work_temp_file = make_temp_file_path(publish_path);
-      std::FILE *dst_file = open_staging_file(work_temp_file);
-      if (!dst_file) {
-        const int err = errno;
+      const auto publish_parent = std::filesystem::path(publish_path).parent_path();
+      const std::string publish_dir = publish_parent.empty() ? "." : publish_parent.string();
+      struct stat publish_dir_stat {};
+      const bool already_on_referent_fs =
+        ::stat(publish_dir.c_str(), &publish_dir_stat) == 0 &&
+        publish_dir_stat.st_dev == original_temp_stat.st_dev;
+      if (already_on_referent_fs) {
         ::close(src_fd);
-        BOOST_LOG(error) << "Couldn't create sibling staging beside symlink referent ["sv << work_temp_file
-                         << "]: "sv << std::strerror(err)
-                         << "; atomic cover publication requires write permission in the referent directory"sv;
-        return false;
-      }
-      const auto dst_identity = get_staging_file_identity(dst_file);
-      if (::fstat(::fileno(dst_file), &work_temp_stat) != 0) {
-        const int err = errno;
-        ::close(src_fd);
-        std::fclose(dst_file);
-        if (dst_identity.valid) {
-          cleanup_staging_file(work_temp_file, dst_identity);
-        } else {
-          BOOST_LOG(warning) << "Retaining staging file ["sv << work_temp_file
-                             << "] because its identity was unavailable for safe cleanup"sv;
+      } else {
+        work_temp_file = make_temp_file_path(publish_path);
+        std::FILE *dst_file = open_staging_file(work_temp_file);
+        if (!dst_file) {
+          const int err = errno;
+          ::close(src_fd);
+          BOOST_LOG(error) << "Couldn't create sibling staging beside symlink referent ["sv << work_temp_file
+                           << "]: "sv << std::strerror(err)
+                           << "; atomic cover publication requires write permission in the referent directory"sv;
+          return false;
         }
-        BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
-        return false;
-      }
-      have_work_temp_stat = true;
-      const bool copied = copy_staging_to_file(src_fd, dst_file, temp_file, work_temp_file);
-      ::close(src_fd);
-      if (!copied) {
-        return false;
+        const auto dst_identity = get_staging_file_identity(dst_file);
+        if (::fstat(::fileno(dst_file), &work_temp_stat) != 0) {
+          const int err = errno;
+          ::close(src_fd);
+          std::fclose(dst_file);
+          if (dst_identity.valid) {
+            cleanup_staging_file(work_temp_file, dst_identity);
+          } else {
+            BOOST_LOG(warning) << "Retaining staging file ["sv << work_temp_file
+                               << "] because its identity was unavailable for safe cleanup"sv;
+          }
+          BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
+          return false;
+        }
+        have_work_temp_stat = true;
+        const bool copied = copy_staging_to_file(src_fd, dst_file, temp_file, work_temp_file);
+        ::close(src_fd);
+        if (!copied) {
+          return false;
+        }
       }
     }
 
