@@ -135,7 +135,7 @@ namespace {
   }
 
   bool resolve_windows_symlink_path(const std::string &link, std::string &resolved) {
-    constexpr int max_symlink_hops = 40;
+    constexpr int max_symlink_hops = 63;
     std::filesystem::path candidate;
     if (!normalize_windows_full_path(std::filesystem::path {link}, candidate)) {
       errno = EIO;
@@ -1219,8 +1219,8 @@ namespace http {
           return true;
         }
         if (cleanup_result == backup_cleanup_e::open_failed) {
-          BOOST_LOG(warning) << "Couldn't open replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining backup"sv;
-          return true;
+          BOOST_LOG(error) << "Couldn't open replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; displacement unverified, retaining backup"sv;
+          return false;
         }
         if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
           BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining unexpected backup"sv;

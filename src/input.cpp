@@ -1255,6 +1255,9 @@ namespace input {
       }
       if (key_epoch_for(sit->second, desktop) != epoch) {
         input->pending_key_releases.erase(pit);
+        if (sit->second.pending_release_count > 0) {
+          --sit->second.pending_release_count;
+        }
         prune_key_press_state_locked(backend_kpid);
         return true;
       }
@@ -1320,6 +1323,9 @@ namespace input {
     if (mouse_epoch_for(state, desktop) != epoch) {
       // A newer press superseded this pending cleanup; discard without touching it.
       input->pending_button_releases.erase(pit);
+      if (state.pending_release_count > 0) {
+        --state.pending_release_count;
+      }
       prune_mouse_press_state_locked(button);
       return true;
     }
@@ -1371,9 +1377,7 @@ namespace input {
     for (const auto &[key, pending] : input.pending_key_releases) {
       (void) key;
       auto sit = key_press.find(pending.backend_kpid);
-      if (sit != key_press.end() && key_epoch_for(sit->second, pending.desktop_identity) == pending.epoch &&
-          desktop_active_count(sit->second.desktop_active_counts, pending.desktop_identity) == 0 &&
-          sit->second.pending_release_count > 0) {
+      if (sit != key_press.end() && sit->second.pending_release_count > 0) {
         --sit->second.pending_release_count;
       }
       prune_key_press_state_locked(pending.backend_kpid);
@@ -1382,11 +1386,8 @@ namespace input {
     input.pending_key_release_cursor = {};
     for (const auto &entry : input.pending_button_releases) {
       const auto button = entry.first.first;
-      const auto desktop = entry.second.desktop_identity;
       auto &state = mouse_press[button];
-      if (mouse_epoch_for(state, desktop) == entry.second.epoch &&
-          desktop_active_count(state.desktop_active_counts, desktop) == 0 &&
-          state.pending_release_count > 0) {
+      if (state.pending_release_count > 0) {
         --state.pending_release_count;
       }
       prune_mouse_press_state_locked(button);
@@ -2642,6 +2643,7 @@ namespace input {
       FRESH_DOWN,
     };
     auto action = mouse_press_action_e::FRESH_DOWN;
+    std::uint64_t action_desktop = 0;
 
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
@@ -2666,6 +2668,7 @@ namespace input {
           action = mouse_press_action_e::RESUMED_AFTER_PENDING;
         } else {
           // Reclaiming this session's own pending release keeps the backend button down.
+          action_desktop = saved_desktop;
           bump_mouse_epoch(state, saved_desktop);
           if (state.pending_release_count > 0) {
             --state.pending_release_count;
@@ -2683,6 +2686,7 @@ namespace input {
         if (!same_desktop_active) {
           action = mouse_press_action_e::SHARED_ACTIVE_FRESH_DOWN;
         } else {
+          action_desktop = current_desktop;
           ++state.active_count;
           increment_desktop_active(state.desktop_active_counts, current_desktop);
           action = mouse_press_action_e::SHARED_ACTIVE;
@@ -2699,9 +2703,7 @@ namespace input {
         action == mouse_press_action_e::SHARED_ACTIVE) {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->held_buttons[button] = true;
-      input->held_button_desktops[button] = action == mouse_press_action_e::RECLAIMED_PENDING ?
-        mouse_press[button].desktop_identity :
-        platf::input_desktop_identity();
+      input->held_button_desktops[button] = action_desktop;
       return;
     }
 
@@ -3551,6 +3553,7 @@ namespace input {
         FRESH_DOWN,
       };
       auto action = key_press_action_e::FRESH_DOWN;
+      std::uint64_t action_desktop = 0;
       bool same_session_alias = false;
 
       {
@@ -3593,12 +3596,11 @@ namespace input {
             desktop_active_count(state_it->second.desktop_active_counts, current_desktop) == 0 &&
             key_epoch_for(state_it->second, current_desktop) == local_pending_epoch) {
           const auto saved_desktop = current_desktop;
-          const auto known_desktop = platf::input_desktop_identity();
-          const bool same_known_desktop =
-            saved_desktop != 0 && known_desktop != 0 && known_desktop == saved_desktop;
+          const bool same_known_desktop = saved_desktop != 0;
           if (!same_known_desktop) {
             action = key_press_action_e::RESUMED_AFTER_PENDING;
           } else {
+            action_desktop = saved_desktop;
             bump_key_epoch(state_it->second, saved_desktop);
             if (state_it->second.pending_release_count > 0) {
               --state_it->second.pending_release_count;
@@ -3617,6 +3619,7 @@ namespace input {
           if (!same_desktop_active) {
             action = key_press_action_e::SHARED_ACTIVE_FRESH_DOWN;
           } else {
+            action_desktop = current_desktop;
             ++state_it->second.active_count;
             increment_desktop_active(state_it->second.desktop_active_counts, current_desktop);
             same_session_alias = std::any_of(
@@ -3638,7 +3641,7 @@ namespace input {
       }
 
       if (action == key_press_action_e::RECLAIMED_PENDING) {
-        input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid, platf::input_desktop_identity()};
+        input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid, action_desktop};
         input->held_key_synthetic_modifiers[client_kpid] = synthetic_modifiers;
         schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
         update_shortcutFlags(&input->shortcutFlags, host_key, false);
@@ -3649,7 +3652,7 @@ namespace input {
         // Another session already holds this backend key; share ownership without
         // resending keydown or taking repeat ownership from the existing holder.
         // A new same-session alias does hand repeat ownership to the new alias.
-        input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid, platf::input_desktop_identity()};
+        input->held_keys[client_kpid] = key_hold_t {host_kpid, backend_kpid, action_desktop};
         input->held_key_synthetic_modifiers[client_kpid] = synthetic_modifiers;
         if (same_session_alias) {
           schedule_key_repeat(input, client_kpid, host_kpid, backend_kpid, synthetic_modifiers);
