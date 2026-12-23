@@ -637,6 +637,40 @@ TEST(CoverFileReplaceTest, PosixSymlinkRetargetRejectedWhenTargetSnapshotPinned)
 #endif
 }
 
+TEST(CoverFileReplaceTest, PosixPlainCoverTargetSnapshotAllowsReplacement) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  http::cover_target_snapshot_t snapshot {};
+  ASSERT_TRUE(http::capture_cover_target_snapshot(target, snapshot));
+  EXPECT_FALSE(snapshot.is_symlink);
+  EXPECT_TRUE(snapshot.existed);
+  EXPECT_TRUE(snapshot.identity.valid);
+  EXPECT_EQ(snapshot.resolved_path, target);
+
+  ASSERT_TRUE(http::replace_file(temp, target, nullptr, nullptr, &snapshot));
+  EXPECT_EQ(read_contents(target), "new");
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only target snapshot check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, PosixSymlinkCreatesMissingReferent) {
 #ifndef _WIN32
   const auto dir = std::filesystem::temp_directory_path() /

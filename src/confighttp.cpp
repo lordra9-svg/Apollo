@@ -1152,6 +1152,12 @@ namespace confighttp {
         }
       } else {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
+        http::cover_target_snapshot_t target_snapshot {};
+        if (!http::capture_cover_target_snapshot(path, target_snapshot)) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't inspect ["sv << path << ']';
+          bad_request(response, request, "Failed to save cover");
+          return;
+        }
         const std::string temp_path = http::make_temp_file_path(path);
         bool staging_created = false;
         bool retained_temp_path = false;
@@ -1183,7 +1189,7 @@ namespace confighttp {
             return;
           }
         }
-        if (!http::replace_file(temp_path, path, &retained_temp_path, &staging_identity)) {
+        if (!http::replace_file(temp_path, path, &retained_temp_path, &staging_identity, &target_snapshot)) {
           BOOST_LOG(warning) << "UploadCover: Couldn't replace ["sv << path << ']';
           bad_request(response, request, "Failed to save cover");
           return;

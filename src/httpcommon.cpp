@@ -1289,7 +1289,7 @@ namespace http {
       // the target name and target attributes are partially preserved, but object
       // identity behavior can vary by filesystem; verify source identity before the
       // call rather than asserting a specific post-call file index.
-      const std::filesystem::path backup_path {make_temp_file_path(file)};
+      const std::filesystem::path backup_path {make_temp_file_path(publish_file)};
       enum class backup_cleanup_e {
         deleted,
         delete_failed,
@@ -1297,7 +1297,7 @@ namespace http {
         identity_mismatch,
         open_failed,
       };
-      auto cleanup_backup_handle = [&](BY_HANDLE_FILE_INFORMATION *observed_info = nullptr) -> backup_cleanup_e {
+      auto cleanup_backup_handle = [&]() -> backup_cleanup_e {
         HANDLE handle = CreateFileW(
           backup_path.c_str(),
           DELETE | FILE_READ_ATTRIBUTES,
@@ -1314,9 +1314,6 @@ namespace http {
         if (!GetFileInformationByHandle(handle, &info)) {
           CloseHandle(handle);
           return backup_cleanup_e::unverified;
-        }
-        if (observed_info) {
-          *observed_info = info;
         }
         const bool same_identity =
           info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
@@ -1346,8 +1343,7 @@ namespace http {
         return backup_cleanup_e::deleted;
       };
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        BY_HANDLE_FILE_INFORMATION backup_info {};
-        const auto cleanup_result = cleanup_backup_handle(&backup_info);
+        const auto cleanup_result = cleanup_backup_handle();
         if (cleanup_result == backup_cleanup_e::deleted) {
           return true;
         }
@@ -1360,29 +1356,8 @@ namespace http {
           return true;
         }
         if (cleanup_result == backup_cleanup_e::identity_mismatch) {
-          const bool live_is_staged =
-            expected_staging_identity && expected_staging_identity->valid && staging_identity_matches(target_path);
-          if (live_is_staged &&
-              MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            BY_HANDLE_FILE_INFORMATION restored_info {};
-            const bool restored = query_file_info(target_path, restored_info) &&
-                                  restored_info.dwVolumeSerialNumber == backup_info.dwVolumeSerialNumber &&
-                                  restored_info.nFileIndexHigh == backup_info.nFileIndexHigh &&
-                                  restored_info.nFileIndexLow == backup_info.nFileIndexLow;
-            if (restored) {
-              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
-                               << "] was not the expected target; restored displaced live entry"sv;
-            } else {
-              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup identity mismatch; restore moved backup but live identity verification failed"sv;
-            }
-          } else if (live_is_staged) {
-            const DWORD restore_error = GetLastError();
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup identity mismatch; couldn't restore displaced live entry ["
-                             << backup_path.string() << "]: "sv << restore_error << "; backup retained"sv;
-          } else {
-            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
-                             << "] was not the expected target; retaining backup because live target identity could not be verified for safe restore"sv;
-          }
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
+                           << "] was not the expected target; retaining backup for recovery without unsafe overwrite"sv;
           return false;
         }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
@@ -1418,7 +1393,11 @@ namespace http {
       }
       return false;
     }
-    const std::filesystem::path probe_path {make_temp_file_path(file)};
+    if (expected_target_snapshot && expected_target_snapshot->existed) {
+      BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent disappeared before publication"sv;
+      return false;
+    }
+    const std::filesystem::path probe_path {make_temp_file_path(publish_file)};
     HANDLE probe = CreateFileW(
       probe_path.c_str(),
       GENERIC_READ | GENERIC_WRITE | DELETE,
@@ -1885,6 +1864,10 @@ namespace http {
       BOOST_LOG(error) << "Couldn't open ["sv << file << "]: "sv << std::strerror(err);
       return false;
     } else {
+      if (expected_target_snapshot && expected_target_snapshot->existed) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent disappeared before publication"sv;
+        return false;
+      }
       // Learn normal new-file permissions and inherited ACL from a unique
       // sibling probe instead of touching the shared destination path.
       const std::filesystem::path target_path {publish_path};

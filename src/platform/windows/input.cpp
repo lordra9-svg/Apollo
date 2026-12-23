@@ -1114,6 +1114,28 @@ namespace platf {
     return true;
   }
 
+  bool complete_cancellation_only_pen(client_input_raw_t *raw) {
+    if (!raw->penCancellationOnly) {
+      return true;
+    }
+    POINTER_TYPE_INFO cancelInfo = raw->penInfo;
+    cancelInfo.type = PT_PEN;
+    auto &cancelPen = cancelInfo.penInfo;
+    cancelPen.pointerInfo.pointerType = PT_PEN;
+    cancelPen.pointerInfo.pointerId = 0;
+    populate_common_pointer_info(cancelPen.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
+    cancelPen.penMask = PEN_MASK_NONE;
+    if (!inject_synthetic_pointer_input(raw->global, raw->pen, &cancelInfo, 1)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to cancel pending virtual pen input: "sv << err;
+      return false;
+    }
+    raw->penInfo = POINTER_TYPE_INFO {};
+    raw->penCancellationOnly = false;
+    raw->penCancellationPending = false;
+    return true;
+  }
+
   // These are edge-triggered pointer state flags that should always be cleared next frame
   constexpr auto EDGE_TRIGGERED_POINTER_FLAGS = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
 
@@ -1328,6 +1350,9 @@ namespace platf {
     }
 
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    if (!cancel_all && raw->penCancellationOnly && !complete_cancellation_only_pen(raw)) {
+      return false;
+    }
     if (cancel_all &&
         !raw->penCancellationPending &&
         !raw->penCancellationOnly &&
