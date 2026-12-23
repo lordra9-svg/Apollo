@@ -397,6 +397,7 @@ namespace input {
     std::unordered_set<std::uint32_t> accepted_touch_contacts;
     bool projected_pen_contact {};
     std::uint8_t projected_pen_buttons {};
+    bool accepted_pen_contact {};
     std::unordered_set<std::uint64_t> projected_controller_touch_contacts;
     std::array<bool, MAX_GAMEPADS> controller_touch_supported_snapshot {};
     std::array<std::int64_t, MAX_GAMEPADS> controller_touch_max_pointer_snapshot {};
@@ -1147,6 +1148,7 @@ namespace input {
         input->pen_cancel_pending = !pen_ok;
         if (pen_ok) {
           input->accepted_pen_buttons = 0;
+          input->accepted_pen_contact = false;
           input->projected_pen_contact = false;
           input->projected_pen_buttons = 0;
         }
@@ -1556,9 +1558,8 @@ namespace input {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
       auto &state = mouse_press[BUTTON_RIGHT];
       const auto current_desktop = platf::input_desktop_identity();
-      const bool same_known_desktop = state.desktop_identity == 0 || current_desktop == 0 ||
-        current_desktop == state.desktop_identity;
-      if ((state.active_count > 0 && same_known_desktop) || input->held_buttons[BUTTON_RIGHT]) {
+      if (desktop_active_count(state.desktop_active_counts, current_desktop) > 0 ||
+          input->held_buttons[BUTTON_RIGHT]) {
         // Another session already holds right down on this desktop; skip the
         // synthetic pair rather than releasing that other session's hold.
         return;
@@ -1586,10 +1587,10 @@ namespace input {
       } else {
         const auto down_desktop = platf::input_desktop_identity();
         if (platf::button_mouse(platf_input, BUTTON_RIGHT, true)) {
-          if (state.active_count == 0) {
+          if (desktop_active_count(state.desktop_active_counts, down_desktop) == 0) {
             prune_mouse_press_state_locked(BUTTON_RIGHT);
           }
-        } else if (state.active_count == 0) {
+        } else if (desktop_active_count(state.desktop_active_counts, down_desktop) == 0) {
           const auto down_key = button_release_key(BUTTON_RIGHT, down_desktop);
           auto down_pending = input->pending_button_releases.find(down_key);
           if (down_pending != input->pending_button_releases.end()) {
@@ -3016,6 +3017,9 @@ namespace input {
       const bool accepted = input.accepted_touch_contacts.find(pointer_id) != input.accepted_touch_contacts.end();
       return !(projected || accepted);
     }
+    if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      return !input.projected_touch_contacts.empty() || !input.accepted_touch_contacts.empty();
+    }
     return true;
   }
 
@@ -3027,6 +3031,12 @@ namespace input {
     if (packet->eventType == LI_TOUCH_EVENT_MOVE &&
         platf::pen_buttons_equal(packet->penButtons, input.projected_pen_buttons)) {
       return false;
+    }
+    if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      return input.accepted_pen_contact ||
+        input.accepted_pen_buttons != 0 ||
+        input.projected_pen_contact ||
+        input.projected_pen_buttons != 0;
     }
     return true;
   }
@@ -4054,6 +4064,11 @@ namespace input {
     const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen);
     if (delivered) {
       input->accepted_pen_buttons = pen.penButtons;
+      input->accepted_pen_contact =
+        pen.eventType != LI_TOUCH_EVENT_UP &&
+        pen.eventType != LI_TOUCH_EVENT_CANCEL &&
+        pen.eventType != LI_TOUCH_EVENT_CANCEL_ALL &&
+        pen.eventType != LI_TOUCH_EVENT_HOVER_LEAVE;
     } else {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!has_queued_pen_packet_locked(*input)) {
@@ -5044,6 +5059,21 @@ namespace input {
     result.pen_up_buttons_preserved_for_recovery =
       pen_packet_changes_hold_locked(*input, pen_move_after_up);
 
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->accepted_touch_contacts.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_pen_contact = false;
+      input->accepted_pen_buttons = 0;
+      input->projected_pen_contact = false;
+      input->projected_pen_buttons = 0;
+    }
+    const auto idle_touch_cancel = touch_packet(301, LI_TOUCH_EVENT_CANCEL_ALL);
+    const auto idle_pen_cancel = pen_packet(LI_TOUCH_EVENT_CANCEL_ALL, 0);
+    result.idle_cancel_noop =
+      !touch_packet_changes_hold_locked(*input, idle_touch_cancel) &&
+      !pen_packet_changes_hold_locked(*input, idle_pen_cancel);
+
     auto controller_touch_invalid = make_packet(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
     auto *controller_touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(controller_touch_invalid.data());
     controller_touch_packet->controllerNumber = 0;
@@ -5831,6 +5861,7 @@ namespace input {
       input->accepted_touch_contacts.clear();
       input->projected_pen_contact = false;
       input->projected_pen_buttons = 0;
+      input->accepted_pen_contact = false;
       input->projected_controller_touch_contacts.clear();
       input->reconcile_pending = true;
       input->reconcile_after_drain = false;

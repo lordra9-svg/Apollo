@@ -1059,7 +1059,7 @@ namespace http {
       return;
     }
 #endif
-    cleanup_staging_file(path);
+    BOOST_LOG(warning) << "Retaining staging file [" << path << "] because its identity was unavailable for safe cleanup";
   }
 
   void set_replace_file_test_hook(std::function<void()> hook) {
@@ -1215,19 +1215,17 @@ namespace http {
       };
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
         const auto cleanup_result = cleanup_backup_handle();
-        if (cleanup_result == backup_cleanup_e::deleted || cleanup_result == backup_cleanup_e::delete_failed) {
+        if (cleanup_result == backup_cleanup_e::deleted) {
           return true;
         }
         if (cleanup_result == backup_cleanup_e::open_failed) {
-          BOOST_LOG(error) << "Couldn't open replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; displacement unverified, retaining backup"sv;
-          return false;
-        }
-        if (GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-          BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; retaining unexpected backup"sv;
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; cleanup handle unavailable"sv;
+        } else if (cleanup_result == backup_cleanup_e::delete_failed) {
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; deletion failed"sv;
         } else {
-          BOOST_LOG(error) << "Couldn't verify replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; backup missing"sv;
+          BOOST_LOG(error) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; backup changed or could not be verified"sv;
         }
-        return false;
+        return true;
       }
 
       const DWORD replace_error = GetLastError();

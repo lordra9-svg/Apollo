@@ -72,6 +72,7 @@ namespace input {
     bool invalid_pen_event_dropped {};
     bool invalid_controller_touch_event_dropped {};
     bool pen_up_buttons_preserved_for_recovery {};
+    bool idle_cancel_noop {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

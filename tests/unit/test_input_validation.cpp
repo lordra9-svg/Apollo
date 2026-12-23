@@ -342,6 +342,7 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.invalid_pen_event_dropped);
   EXPECT_TRUE(result.invalid_controller_touch_event_dropped);
   EXPECT_TRUE(result.pen_up_buttons_preserved_for_recovery);
+  EXPECT_TRUE(result.idle_cancel_noop);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
