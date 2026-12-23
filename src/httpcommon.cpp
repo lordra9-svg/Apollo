@@ -1267,13 +1267,6 @@ namespace http {
         return false;
       }
 
-      auto matches_target_identity = [&](const std::filesystem::path &path) {
-        BY_HANDLE_FILE_INFORMATION info {};
-        return query_file_info(path, info) &&
-               info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
-               info.nFileIndexHigh == target_info.nFileIndexHigh &&
-               info.nFileIndexLow == target_info.nFileIndexLow;
-      };
       auto is_unchanged_target = [&](const std::filesystem::path &path) {
         BY_HANDLE_FILE_INFORMATION info {};
         return query_file_info(path, info) &&
@@ -1375,12 +1368,62 @@ namespace http {
       const bool backup_present = GetFileAttributesW(backup_path.c_str()) != INVALID_FILE_ATTRIBUTES;
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: "sv << replace_error;
       if (!original_present && backup_present) {
-        if (matches_target_identity(backup_path)) {
-          if (!MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
-            BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << GetLastError();
-          }
+        HANDLE backup_handle = CreateFileW(
+          backup_path.c_str(),
+          DELETE | FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ,
+          nullptr,
+          OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+        );
+        if (backup_handle == INVALID_HANDLE_VALUE) {
+          BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string()
+                             << "] because it could not be opened for restore: "sv << GetLastError();
         } else {
-          BOOST_LOG(warning) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "]"sv;
+          BY_HANDLE_FILE_INFORMATION backup_info {};
+          const bool backup_matches = GetFileInformationByHandle(backup_handle, &backup_info) &&
+                                      backup_info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
+                                      backup_info.nFileIndexHigh == target_info.nFileIndexHigh &&
+                                      backup_info.nFileIndexLow == target_info.nFileIndexLow;
+          if (!backup_matches) {
+            CloseHandle(backup_handle);
+            BOOST_LOG(warning) << "Retaining unexpected replacement backup ["sv << backup_path.string() << "]"sv;
+          } else {
+            std::filesystem::path restore_target_path;
+            if (!normalize_windows_full_path(target_path, restore_target_path)) {
+              CloseHandle(backup_handle);
+              BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string()
+                                 << "] because the restore target path could not be normalized"sv;
+            } else {
+              const std::wstring target_name = restore_target_path.wstring();
+              const std::size_t target_name_bytes = target_name.size() * sizeof(WCHAR);
+              if (target_name_bytes > static_cast<std::size_t>(MAXDWORD) - sizeof(FILE_RENAME_INFO)) {
+                CloseHandle(backup_handle);
+                BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string()
+                                   << "] because the restore target path is too long"sv;
+              } else {
+                std::vector<std::uint8_t> rename_storage(sizeof(FILE_RENAME_INFO) + target_name_bytes);
+                std::memset(rename_storage.data(), 0, rename_storage.size());
+                auto *rename_info = reinterpret_cast<FILE_RENAME_INFO *>(rename_storage.data());
+                rename_info->ReplaceIfExists = FALSE;
+                rename_info->RootDirectory = nullptr;
+                rename_info->FileNameLength = static_cast<DWORD>(target_name_bytes);
+                std::memcpy(rename_info->FileName, target_name.data(), target_name_bytes);
+                const BOOL renamed = SetFileInformationByHandle(
+                  backup_handle,
+                  FileRenameInfo,
+                  rename_info,
+                  static_cast<DWORD>(rename_storage.size())
+                );
+                const DWORD rename_error = renamed ? ERROR_SUCCESS : GetLastError();
+                CloseHandle(backup_handle);
+                if (!renamed) {
+                  BOOST_LOG(error) << "Couldn't restore ["sv << file << "] from backup ["sv << backup_path.string() << "]: "sv << rename_error;
+                }
+              }
+            }
+          }
         }
       } else if (original_present && backup_present) {
         if (is_unchanged_target(target_path)) {

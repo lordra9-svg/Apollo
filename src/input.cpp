@@ -4140,7 +4140,7 @@ namespace input {
       input->accepted_pen_contact = false;
     }
     if (delivered) {
-      input->accepted_pen_buttons = pen.penButtons;
+      input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
       input->accepted_pen_contact =
         pen.eventType != LI_TOUCH_EVENT_UP &&
         pen.eventType != LI_TOUCH_EVENT_CANCEL &&
