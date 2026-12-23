@@ -190,6 +190,10 @@ namespace platf {
            (1u << LI_TOUCH_EVENT_CANCEL_ALL);
   }
 
+  bool controller_touch_uses_pressure(input_t &input, int global_index) {
+    return controller_touch_supported(input, global_index);
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
     platf::gamepad::touch(raw, touch);

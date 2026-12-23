@@ -50,6 +50,9 @@ namespace input {
     bool detach_rebuild_preserved_queued_controller_touch {};
     bool shortcut_key_drop_noop {};
     bool unsupported_controller_touch_event_dropped {};
+    bool unmapped_controller_touch_release_noop {};
+    bool projected_controller_touch_release_reconciles {};
+    bool pressure_driven_controller_touch_classified {};
   };
 
   /**
@@ -73,6 +76,8 @@ namespace input {
     bool invalid_controller_touch_event_dropped {};
     bool pen_up_buttons_preserved_for_recovery {};
     bool idle_cancel_noop {};
+    bool unknown_touch_release_noop {};
+    bool full_projection_touch_release_reconciles {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

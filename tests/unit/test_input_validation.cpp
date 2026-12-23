@@ -325,6 +325,9 @@ TEST(InputOverflowPriorityTest, ControllerAllocationFailureFullQueuePreservesKey
   EXPECT_TRUE(result.detach_rebuild_preserved_queued_controller_touch);
   EXPECT_TRUE(result.shortcut_key_drop_noop);
   EXPECT_TRUE(result.unsupported_controller_touch_event_dropped);
+  EXPECT_TRUE(result.unmapped_controller_touch_release_noop);
+  EXPECT_TRUE(result.projected_controller_touch_release_reconciles);
+  EXPECT_TRUE(result.pressure_driven_controller_touch_classified);
 }
 
 TEST(InputOverflowPriorityTest, ObsoletePendingModifierCleanupDoesNotSuppressSyntheticModifier) {
@@ -349,6 +352,8 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.invalid_controller_touch_event_dropped);
   EXPECT_TRUE(result.pen_up_buttons_preserved_for_recovery);
   EXPECT_TRUE(result.idle_cancel_noop);
+  EXPECT_TRUE(result.unknown_touch_release_noop);
+  EXPECT_TRUE(result.full_projection_touch_release_reconciles);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {

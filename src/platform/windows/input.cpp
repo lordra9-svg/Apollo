@@ -1913,6 +1913,12 @@ namespace platf {
            (1u << LI_TOUCH_EVENT_CANCEL_ALL);
   }
 
+  bool controller_touch_uses_pressure(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return false;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto vigem = ((input_raw_t *) input.get())->vigem;
 

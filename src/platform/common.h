@@ -935,6 +935,14 @@ namespace platf {
   std::uint32_t controller_touch_event_mask(input_t &input, int global_index);
 
   /**
+   * @brief Whether controller touch contacts are driven by packet pressure.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return True when any supported pointer event applies pressure-driven contact changes.
+   */
+  bool controller_touch_uses_pressure(input_t &input, int global_index);
+
+  /**
    * @brief Send a gamepad motion event to the OS.
    * @param input The global input context.
    * @param motion The motion event.
