@@ -586,6 +586,57 @@ TEST(CoverFileReplaceTest, PosixSymlinkReplacesReferentAndPreservesLink) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, PosixSymlinkRetargetRejectedWhenTargetSnapshotPinned) {
+#ifndef _WIN32
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto referent_dir = dir / "referents";
+  std::filesystem::create_directories(referent_dir);
+  const std::string target_a = (referent_dir / "a.png").string();
+  const std::string target_b = (referent_dir / "b.png").string();
+  const std::string link = (dir / "cover-link.png").string();
+  const std::string temp = http::make_temp_file_path(link);
+  {
+    std::ofstream out(target_a, std::ios::binary | std::ios::trunc);
+    out << "old-a";
+  }
+  {
+    std::ofstream out(target_b, std::ios::binary | std::ios::trunc);
+    out << "old-b";
+  }
+  ensure_parent_directory(temp);
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink(target_a, link, ec);
+  if (ec) {
+    std::filesystem::remove_all(dir, ec);
+    GTEST_SKIP() << "Could not create symlink: " << ec.message();
+  }
+
+  http::cover_target_snapshot_t snapshot {};
+  ASSERT_TRUE(http::capture_cover_target_snapshot(link, snapshot));
+  ASSERT_TRUE(snapshot.identity.valid);
+  EXPECT_TRUE(snapshot.existed);
+  EXPECT_TRUE(snapshot.is_symlink);
+
+  ASSERT_TRUE(std::filesystem::remove(link, ec));
+  std::filesystem::create_symlink(target_b, link, ec);
+  ASSERT_FALSE(ec);
+
+  EXPECT_FALSE(http::replace_file(temp, link, nullptr, nullptr, &snapshot));
+  EXPECT_EQ(read_contents(target_a), "old-a");
+  EXPECT_EQ(read_contents(target_b), "old-b");
+
+  std::filesystem::remove_all(dir, ec);
+#else
+  GTEST_SKIP() << "POSIX-only symlink target snapshot check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, PosixSymlinkCreatesMissingReferent) {
 #ifndef _WIN32
   const auto dir = std::filesystem::temp_directory_path() /

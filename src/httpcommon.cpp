@@ -995,6 +995,80 @@ namespace http {
     return identity;
   }
 
+  bool capture_cover_target_snapshot(const std::string &file, cover_target_snapshot_t &snapshot) {
+    snapshot = {};
+    std::string resolved = file;
+    bool is_symlink = false;
+#ifdef _WIN32
+    std::error_code link_ec;
+    const auto link_status = std::filesystem::symlink_status(std::filesystem::path {file}, link_ec);
+    if (!link_ec) {
+      if (std::filesystem::is_symlink(link_status)) {
+        if (!resolve_windows_symlink_path(file, resolved)) {
+          return false;
+        }
+        is_symlink = true;
+      }
+    } else if (link_ec != std::errc::no_such_file_or_directory && link_ec != std::errc::not_a_directory) {
+      return false;
+    }
+    snapshot.is_symlink = is_symlink;
+    snapshot.resolved_path = resolved;
+    const std::filesystem::path target_path {resolved};
+    HANDLE handle = CreateFileW(
+      target_path.c_str(),
+      FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr,
+      OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr
+    );
+    if (handle == INVALID_HANDLE_VALUE) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return true;
+      }
+      return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info {};
+    const bool ok = GetFileInformationByHandle(handle, &info);
+    CloseHandle(handle);
+    if (!ok) {
+      return false;
+    }
+    snapshot.identity.device = info.dwVolumeSerialNumber;
+    snapshot.identity.inode = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    snapshot.identity.valid = true;
+    snapshot.existed = true;
+    return true;
+#else
+    struct stat link_stat {};
+    if (::lstat(file.c_str(), &link_stat) == 0) {
+      if (S_ISLNK(link_stat.st_mode)) {
+        if (!resolve_symlink_path(file, resolved)) {
+          return false;
+        }
+        is_symlink = true;
+      }
+    } else if (errno != ENOENT) {
+      return false;
+    }
+    snapshot.is_symlink = is_symlink;
+    snapshot.resolved_path = resolved;
+    struct stat target_stat {};
+    if (::lstat(resolved.c_str(), &target_stat) == 0) {
+      snapshot.identity.device = static_cast<std::uint64_t>(target_stat.st_dev);
+      snapshot.identity.inode = static_cast<std::uint64_t>(target_stat.st_ino);
+      snapshot.identity.valid = true;
+      snapshot.existed = true;
+    } else if (errno != ENOENT) {
+      return false;
+    }
+    return true;
+#endif
+  }
+
   void cleanup_staging_file(const std::string &path, const staging_file_identity_t &identity) {
 #ifndef _WIN32
     if (identity.valid) {
@@ -1070,7 +1144,7 @@ namespace http {
     replace_file_before_exchange_test_hook = std::move(hook);
   }
 
-  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path, const staging_file_identity_t *expected_staging_identity) {
+  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path, const staging_file_identity_t *expected_staging_identity, const cover_target_snapshot_t *expected_target_snapshot) {
     if (retained_temp_path) {
       *retained_temp_path = false;
     }
@@ -1083,6 +1157,7 @@ namespace http {
     // publication, and existing-cover replacement requires atomic exchange.
 #ifdef _WIN32
     std::string publish_file = file;
+    bool current_is_symlink = false;
     {
       std::error_code link_ec;
       const auto link_status = std::filesystem::symlink_status(std::filesystem::path {file}, link_ec);
@@ -1092,6 +1167,7 @@ namespace http {
           BOOST_LOG(error) << "Couldn't resolve cover symlink ["sv << file << "]: "sv << std::strerror(err);
           return false;
         }
+        current_is_symlink = true;
       }
     }
     const std::filesystem::path temp_path {temp_file};
@@ -1113,6 +1189,31 @@ namespace http {
       CloseHandle(handle);
       return ok;
     };
+    if (expected_target_snapshot) {
+      if (expected_target_snapshot->is_symlink != current_is_symlink ||
+          expected_target_snapshot->resolved_path != publish_file) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover symlink target changed before publication"sv;
+        return false;
+      }
+      BY_HANDLE_FILE_INFORMATION target_snapshot_info {};
+      const bool target_present = GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+      if (target_present != expected_target_snapshot->existed) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent presence changed before publication"sv;
+        return false;
+      }
+      if (target_present) {
+        const bool queried = query_file_info(target_path, target_snapshot_info);
+        const auto current_inode =
+          (static_cast<std::uint64_t>(target_snapshot_info.nFileIndexHigh) << 32) | target_snapshot_info.nFileIndexLow;
+        if (!queried ||
+            !expected_target_snapshot->identity.valid ||
+            target_snapshot_info.dwVolumeSerialNumber != static_cast<DWORD>(expected_target_snapshot->identity.device) ||
+            current_inode != expected_target_snapshot->identity.inode) {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent identity changed before publication"sv;
+          return false;
+        }
+      }
+    }
     auto staging_identity_matches = [&](const std::filesystem::path &path) {
       if (!expected_staging_identity) {
         return true;
@@ -1152,6 +1253,14 @@ namespace http {
         return false;
       }
       CloseHandle(write_check);
+      if (expected_target_snapshot &&
+          (!expected_target_snapshot->existed ||
+           !expected_target_snapshot->identity.valid ||
+           target_info.dwVolumeSerialNumber != static_cast<DWORD>(expected_target_snapshot->identity.device) ||
+           ((static_cast<std::uint64_t>(target_info.nFileIndexHigh) << 32) | target_info.nFileIndexLow) != expected_target_snapshot->identity.inode)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent identity changed before open"sv;
+        return false;
+      }
 
       auto matches_target_identity = [&](const std::filesystem::path &path) {
         BY_HANDLE_FILE_INFORMATION info {};
@@ -1185,9 +1294,10 @@ namespace http {
         deleted,
         delete_failed,
         unverified,
+        identity_mismatch,
         open_failed,
       };
-      auto cleanup_backup_handle = [&]() -> backup_cleanup_e {
+      auto cleanup_backup_handle = [&](BY_HANDLE_FILE_INFORMATION *observed_info = nullptr) -> backup_cleanup_e {
         HANDLE handle = CreateFileW(
           backup_path.c_str(),
           DELETE | FILE_READ_ATTRIBUTES,
@@ -1201,13 +1311,25 @@ namespace http {
           return backup_cleanup_e::open_failed;
         }
         BY_HANDLE_FILE_INFORMATION info {};
-        const bool unchanged = GetFileInformationByHandle(handle, &info) &&
-                               info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
-                               info.nFileIndexHigh == target_info.nFileIndexHigh &&
-                               info.nFileIndexLow == target_info.nFileIndexLow &&
-                               info.nFileSizeHigh == target_info.nFileSizeHigh &&
-                               info.nFileSizeLow == target_info.nFileSizeLow &&
-                               CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
+        if (!GetFileInformationByHandle(handle, &info)) {
+          CloseHandle(handle);
+          return backup_cleanup_e::unverified;
+        }
+        if (observed_info) {
+          *observed_info = info;
+        }
+        const bool same_identity =
+          info.dwVolumeSerialNumber == target_info.dwVolumeSerialNumber &&
+          info.nFileIndexHigh == target_info.nFileIndexHigh &&
+          info.nFileIndexLow == target_info.nFileIndexLow;
+        if (!same_identity) {
+          CloseHandle(handle);
+          return backup_cleanup_e::identity_mismatch;
+        }
+        const bool unchanged =
+          info.nFileSizeHigh == target_info.nFileSizeHigh &&
+          info.nFileSizeLow == target_info.nFileSizeLow &&
+          CompareFileTime(&info.ftLastWriteTime, &target_info.ftLastWriteTime) == 0;
         if (!unchanged) {
           CloseHandle(handle);
           return backup_cleanup_e::unverified;
@@ -1224,7 +1346,8 @@ namespace http {
         return backup_cleanup_e::deleted;
       };
       if (ReplaceFileW(target_path.c_str(), temp_path.c_str(), backup_path.c_str(), REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)) {
-        const auto cleanup_result = cleanup_backup_handle();
+        BY_HANDLE_FILE_INFORMATION backup_info {};
+        const auto cleanup_result = cleanup_backup_handle(&backup_info);
         if (cleanup_result == backup_cleanup_e::deleted) {
           return true;
         }
@@ -1236,8 +1359,34 @@ namespace http {
           BOOST_LOG(warning) << "Retaining replacement backup ["sv << backup_path.string() << "] after ReplaceFileW; deletion failed"sv;
           return true;
         }
+        if (cleanup_result == backup_cleanup_e::identity_mismatch) {
+          const bool live_is_staged =
+            expected_staging_identity && expected_staging_identity->valid && staging_identity_matches(target_path);
+          if (live_is_staged &&
+              MoveFileExW(backup_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            BY_HANDLE_FILE_INFORMATION restored_info {};
+            const bool restored = query_file_info(target_path, restored_info) &&
+                                  restored_info.dwVolumeSerialNumber == backup_info.dwVolumeSerialNumber &&
+                                  restored_info.nFileIndexHigh == backup_info.nFileIndexHigh &&
+                                  restored_info.nFileIndexLow == backup_info.nFileIndexLow;
+            if (restored) {
+              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
+                               << "] was not the expected target; restored displaced live entry"sv;
+            } else {
+              BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup identity mismatch; restore moved backup but live identity verification failed"sv;
+            }
+          } else if (live_is_staged) {
+            const DWORD restore_error = GetLastError();
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup identity mismatch; couldn't restore displaced live entry ["
+                             << backup_path.string() << "]: "sv << restore_error << "; backup retained"sv;
+          } else {
+            BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
+                             << "] was not the expected target; retaining backup because live target identity could not be verified for safe restore"sv;
+          }
+          return false;
+        }
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: replacement backup ["sv << backup_path.string()
-                         << "] was not the displaced target; retaining backup"sv;
+                         << "] changed or could not be verified; retaining backup"sv;
         return false;
       }
 
@@ -1424,6 +1573,32 @@ namespace http {
       return false;
     }
 
+    if (expected_target_snapshot) {
+      if (expected_target_snapshot->is_symlink != target_is_symlink ||
+          expected_target_snapshot->resolved_path != publish_path) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover symlink target changed before publication"sv;
+        return false;
+      }
+      struct stat current_target_stat {};
+      const bool target_present = ::lstat(publish_path.c_str(), &current_target_stat) == 0;
+      if (!target_present && errno != ENOENT) {
+        const int err = errno;
+        BOOST_LOG(error) << "Couldn't inspect cover referent ["sv << publish_path << "]: "sv << std::strerror(err);
+        return false;
+      }
+      if (target_present != expected_target_snapshot->existed) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent presence changed before publication"sv;
+        return false;
+      }
+      if (target_present &&
+          (!expected_target_snapshot->identity.valid ||
+           static_cast<std::uint64_t>(current_target_stat.st_dev) != expected_target_snapshot->identity.device ||
+           static_cast<std::uint64_t>(current_target_stat.st_ino) != expected_target_snapshot->identity.inode)) {
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent identity changed before publication"sv;
+        return false;
+      }
+    }
+
     std::string work_temp_file = temp_file;
     struct stat original_temp_stat {};
     bool have_original_temp_stat = false;
@@ -1507,6 +1682,15 @@ namespace http {
         const int err = errno;
         ::close(target_fd);
         BOOST_LOG(error) << "Couldn't stat ["sv << file << "]: "sv << std::strerror(err);
+        return false;
+      }
+      if (expected_target_snapshot &&
+          (!expected_target_snapshot->existed ||
+           !expected_target_snapshot->identity.valid ||
+           static_cast<std::uint64_t>(target_stat.st_dev) != expected_target_snapshot->identity.device ||
+           static_cast<std::uint64_t>(target_stat.st_ino) != expected_target_snapshot->identity.inode)) {
+        ::close(target_fd);
+        BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent identity changed before open"sv;
         return false;
       }
 
@@ -1842,7 +2026,17 @@ namespace http {
       return false;
     }
 
+    cover_target_snapshot_t target_snapshot {};
+    if (!capture_cover_target_snapshot(file, target_snapshot)) {
+      BOOST_LOG(error) << "Couldn't inspect cover target ["sv << file << ']';
+      curl_easy_cleanup(curl);
+      return false;
+    }
+#ifdef _WIN32
+    const std::string temp_file = make_temp_file_path(target_snapshot.resolved_path);
+#else
     const std::string temp_file = make_temp_file_path(file);
+#endif
     std::FILE *fp = open_staging_file(temp_file);
     if (!fp) {
       BOOST_LOG(error) << "Couldn't open ["sv << temp_file << ']';
@@ -1893,7 +2087,7 @@ namespace http {
       return false;
     }
     bool retained_temp_path = false;
-    if (!replace_file(temp_file, file, &retained_temp_path, &staging_identity)) {
+    if (!replace_file(temp_file, file, &retained_temp_path, &staging_identity, &target_snapshot)) {
       if (!retained_temp_path) {
         cleanup_staging_file(temp_file, staging_identity);
       }

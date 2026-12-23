@@ -40,9 +40,17 @@ namespace http {
     bool valid {};
   };
 
+  struct cover_target_snapshot_t {
+    std::string resolved_path;
+    staging_file_identity_t identity;
+    bool existed {};
+    bool is_symlink {};
+  };
+
   staging_file_identity_t get_staging_file_identity(std::FILE *file);
+  bool capture_cover_target_snapshot(const std::string &file, cover_target_snapshot_t &snapshot);
   void cleanup_staging_file(const std::string &path, const staging_file_identity_t &identity);
-  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path = nullptr, const staging_file_identity_t *expected_staging_identity = nullptr);
+  bool replace_file(const std::string &temp_file, const std::string &file, bool *retained_temp_path = nullptr, const staging_file_identity_t *expected_staging_identity = nullptr, const cover_target_snapshot_t *expected_target_snapshot = nullptr);
   void set_replace_file_test_hook(std::function<void()> hook);
   void set_replace_file_before_exchange_test_hook(std::function<void()> hook);
   std::string url_escape(const std::string &url);

@@ -770,10 +770,12 @@ namespace platf {
     HSYNTHETICPOINTERDEVICE pen {};
     POINTER_TYPE_INFO penInfo {};
     bool penCancellationPending {};
+    bool penCancellationOnly {};
     thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
 
     HSYNTHETICPOINTERDEVICE touch {};
     POINTER_TYPE_INFO touchInfo[10] {};
+    bool touchCancellationOnly[10] {};
     UINT32 activeTouchSlots {};
     thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};
   };
@@ -801,6 +803,7 @@ namespace platf {
         for (UINT32 j = i + 1; j < ARRAYSIZE(raw->touchInfo); j++) {
           if (raw->touchInfo[j].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
             std::swap(raw->touchInfo[i], raw->touchInfo[j]);
+            std::swap(raw->touchCancellationOnly[i], raw->touchCancellationOnly[j]);
             break;
           }
         }
@@ -847,6 +850,7 @@ namespace platf {
     for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
       if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
         raw->touchInfo[i].touchInfo.pointerInfo.pointerId = pointerId;
+        raw->touchCancellationOnly[i] = false;
         raw->activeTouchSlots = i + 1;
         return &raw->touchInfo[i];
       }
@@ -948,7 +952,20 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void repeat_touch(client_input_raw_t *raw) {
-    if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+    POINTER_TYPE_INFO refreshInfo[ARRAYSIZE(raw->touchInfo)] {};
+    UINT32 refreshCount = 0;
+    for (UINT32 i = 0; i < raw->activeTouchSlots && i < ARRAYSIZE(raw->touchInfo); ++i) {
+      if (raw->touchCancellationOnly[i] ||
+          raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+        continue;
+      }
+      refreshInfo[refreshCount++] = raw->touchInfo[i];
+    }
+    if (refreshCount == 0) {
+      raw->touchRepeatTask = 0;
+      return;
+    }
+    if (!inject_synthetic_pointer_input(raw->global, raw->touch, refreshInfo, refreshCount)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual touch input: "sv << err;
     }
@@ -961,6 +978,10 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void repeat_pen(client_input_raw_t *raw) {
+    if (raw->penCancellationOnly) {
+      raw->penRepeatTask = 0;
+      return;
+    }
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual pen input: "sv << err;
@@ -990,7 +1011,8 @@ namespace platf {
       return;
     }
     for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
-      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      if (!raw->touchCancellationOnly[i] &&
+          raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
         raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
         return;
       }
@@ -1002,7 +1024,7 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void restart_pen_repeat_if_active(client_input_raw_t *raw) {
-    if (!raw->pen || raw->penRepeatTask) {
+    if (!raw->pen || raw->penRepeatTask || raw->penCancellationOnly) {
       return;
     }
     if (raw->penInfo.penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
@@ -1021,25 +1043,35 @@ namespace platf {
   void restore_failed_touch_state(
     client_input_raw_t *raw,
     const POINTER_TYPE_INFO *previousTouchInfo,
+    const bool *previousTouchCancellationOnly,
     UINT32 previousActiveTouchSlots,
     uint8_t eventType,
     std::uint32_t pointerId
   ) {
     std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(raw->touchInfo));
+    std::memcpy(raw->touchCancellationOnly, previousTouchCancellationOnly, sizeof(raw->touchCancellationOnly));
     raw->activeTouchSlots = previousActiveTouchSlots;
     if (eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
-      // The client withdrew this pointer's hover. Remove its restored slot so
-      // a later refresh of another pointer cannot re-submit the stale hover.
+      // The client withdrew this pointer's hover. Remove a restored hover slot
+      // outright, but keep an accepted contact as cancellation-only state so a
+      // later CANCEL_ALL still releases it without refreshing it.
       for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
         if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
             raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId) {
-          std::memset(&raw->touchInfo[i], 0, sizeof(raw->touchInfo[i]));
+          const bool accepted_contact =
+            (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+          if (accepted_contact) {
+            raw->touchCancellationOnly[i] = true;
+          } else {
+            std::memset(&raw->touchInfo[i], 0, sizeof(raw->touchInfo[i]));
+            raw->touchCancellationOnly[i] = false;
+          }
           break;
         }
       }
       perform_touch_compaction(raw);
-    }
-    if (!suppresses_refresh_restart(eventType)) {
+      restart_touch_repeat_if_active(raw);
+    } else if (!suppresses_refresh_restart(eventType)) {
       restart_touch_repeat_if_active(raw);
     }
   }
@@ -1077,6 +1109,7 @@ namespace platf {
 
     // Zero all touch state only after cancellation succeeds
     std::memset(raw->touchInfo, 0, sizeof(raw->touchInfo));
+    std::memset(raw->touchCancellationOnly, 0, sizeof(raw->touchCancellationOnly));
     raw->activeTouchSlots = 0;
     return true;
   }
@@ -1139,6 +1172,8 @@ namespace platf {
     // cannot be injected and cancellation later needs the accepted contacts.
     POINTER_TYPE_INFO previousTouchInfo[ARRAYSIZE(raw->touchInfo)];
     std::memcpy(previousTouchInfo, raw->touchInfo, sizeof(previousTouchInfo));
+    bool previousTouchCancellationOnly[ARRAYSIZE(raw->touchInfo)];
+    std::memcpy(previousTouchCancellationOnly, raw->touchCancellationOnly, sizeof(previousTouchCancellationOnly));
     UINT32 previousActiveTouchSlots = raw->activeTouchSlots;
 
     // Find or allocate an entry for this touch pointer ID
@@ -1146,13 +1181,14 @@ namespace platf {
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
       if (!cancel_all_active_touches(raw)) {
-        restore_failed_touch_state(raw, previousTouchInfo, previousActiveTouchSlots, touch.eventType, touch.pointerId);
+        restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId);
         return false;
       }
       if (cancelled_all) {
         *cancelled_all = true;
       }
       std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
+      std::memset(previousTouchCancellationOnly, 0, sizeof(previousTouchCancellationOnly));
       previousActiveTouchSlots = 0;
       pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
       if (!pointer) {
@@ -1161,6 +1197,7 @@ namespace platf {
     }
 
     pointer->type = PT_TOUCH;
+    const auto touch_slot_index = static_cast<UINT32>(pointer - raw->touchInfo);
 
     auto &touchInfo = pointer->touchInfo;
     touchInfo.pointerInfo.pointerType = PT_TOUCH;
@@ -1236,12 +1273,13 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       // Restore the accepted state, removing a failed HOVER_LEAVE pointer
       // instead of letting a later refresh re-submit its stale hover.
-      restore_failed_touch_state(raw, previousTouchInfo, previousActiveTouchSlots, touch.eventType, touch.pointerId);
+      restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId);
       return false;
     }
 
     // Clear pointer flags that should only remain set for one frame
     touchInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+    raw->touchCancellationOnly[touch_slot_index] = false;
 
     // If we still have an active touch, refresh the touch state periodically
     if (raw->activeTouchSlots > 1 || touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
@@ -1292,12 +1330,14 @@ namespace platf {
     const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
     if (cancel_all &&
         !raw->penCancellationPending &&
+        !raw->penCancellationOnly &&
         raw->penInfo.penInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE &&
         (raw->penInfo.penInfo.penFlags & PEN_FLAG_BARREL) == 0) {
       // Pen is already idle; no cancellation injection is needed.
       return true;
     }
     const auto previous_pen_info = raw->penInfo;
+    const bool previous_pen_cancellation_only = raw->penCancellationOnly;
 
     raw->penInfo.type = PT_PEN;
 
@@ -1371,16 +1411,29 @@ namespace platf {
         (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0 && pen.penButtons == 0;
       if (pen_button_release) {
         raw->penCancellationPending = true;
+        raw->penCancellationOnly = true;
       }
       if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE && !pen_button_release) {
-        // Drop the exited hover instead of restoring it so a later refresh
-        // cannot re-assert a hover the client already left.
-        raw->penInfo = POINTER_TYPE_INFO {};
+        const bool previous_pen_accepted =
+          (previous_pen_info.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0 ||
+          (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0;
+        if (previous_pen_accepted) {
+          // Keep accepted contact as cancellation-only state so a later
+          // CANCEL_ALL releases it, but do not refresh the withdrawn hover.
+          raw->penInfo = previous_pen_info;
+          raw->penCancellationOnly = true;
+        } else {
+          // Drop the exited hover instead of restoring it so a later refresh
+          // cannot re-assert a hover the client already left.
+          raw->penInfo = POINTER_TYPE_INFO {};
+          raw->penCancellationOnly = false;
+        }
       } else {
         // Retain the last accepted pen state so later updates/cancellation are correct.
         // A failed hover-leave that released the barrel keeps cancellation-only
         // state (barrel cleared) rather than going idle before CANCEL_ALL runs.
         raw->penInfo = previous_pen_info;
+        raw->penCancellationOnly = previous_pen_cancellation_only || pen_button_release;
         if (pen_button_release) {
           // Do not restore a previously pressed barrel button for a failed
           // release; the core recovers through CANCEL_ALL. Refresh also stays
@@ -1388,7 +1441,7 @@ namespace platf {
           raw->penInfo.penInfo.penFlags &= ~PEN_FLAG_BARREL;
         }
       }
-      if (!suppresses_refresh_restart(pen.eventType) && !pen_button_release) {
+      if (!suppresses_refresh_restart(pen.eventType) && !pen_button_release && !raw->penCancellationOnly) {
         // Refresh-suppressing failures keep refresh off for the restored state.
         // A failed UP/CANCEL/button release is recovered by the core's CANCEL_ALL
         // retry and refreshing the contact would re-assert the failed release.
@@ -1399,6 +1452,7 @@ namespace platf {
 
     // Clear pointer flags that should only remain set for one frame
     penInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+    raw->penCancellationOnly = false;
     if (cancel_all) {
       raw->penCancellationPending = false;
     }
