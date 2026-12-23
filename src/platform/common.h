@@ -901,6 +901,22 @@ namespace platf {
   bool controller_touch_supported(input_t &input, int global_index);
 
   /**
+   * @brief Whether two pen-button masks map to the same backend button state.
+   * @param a Previous pen-button mask.
+   * @param b Current pen-button mask.
+   * @return True when the backend represents both masks identically.
+   */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b);
+
+  /**
+   * @brief Whether a pen-button transition releases a previously pressed button.
+   * @param previous Previous pen-button mask.
+   * @param current Current pen-button mask.
+   * @return True when the backend sees a button release.
+   */
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current);
+
+  /**
    * @brief Maximum supported controller-touch pointer ID for an allocated gamepad.
    * @param input The global input context.
    * @param global_index The platform-global gamepad index.

@@ -575,6 +575,14 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
+    return a == b;
+  }
+
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
+    return (previous & static_cast<std::uint8_t>(~current)) != 0;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     (void) input;
     (void) global_index;

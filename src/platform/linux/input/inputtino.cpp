@@ -149,6 +149,14 @@ namespace platf {
     platf::gamepad::update(raw, nr, gamepad_state);
   }
 
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
+    return a == b;
+  }
+
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
+    return (previous & static_cast<std::uint8_t>(~current)) != 0;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     auto raw = (input_raw_t *) input.get();
     if (!raw || global_index < 0 || static_cast<std::size_t>(global_index) >= raw->gamepads.size()) {

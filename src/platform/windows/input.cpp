@@ -1784,6 +1784,14 @@ namespace platf {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
+    return (a != 0) == (b != 0);
+  }
+
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
+    return previous != 0 && current == 0;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     auto raw = (input_raw_t *) input.get();
     if (!raw || !raw->vigem || global_index < 0 || global_index >= MAX_GAMEPADS) {
