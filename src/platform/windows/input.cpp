@@ -1130,7 +1130,9 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to cancel pending virtual pen input: "sv << err;
       return false;
     }
+    const auto tool_flags = raw->penInfo.penInfo.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED);
     raw->penInfo = POINTER_TYPE_INFO {};
+    raw->penInfo.penInfo.penFlags = tool_flags;
     raw->penCancellationOnly = false;
     raw->penCancellationPending = false;
     return true;

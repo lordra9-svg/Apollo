@@ -1172,6 +1172,11 @@ namespace http {
     }
     const std::filesystem::path temp_path {temp_file};
     const std::filesystem::path target_path {publish_file};
+    auto make_sibling_temp_path = [](const std::filesystem::path &target) {
+      const auto parent = target.parent_path();
+      const std::string temp_name = ".tmp-" + uuid_util::uuid_t::generate().string();
+      return parent.empty() ? std::filesystem::path(temp_name) : (parent / temp_name);
+    };
     auto query_file_info = [](const std::filesystem::path &path, BY_HANDLE_FILE_INFORMATION &info) {
       HANDLE handle = CreateFileW(
         path.c_str(),
@@ -1289,7 +1294,7 @@ namespace http {
       // the target name and target attributes are partially preserved, but object
       // identity behavior can vary by filesystem; verify source identity before the
       // call rather than asserting a specific post-call file index.
-      const std::filesystem::path backup_path {make_temp_file_path(publish_file)};
+      const std::filesystem::path backup_path {make_sibling_temp_path(target_path)};
       enum class backup_cleanup_e {
         deleted,
         delete_failed,
@@ -1397,7 +1402,7 @@ namespace http {
       BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent disappeared before publication"sv;
       return false;
     }
-    const std::filesystem::path probe_path {make_temp_file_path(publish_file)};
+    const std::filesystem::path probe_path = make_sibling_temp_path(target_path);
     HANDLE probe = CreateFileW(
       probe_path.c_str(),
       GENERIC_READ | GENERIC_WRITE | DELETE,
