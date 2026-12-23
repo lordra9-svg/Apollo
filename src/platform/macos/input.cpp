@@ -272,7 +272,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     return macos_input->kb_flags | caps_lock_flags;
   }
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     auto key = keysym(modcode);
 
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
@@ -481,7 +484,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     return button >= 1 && button <= 3;
   }
 
-  bool button_mouse(input_t &input, const int button, const bool release, std::uint64_t /*expected_desktop*/) {
+  bool button_mouse(input_t &input, const int button, const bool release, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     CGMouseButton mac_button;
     CGEventType event;
 

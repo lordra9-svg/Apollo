@@ -52,7 +52,10 @@ namespace platf {
     return true;
   }
 
-  bool button_mouse(input_t &input, int button, bool release, std::uint64_t /*expected_desktop*/) {
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     auto raw = (input_raw_t *) input.get();
     if (!raw->mouse) {
       return false;
@@ -95,7 +98,10 @@ namespace platf {
     }
   }  // namespace
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     auto raw = (input_raw_t *) input.get();
     if (!raw->keyboard) {
       return false;

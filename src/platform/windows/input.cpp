@@ -473,8 +473,7 @@ namespace platf {
     return result;
   }
 
-  std::uint64_t input_desktop_identity() {
-    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  std::uint64_t desktop_identity_from_handle(HDESK desktop) {
     if (!desktop) {
       return 0;
     }
@@ -485,7 +484,7 @@ namespace platf {
       identity = 14695981039346656037ULL;
       const DWORD max_chars = sizeof(name) / sizeof(name[0]);
       const DWORD chars = needed / sizeof(WCHAR);
-      for (DWORD i = 0; i < chars && i < max_chars && name[i] != L'\0'; ++i) {
+      for (DWORD i = 0; i < chars && i < max_chars && name[i] != 0; ++i) {
         identity ^= static_cast<std::uint16_t>(name[i]);
         identity *= 1099511628211ULL;
       }
@@ -493,7 +492,24 @@ namespace platf {
         identity = 1;
       }
     }
+    return identity;
+  }
+
+  std::uint64_t input_desktop_identity() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) {
+      return 0;
+    }
+    const auto identity = desktop_identity_from_handle(desktop);
     CloseDesktop(desktop);
+    return identity;
+  }
+
+  std::uint64_t thread_desktop_identity() {
+    auto identity = desktop_identity_from_handle(GetThreadDesktop(GetCurrentThreadId()));
+    if (identity == 0) {
+      identity = input_desktop_identity();
+    }
     return identity;
   }
 
@@ -502,7 +518,10 @@ namespace platf {
    * @param i The `INPUT` struct to send.
    * @param expected_desktop Expected desktop identity, or zero when no check applies.
    */
-  bool send_input(INPUT &i, std::uint64_t expected_desktop) {
+  bool send_input(INPUT &i, std::uint64_t expected_desktop, std::uint64_t *used_desktop = nullptr) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
   retry:
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
@@ -517,6 +536,9 @@ namespace platf {
       }
       BOOST_LOG(error) << "Couldn't send input"sv;
       return false;
+    }
+    if (used_desktop) {
+      *used_desktop = thread_desktop_identity();
     }
     return true;
   }
@@ -592,7 +614,7 @@ namespace platf {
     };
   }
 
-  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop) {
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop, std::uint64_t *used_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -612,7 +634,7 @@ namespace platf {
       mi.mouseData = XBUTTON2;
     }
 
-    return send_input(i, expected_desktop);
+    return send_input(i, expected_desktop, used_desktop);
   }
 
   bool mouse_button_supported(int button) {
@@ -721,7 +743,7 @@ namespace platf {
     return 0;
   }
 
-  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop) {
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop, std::uint64_t *used_desktop) {
     INPUT i {};
     i.type = INPUT_KEYBOARD;
     auto &ki = i.ki;
@@ -741,7 +763,7 @@ namespace platf {
       ki.dwFlags |= KEYEVENTF_KEYUP;
     }
 
-    return send_input(i, expected_desktop);
+    return send_input(i, expected_desktop, used_desktop);
   }
 
   struct client_input_raw_t: public client_input_t {
