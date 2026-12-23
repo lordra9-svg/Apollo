@@ -159,6 +159,7 @@ namespace input {
   }
 
   static std::uint64_t mouse_release_epoch_counter {};
+  static std::uint64_t key_release_epoch_counter {};
 
   std::uint64_t mouse_epoch_for(const mouse_button_state_t &state, std::uint64_t desktop) {
     auto it = state.desktop_release_epochs.find(desktop);
@@ -232,7 +233,6 @@ namespace input {
   static std::uint8_t key_press_repeat_synthetic_modifiers {};
   static std::uint64_t key_press_repeat_generation {};
   static std::mutex key_press_mutex;
-  static std::uint64_t key_release_epoch_counter {};
   static std::unordered_map<key_press_id_t, key_press_state_t> key_press {};
   static std::mutex mouse_press_mutex;
   // Indexed by Moonlight button id (BUTTON_LEFT = 1 .. BUTTON_X2 = 5); slot 0 is unused.
