@@ -1470,14 +1470,22 @@ namespace http {
       if (!dst_file) {
         const int err = errno;
         ::close(src_fd);
-        BOOST_LOG(error) << "Couldn't open staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
+        BOOST_LOG(error) << "Couldn't create sibling staging beside symlink referent ["sv << work_temp_file
+                         << "]: "sv << std::strerror(err)
+                         << "; atomic cover publication requires write permission in the referent directory"sv;
         return false;
       }
+      const auto dst_identity = get_staging_file_identity(dst_file);
       if (::fstat(::fileno(dst_file), &work_temp_stat) != 0) {
         const int err = errno;
         ::close(src_fd);
         std::fclose(dst_file);
-        cleanup_staging_file(work_temp_file);
+        if (dst_identity.valid) {
+          cleanup_staging_file(work_temp_file, dst_identity);
+        } else {
+          BOOST_LOG(warning) << "Retaining staging file ["sv << work_temp_file
+                             << "] because its identity was unavailable for safe cleanup"sv;
+        }
         BOOST_LOG(error) << "Couldn't stat staging ["sv << work_temp_file << "]: "sv << std::strerror(err);
         return false;
       }

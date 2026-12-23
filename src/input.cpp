@@ -427,6 +427,7 @@ namespace input {
     std::array<std::uint64_t, BUTTON_X2 + 1> held_button_desktops {};
     std::map<std::pair<std::size_t, std::uint64_t>, pending_button_release_t> pending_button_releases;
     bool left_release_pending {};
+    std::uint64_t left_release_desktop {};
     bool left_release_right_click_pending {};
     std::uint64_t left_release_right_click_motion_marker {};
     bool left_release_right_click_motion_resolved {};
@@ -1602,7 +1603,8 @@ namespace input {
       }
 
       if (!platf::button_mouse(platf_input, BUTTON_RIGHT, false)) {
-        if (superseded_pending && mouse_epoch_for(state, current_desktop) == superseded_epoch && state.active_count == 0) {
+        if (superseded_pending && mouse_epoch_for(state, current_desktop) == superseded_epoch &&
+            desktop_active_count(state.desktop_active_counts, current_desktop) == 0) {
           input->pending_button_releases[pending_key] = pending_button_release_t {previous_desktop, superseded_epoch, false};
           ++state.pending_release_count;
           attempt_superseded_release = true;
@@ -1684,10 +1686,10 @@ namespace input {
         input->mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
       }
       ++input->left_release_generation;
-      const auto pending_it = input->pending_button_releases.lower_bound(button_release_key(BUTTON_LEFT, 0));
-      if (pending_it != input->pending_button_releases.end() && pending_it->first.first == BUTTON_LEFT) {
+      attempt_desktop = input->left_release_desktop;
+      const auto pending_it = input->pending_button_releases.find(button_release_key(BUTTON_LEFT, attempt_desktop));
+      if (pending_it != input->pending_button_releases.end()) {
         attempt_release = true;
-        attempt_desktop = pending_it->first.second;
       }
     }
     if (inject_right_click) {
@@ -2567,6 +2569,7 @@ namespace input {
             if (!input->mouse_left_button_timeout) {
               const auto generation = ++input->left_release_generation;
               input->left_release_pending = true;
+              input->left_release_desktop = released_desktop;
               delayed_left = true;
               attempt_release = false;
               input->mouse_left_button_timeout = task_pool.pushDelayed([input, generation]() {
@@ -2603,11 +2606,11 @@ namespace input {
       std::uint64_t delayed_desktop = 0;
       {
         std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
-        auto left_pending = input->pending_button_releases.lower_bound(button_release_key(BUTTON_LEFT, 0));
-        if (input->left_release_pending && left_pending != input->pending_button_releases.end() &&
-            left_pending->first.first == BUTTON_LEFT) {
+        const auto current_desktop = platf::input_desktop_identity();
+        auto left_pending = input->pending_button_releases.find(button_release_key(BUTTON_LEFT, current_desktop));
+        if (input->left_release_pending && left_pending != input->pending_button_releases.end()) {
           auto &state = mouse_press[BUTTON_LEFT];
-          delayed_desktop = left_pending->first.second;
+          delayed_desktop = current_desktop;
           const auto local_epoch = left_pending->second.epoch;
           if (desktop_active_count(state.desktop_active_counts, delayed_desktop) == 0 &&
               state.pending_release_count > 0 &&
@@ -2672,20 +2675,17 @@ namespace input {
 
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
-      auto local_pending = input->pending_button_releases.lower_bound(button_release_key(button, 0));
-      const bool has_local_pending = local_pending != input->pending_button_releases.end() &&
-        local_pending->first.first == button;
-      const auto saved_desktop = has_local_pending ? local_pending->first.second : 0;
+      const auto current_desktop = platf::input_desktop_identity();
+      auto local_pending = input->pending_button_releases.find(button_release_key(button, current_desktop));
+      const bool has_local_pending = local_pending != input->pending_button_releases.end();
+      const auto saved_desktop = current_desktop;
       const auto local_epoch = has_local_pending ? local_pending->second.epoch : 0;
       auto &state = mouse_press[button];
       const bool state_active = state.active_count > 0;
       const bool state_pending = state.pending_release_count > 0;
-      const auto current_desktop = has_local_pending && saved_desktop != 0 ?
-        platf::input_desktop_identity() : 0;
 
       if (has_local_pending && state_pending &&
           desktop_active_count(state.desktop_active_counts, saved_desktop) == 0 &&
-          desktop_active_count(state.desktop_active_counts, current_desktop) == 0 &&
           mouse_epoch_for(state, saved_desktop) == local_epoch) {
         const bool same_known_desktop =
           saved_desktop != 0 && current_desktop != 0 && current_desktop == saved_desktop;
@@ -2767,7 +2767,7 @@ namespace input {
           {
             std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
             auto &state = mouse_press[BUTTON_RIGHT];
-            if (state.active_count == 0) {
+            if (desktop_active_count(state.desktop_active_counts, down_desktop) == 0) {
               input->pending_button_releases[down_key] = pending_button_release_t {down_desktop, down_epoch, false};
               ++state.pending_release_count;
               schedule_retry = true;
