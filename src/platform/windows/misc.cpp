@@ -249,6 +249,7 @@ namespace platf {
   }
 
   HDESK syncThreadDesktop() {
+    thread_local HDESK bound_desktop = nullptr;
     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
     if (!hDesk) {
       auto err = GetLastError();
@@ -259,10 +260,16 @@ namespace platf {
 
     if (!SetThreadDesktop(hDesk)) {
       auto err = GetLastError();
+      CloseDesktop(hDesk);
       BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+      return bound_desktop;
     }
 
-    CloseDesktop(hDesk);
+    const auto previous = bound_desktop;
+    bound_desktop = hDesk;
+    if (previous && previous != hDesk) {
+      CloseDesktop(previous);
+    }
 
     return hDesk;
   }
