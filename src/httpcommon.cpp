@@ -854,6 +854,12 @@ namespace http {
         BOOST_LOG(error) << "Couldn't create staging directory ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
         return nullptr;
       }
+      if (::chmod(staging_dir.c_str(), 0700) != 0) {
+        const int err = errno;
+        ::rmdir(staging_dir.c_str());
+        BOOST_LOG(error) << "Couldn't set permissions for staging directory ["sv << staging_dir.string() << "]: "sv << std::strerror(err);
+        return nullptr;
+      }
       const int dir_fd = ::open(staging_dir.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
       if (dir_fd < 0) {
         const int err = errno;
