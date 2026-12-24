@@ -4172,6 +4172,7 @@ namespace input {
     // Convert the client normalized coordinates to touchport coordinates
     auto coords = client_to_touchport(input, from_clamped_netfloat(packet->x, 0.0f, 1.0f), from_clamped_netfloat(packet->y, 0.0f, 1.0f));
     if (!coords) {
+      sync_failed_touch_delivery(input, util::endian::little(packet->pointerId), packet->eventType);
       return;
     }
 
@@ -4232,9 +4233,35 @@ namespace input {
       return;
     }
 
+    auto sync_failed_pen_delivery = [&](std::uint8_t event_type, std::uint8_t requested_buttons, std::uint8_t effective_buttons, bool attempted_release) {
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        if (!has_queued_pen_packet_locked(*input)) {
+          input->projected_pen_contact = false;
+          input->projected_pen_buttons = effective_buttons;
+        }
+      }
+      const bool pen_button_release =
+        platf::pen_button_released(effective_buttons, requested_buttons);
+      const bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
+        event_type == LI_TOUCH_EVENT_CANCEL ||
+        event_type == LI_TOUCH_EVENT_CANCEL_ALL ||
+        pen_button_release ||
+        attempted_release;
+      if (terminal_event) {
+        {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          input->pen_cancel_pending = true;
+          discard_queued_contact_input_locked(*input, false, true);
+        }
+        schedule_contact_cancel_retry(input);
+      }
+    };
+
     // Convert the client normalized coordinates to touchport coordinates
     auto coords = client_to_touchport(input, from_clamped_netfloat(packet->x, 0.0f, 1.0f), from_clamped_netfloat(packet->y, 0.0f, 1.0f));
     if (!coords) {
+      sync_failed_pen_delivery(packet->eventType, packet->penButtons, input->accepted_pen_buttons, false);
       return;
     }
 
@@ -4290,33 +4317,12 @@ namespace input {
         input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
       }
     } else {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (!has_queued_pen_packet_locked(*input)) {
-        input->projected_pen_contact = false;
-        input->projected_pen_buttons = effective_accepted_pen_buttons;
-      }
-    }
-    // Any event (including motion/hover) that drops a previously accepted
-    // button is a release that must be recovered if the platform delivery fails.
-    const bool pen_button_release =
-      platf::pen_button_released(effective_accepted_pen_buttons, pen.penButtons);
-    const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
-      pen.eventType == LI_TOUCH_EVENT_CANCEL ||
-      pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
-      pen_button_release ||
-      attempted_contact_release;
-    if (!delivered && terminal_event) {
-      // A failed UP, per-pointer CANCEL, or pen-button release is terminal just
-      // like CANCEL_ALL: the host may still hold the old pen contact or pressed
-      // button, so recover through CANCEL_ALL before admitting new pen input.
-      // Ordinary nonterminal failures are left to the platform backend's refresh
-      // path.
-      {
-        std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        input->pen_cancel_pending = true;
-        discard_queued_contact_input_locked(*input, false, true);
-      }
-      schedule_contact_cancel_retry(input);
+      sync_failed_pen_delivery(
+        pen.eventType,
+        pen.penButtons,
+        effective_accepted_pen_buttons,
+        attempted_contact_release
+      );
     }
   }
 
