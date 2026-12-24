@@ -1042,6 +1042,7 @@ namespace input {
       if (packet->eventType == LI_TOUCH_EVENT_DOWN ||
           packet->eventType == LI_TOUCH_EVENT_UP ||
           packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+          packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE ||
           packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
         return true;
       }
@@ -1986,6 +1987,10 @@ namespace input {
 
       if (gamepad.id >= 0 && platf_input.get()) {
         cancel_gamepad_touch(gamepad.id, index);
+        {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          clear_projected_controller_touch_contacts_locked(*input, index);
+        }
         platf::gamepad_update(platf_input, gamepad.id, platf::gamepad_state_t {});
       }
       gamepad.gamepad_state = {};
