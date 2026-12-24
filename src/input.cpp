@@ -543,6 +543,8 @@ namespace input {
     return platf::controller_touch_uses_pressure(platf_input, global_index);
   }
 
+  int pending_shortcut_flags_locked(const input_t &input);
+
   bool is_pointer_motion(std::uint32_t magic);
   short map_keycode(short keycode);
   bool has_queued_key_release_locked(const input_t &input, key_press_id_t backend_kpid);
@@ -3036,6 +3038,11 @@ namespace input {
   void record_projected_hold_transition(input_t &input, const queued_input_t &entry) {
     switch (entry.hold_transition) {
       case hold_transition_e::KEY_DOWN:
+        if (is_shortcut_key(static_cast<short>(vk_from_kpid(entry.hold_key_kpid))) &&
+            pending_shortcut_flags_locked(input) == input_t::SHORTCUT) {
+          // Dispatch consumes client shortcut keys before creating a host hold.
+          break;
+        }
         input.projected_held_keys.insert(entry.hold_key_kpid);
         input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
         break;
@@ -3101,6 +3108,8 @@ namespace input {
                  packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
         input.projected_pen_contact = false;
         input.projected_pen_buttons = packet->penButtons;
+      } else if (packet->eventType == LI_TOUCH_EVENT_BUTTON_ONLY) {
+        input.projected_pen_buttons = packet->penButtons;
       } else {
         input.projected_pen_contact = platf::pen_event_retains_contact(packet->eventType);
         input.projected_pen_buttons = packet->penButtons;
@@ -3163,6 +3172,17 @@ namespace input {
         input.accepted_pen_buttons != 0 ||
         input.projected_pen_contact ||
         input.projected_pen_buttons != 0;
+    }
+    if (packet->eventType == LI_TOUCH_EVENT_UP || packet->eventType == LI_TOUCH_EVENT_CANCEL) {
+      if (packet->penButtons != 0 ||
+          input.accepted_pen_contact ||
+          input.accepted_pen_buttons != 0 ||
+          input.projected_pen_contact ||
+          input.projected_pen_buttons != 0) {
+        return true;
+      }
+      // A queued/in-flight pen transition may still leave contact or buttons active.
+      return has_queued_pen_packet_locked(input);
     }
     return true;
   }
@@ -4244,7 +4264,9 @@ namespace input {
     }
     if (delivered) {
       input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
-      input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
+      if (pen.eventType != LI_TOUCH_EVENT_BUTTON_ONLY) {
+        input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
+      }
     } else {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!has_queued_pen_packet_locked(*input)) {
