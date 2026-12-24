@@ -521,8 +521,22 @@ namespace platf {
     }
   retry:
     std::uint64_t attempt_desktop = 0;
-    if (used_desktop) {
+    if (expected_desktop != 0) {
+      syncThreadDesktop();
+      if (input_desktop_identity() != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: active desktop changed before injection"sv;
+        return false;
+      }
       attempt_desktop = thread_desktop_identity();
+      if (attempt_desktop != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: thread desktop does not match expected desktop"sv;
+        return false;
+      }
+    }
+    if (used_desktop) {
+      if (attempt_desktop == 0) {
+        attempt_desktop = thread_desktop_identity();
+      }
       if (attempt_desktop == 0) {
         BOOST_LOG(error) << "Couldn't identify input desktop for injection"sv;
         return false;
