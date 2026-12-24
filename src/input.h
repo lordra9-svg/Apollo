@@ -78,6 +78,10 @@ namespace input {
     bool idle_cancel_noop {};
     bool unknown_touch_release_noop {};
     bool full_projection_touch_release_reconciles {};
+    bool pen_hover_projection_matches_backend {};
+    bool pen_hover_cancel_matches_backend {};
+    bool pen_contact_cancel_recovery_preserved {};
+    bool pen_button_cancel_recovery_preserved {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

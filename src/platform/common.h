@@ -919,6 +919,13 @@ namespace platf {
   bool pen_button_released(std::uint8_t previous, std::uint8_t current);
 
   /**
+   * @brief Whether a pen event leaves backend refreshable/contact state active.
+   * @param event_type LI_TOUCH_EVENT value from the client.
+   * @return True when the backend retains contact/hover state after the event.
+   */
+  bool pen_event_retains_contact(std::uint8_t event_type);
+
+  /**
    * @brief Maximum supported controller-touch pointer ID for an allocated gamepad.
    * @param input The global input context.
    * @param global_index The platform-global gamepad index.

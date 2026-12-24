@@ -168,6 +168,10 @@ namespace platf {
     return ((previous & supported) & static_cast<std::uint8_t>(~current)) != 0;
   }
 
+  bool pen_event_retains_contact(std::uint8_t event_type) {
+    return event_type == LI_TOUCH_EVENT_DOWN || event_type == LI_TOUCH_EVENT_MOVE;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     auto raw = (input_raw_t *) input.get();
     if (!raw || global_index < 0 || static_cast<std::size_t>(global_index) >= raw->gamepads.size()) {

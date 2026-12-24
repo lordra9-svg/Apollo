@@ -594,6 +594,11 @@ const KeyCodeMap kKeyCodesMap[] = {
     return (previous & static_cast<std::uint8_t>(~current)) != 0;
   }
 
+  bool pen_event_retains_contact(std::uint8_t event_type) {
+    (void) event_type;
+    return false;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     (void) input;
     (void) global_index;

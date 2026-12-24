@@ -3080,7 +3080,7 @@ namespace input {
         input.projected_pen_contact = false;
         input.projected_pen_buttons = packet->penButtons;
       } else {
-        input.projected_pen_contact = true;
+        input.projected_pen_contact = platf::pen_event_retains_contact(packet->eventType);
         input.projected_pen_buttons = packet->penButtons;
       }
       return;
@@ -4220,11 +4220,7 @@ namespace input {
     }
     if (delivered) {
       input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
-      input->accepted_pen_contact =
-        pen.eventType != LI_TOUCH_EVENT_UP &&
-        pen.eventType != LI_TOUCH_EVENT_CANCEL &&
-        pen.eventType != LI_TOUCH_EVENT_CANCEL_ALL &&
-        pen.eventType != LI_TOUCH_EVENT_HOVER_LEAVE;
+      input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
     } else {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (!has_queued_pen_packet_locked(*input)) {
@@ -5331,6 +5327,43 @@ namespace input {
     result.idle_cancel_noop =
       !touch_packet_changes_hold_locked(*input, idle_touch_cancel) &&
       !pen_packet_changes_hold_locked(*input, idle_pen_cancel);
+
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->accepted_pen_contact = false;
+      input->accepted_pen_buttons = 0;
+      input->projected_pen_contact = false;
+      input->projected_pen_buttons = 0;
+      const bool backend_hover_retained = platf::pen_event_retains_contact(LI_TOUCH_EVENT_HOVER);
+      auto pen_hover = pen_packet(LI_TOUCH_EVENT_HOVER, 0);
+      record_projected_contact_transition(*input, pen_hover);
+      result.pen_hover_projection_matches_backend =
+        input->projected_pen_contact == backend_hover_retained;
+      input->accepted_pen_contact = backend_hover_retained;
+      result.pen_hover_cancel_matches_backend =
+        pen_packet_changes_hold_locked(*input, idle_pen_cancel) == backend_hover_retained;
+
+      auto pen_down = pen_packet(LI_TOUCH_EVENT_DOWN, 0);
+      record_projected_contact_transition(*input, pen_down);
+      input->accepted_pen_contact = platf::pen_event_retains_contact(LI_TOUCH_EVENT_DOWN);
+      result.pen_contact_cancel_recovery_preserved =
+        input->projected_pen_contact &&
+        input->accepted_pen_contact &&
+        pen_packet_changes_hold_locked(*input, idle_pen_cancel);
+
+      input->projected_pen_contact = false;
+      input->accepted_pen_contact = false;
+      auto pen_hover_buttons = pen_packet(LI_TOUCH_EVENT_HOVER, LI_PEN_BUTTON_PRIMARY);
+      record_projected_contact_transition(*input, pen_hover_buttons);
+      input->accepted_pen_buttons = LI_PEN_BUTTON_PRIMARY;
+      result.pen_button_cancel_recovery_preserved =
+        pen_packet_changes_hold_locked(*input, idle_pen_cancel);
+
+      input->accepted_pen_contact = false;
+      input->accepted_pen_buttons = 0;
+      input->projected_pen_contact = false;
+      input->projected_pen_buttons = 0;
+    }
 
     auto controller_touch_invalid = make_packet(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
     auto *controller_touch_packet = reinterpret_cast<SS_CONTROLLER_TOUCH_PACKET *>(controller_touch_invalid.data());

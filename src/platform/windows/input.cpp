@@ -1915,6 +1915,13 @@ namespace platf {
     return previous != 0 && current == 0;
   }
 
+  bool pen_event_retains_contact(std::uint8_t event_type) {
+    return event_type != LI_TOUCH_EVENT_UP &&
+           event_type != LI_TOUCH_EVENT_CANCEL &&
+           event_type != LI_TOUCH_EVENT_CANCEL_ALL &&
+           event_type != LI_TOUCH_EVENT_HOVER_LEAVE;
+  }
+
   bool controller_touch_supported(input_t &input, int global_index) {
     auto raw = (input_raw_t *) input.get();
     if (!raw || !raw->vigem || global_index < 0 || global_index >= MAX_GAMEPADS) {
