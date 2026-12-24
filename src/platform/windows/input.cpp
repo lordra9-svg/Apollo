@@ -33,7 +33,7 @@ WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE dev
 namespace platf {
   using namespace std::literals;
 
-  thread_local HDESK _lastKnownInputDesktop = nullptr;
+  thread_local std::uint64_t _lastKnownInputDesktopIdentity = 0;
 
   constexpr touch_port_t target_touch_port {
     0,
@@ -544,13 +544,14 @@ namespace platf {
     }
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
-      auto hDesk = syncThreadDesktop();
-      if (expected_desktop != 0 && input_desktop_identity() != expected_desktop) {
+      syncThreadDesktop();
+      const auto current_desktop = input_desktop_identity();
+      if (expected_desktop != 0 && current_desktop != expected_desktop) {
         BOOST_LOG(warning) << "Couldn't send input: active desktop changed"sv;
         return false;
       }
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
+      if (_lastKnownInputDesktopIdentity != current_desktop) {
+        _lastKnownInputDesktopIdentity = current_desktop;
         goto retry;
       }
       BOOST_LOG(error) << "Couldn't send input"sv;
@@ -574,9 +575,10 @@ namespace platf {
   bool inject_synthetic_pointer_input(input_raw_t *input, HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count) {
   retry:
     if (!input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
+      syncThreadDesktop();
+      const auto current_desktop = input_desktop_identity();
+      if (_lastKnownInputDesktopIdentity != current_desktop) {
+        _lastKnownInputDesktopIdentity = current_desktop;
         goto retry;
       }
       return false;
