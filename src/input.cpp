@@ -1659,6 +1659,12 @@ namespace input {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
       auto &state = mouse_press[BUTTON_RIGHT];
       const auto current_desktop = platf::input_desktop_identity();
+#ifdef _WIN32
+      if (current_desktop == 0) {
+        // Unknown desktop cannot safely determine shared temporary-click ownership.
+        return;
+      }
+#endif
       if (desktop_active_count(state.desktop_active_counts, current_desktop) > 0 ||
           input->held_buttons[BUTTON_RIGHT]) {
         // Another session already holds right down on this desktop; skip the
@@ -2841,6 +2847,12 @@ namespace input {
         left_delay_pending = input->mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY;
       }
       if (left_delay_pending) {
+#ifdef _WIN32
+        if (expected_desktop == 0) {
+          // Unknown desktop cannot safely determine shared temporary-click ownership.
+          return;
+        }
+#endif
         std::uint64_t down_desktop = 0;
         const bool down_ok = platf_input.get() && platf::button_mouse(platf_input, BUTTON_RIGHT, false, expected_desktop, &down_desktop);
         if (!down_ok) {
