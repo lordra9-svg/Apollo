@@ -1148,11 +1148,16 @@ namespace input {
   }
 
   void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, std::uint8_t event_type) {
-    const bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
+    bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
       event_type == LI_TOUCH_EVENT_CANCEL ||
       event_type == LI_TOUCH_EVENT_CANCEL_ALL;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE &&
+          input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end()) {
+        // The failed hover-leave kept an accepted contact as cancellation-only state.
+        terminal_event = true;
+      }
       if (terminal_event) {
         input->touch_cancel_pending = true;
         discard_queued_contact_input_locked(*input, true, false);
