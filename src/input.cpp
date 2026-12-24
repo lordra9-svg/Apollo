@@ -3621,12 +3621,7 @@ namespace input {
     bool desktop_allows_repeat = true;
 #ifdef _WIN32
     const auto current_desktop = platf::input_desktop_identity();
-    if (repeat_desktop == 0) {
-      // Unknown owning desktop can recover once desktop lookup succeeds again.
-      desktop_allows_repeat = current_desktop != 0;
-    } else {
-      desktop_allows_repeat = current_desktop == repeat_desktop;
-    }
+    desktop_allows_repeat = repeat_desktop != 0 && current_desktop == repeat_desktop;
 #else
     (void) repeat_desktop;
 #endif

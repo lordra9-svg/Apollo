@@ -1526,6 +1526,91 @@ TEST(CoverFileReplaceTest, WindowsStagingUsesRestrictiveDacl) {
 #endif
 }
 
+TEST(CoverFileReplaceTest, WindowsRejectsOwnerMismatchBeforeReplace) {
+#if defined(_WIN32)
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sunshine_cover_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string target = (dir / "cover.png").string();
+  const std::string temp = http::make_temp_file_path(target);
+  {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out << "old";
+  }
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << "new";
+  }
+  const std::wstring target_wide = std::filesystem::path(target).wstring();
+  std::wstring mutable_target = target_wide;
+  PSID original_owner = nullptr;
+  PSECURITY_DESCRIPTOR original_sd = nullptr;
+  auto cleanup = [&]() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  };
+  if (GetNamedSecurityInfoW(
+        target_wide.c_str(),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+        &original_owner,
+        nullptr,
+        nullptr,
+        nullptr,
+        &original_sd
+      ) != ERROR_SUCCESS ||
+      !original_owner) {
+    if (original_sd) {
+      LocalFree(original_sd);
+    }
+    cleanup();
+    GTEST_SKIP() << "Could not query existing owner";
+  }
+
+  PSID foreign_owner = nullptr;
+  if (!ConvertStringSidToSidW(L"S-1-5-32-544", &foreign_owner)) {
+    LocalFree(original_sd);
+    cleanup();
+    GTEST_SKIP() << "Could not create foreign owner SID";
+  }
+  const bool same_owner = EqualSid(original_owner, foreign_owner) != FALSE;
+  const DWORD owner_result = same_owner ? ERROR_SUCCESS :
+    SetNamedSecurityInfoW(
+      mutable_target.data(),
+      SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION,
+      foreign_owner,
+      nullptr,
+      nullptr,
+      nullptr
+    );
+  LocalFree(foreign_owner);
+  if (same_owner || owner_result != ERROR_SUCCESS) {
+    LocalFree(original_sd);
+    cleanup();
+    GTEST_SKIP() << "Could not set foreign owner";
+  }
+
+  EXPECT_FALSE(http::replace_file(temp, target));
+  EXPECT_EQ(read_contents(target), "old");
+  EXPECT_EQ(read_contents(temp), "new");
+
+  SetNamedSecurityInfoW(
+    mutable_target.data(),
+    SE_FILE_OBJECT,
+    OWNER_SECURITY_INFORMATION,
+    original_owner,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  LocalFree(original_sd);
+  cleanup();
+#else
+  GTEST_SKIP() << "Windows-only owner mismatch check";
+#endif
+}
+
 TEST(CoverFileReplaceTest, WindowsSymlinkStagingUsesReferentDirectory) {
 #if defined(_WIN32)
   const auto dir = std::filesystem::temp_directory_path() /

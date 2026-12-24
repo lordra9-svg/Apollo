@@ -1238,7 +1238,7 @@ namespace http {
     if (GetFileAttributesW(target_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
       const HANDLE write_check = CreateFileW(
         target_path.c_str(),
-        GENERIC_WRITE,
+        GENERIC_WRITE | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
@@ -1257,12 +1257,32 @@ namespace http {
         BOOST_LOG(error) << "Couldn't identify ["sv << file << "]: "sv << info_error;
         return false;
       }
+      PSID target_owner = nullptr;
+      PSECURITY_DESCRIPTOR target_owner_sd = nullptr;
+      const DWORD target_owner_result = GetSecurityInfo(
+        write_check,
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+        &target_owner,
+        nullptr,
+        nullptr,
+        nullptr,
+        &target_owner_sd
+      );
       CloseHandle(write_check);
+      if (target_owner_result != ERROR_SUCCESS || !target_owner) {
+        if (target_owner_sd) {
+          LocalFree(target_owner_sd);
+        }
+        BOOST_LOG(error) << "Couldn't query owner of ["sv << file << "]: "sv << target_owner_result;
+        return false;
+      }
       if (expected_target_snapshot &&
           (!expected_target_snapshot->existed ||
            !expected_target_snapshot->identity.valid ||
            target_info.dwVolumeSerialNumber != static_cast<DWORD>(expected_target_snapshot->identity.device) ||
            ((static_cast<std::uint64_t>(target_info.nFileIndexHigh) << 32) | target_info.nFileIndexLow) != expected_target_snapshot->identity.inode)) {
+        LocalFree(target_owner_sd);
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: cover referent identity changed before open"sv;
         return false;
       }
@@ -1279,8 +1299,63 @@ namespace http {
       };
 
       if (!staging_identity_matches(temp_path)) {
+        LocalFree(target_owner_sd);
         BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: staging file changed before publication"sv;
         return false;
+      }
+      {
+        const HANDLE staging_owner_handle = CreateFileW(
+          temp_path.c_str(),
+          READ_CONTROL | FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          nullptr,
+          OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL,
+          nullptr
+        );
+        if (staging_owner_handle == INVALID_HANDLE_VALUE) {
+          const DWORD owner_error = GetLastError();
+          LocalFree(target_owner_sd);
+          BOOST_LOG(error) << "Couldn't open staging ["sv << temp_path.string() << "] to verify owner: "sv << owner_error;
+          return false;
+        }
+        BY_HANDLE_FILE_INFORMATION staging_owner_info {};
+        const bool staging_identity_ok =
+          GetFileInformationByHandle(staging_owner_handle, &staging_owner_info) &&
+          (!expected_staging_identity ||
+           (expected_staging_identity->valid &&
+            staging_owner_info.dwVolumeSerialNumber == static_cast<DWORD>(expected_staging_identity->device) &&
+            ((static_cast<std::uint64_t>(staging_owner_info.nFileIndexHigh) << 32) | staging_owner_info.nFileIndexLow) == expected_staging_identity->inode));
+        PSID staging_owner = nullptr;
+        PSECURITY_DESCRIPTOR staging_owner_sd = nullptr;
+        const DWORD staging_owner_result = staging_identity_ok ?
+          GetSecurityInfo(
+            staging_owner_handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &staging_owner,
+            nullptr,
+            nullptr,
+            nullptr,
+            &staging_owner_sd
+          ) :
+          ERROR_INVALID_DATA;
+        CloseHandle(staging_owner_handle);
+        if (!staging_identity_ok || staging_owner_result != ERROR_SUCCESS || !staging_owner) {
+          if (staging_owner_sd) {
+            LocalFree(staging_owner_sd);
+          }
+          LocalFree(target_owner_sd);
+          BOOST_LOG(error) << "Couldn't verify staging owner for ["sv << file << "]: "sv << staging_owner_result;
+          return false;
+        }
+        const bool same_owner = EqualSid(target_owner, staging_owner) != FALSE;
+        LocalFree(staging_owner_sd);
+        LocalFree(target_owner_sd);
+        if (!same_owner) {
+          BOOST_LOG(error) << "Couldn't replace ["sv << file << "]: existing cover owner differs from staging owner"sv;
+          return false;
+        }
       }
       // ReplaceFileW operates by pathname, so verify the expected staging object
       // immediately before the call. It documents that the replacement file assumes

@@ -506,11 +506,7 @@ namespace platf {
   }
 
   std::uint64_t thread_desktop_identity() {
-    auto identity = desktop_identity_from_handle(GetThreadDesktop(GetCurrentThreadId()));
-    if (identity == 0) {
-      identity = input_desktop_identity();
-    }
-    return identity;
+    return desktop_identity_from_handle(GetThreadDesktop(GetCurrentThreadId()));
   }
 
   /**
@@ -523,6 +519,14 @@ namespace platf {
       *used_desktop = 0;
     }
   retry:
+    std::uint64_t attempt_desktop = 0;
+    if (used_desktop) {
+      attempt_desktop = thread_desktop_identity();
+      if (attempt_desktop == 0) {
+        BOOST_LOG(error) << "Couldn't identify input desktop for injection"sv;
+        return false;
+      }
+    }
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
       auto hDesk = syncThreadDesktop();
@@ -538,7 +542,7 @@ namespace platf {
       return false;
     }
     if (used_desktop) {
-      *used_desktop = thread_desktop_identity();
+      *used_desktop = attempt_desktop;
     }
     return true;
   }
