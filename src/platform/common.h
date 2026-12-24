@@ -885,7 +885,7 @@ namespace platf {
    * cancellation completed before the requested event was attempted.
    * @return False when a cancellation could not be injected and should be retried.
    */
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation = nullptr);
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation = nullptr, bool *attempted_contact_release = nullptr);
 
   /**
    * @brief Send a gamepad touch event to the OS.

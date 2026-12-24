@@ -8,6 +8,7 @@
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
 #include <cmath>
 #include <thread>
 
@@ -1077,15 +1078,17 @@ namespace platf {
     const bool *previousTouchCancellationOnly,
     UINT32 previousActiveTouchSlots,
     uint8_t eventType,
-    std::uint32_t pointerId
+    std::uint32_t pointerId,
+    bool attempted_contact_release
   ) {
     std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(raw->touchInfo));
     std::memcpy(raw->touchCancellationOnly, previousTouchCancellationOnly, sizeof(raw->touchCancellationOnly));
     raw->activeTouchSlots = previousActiveTouchSlots;
-    if (eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
-      // The client withdrew this pointer's hover. Remove a restored hover slot
-      // outright, but keep an accepted contact as cancellation-only state so a
-      // later CANCEL_ALL still releases it without refreshing it.
+    if (eventType == LI_TOUCH_EVENT_HOVER_LEAVE || attempted_contact_release) {
+      // The client withdrew this pointer's hover or attempted a contact release.
+      // Remove a restored hover slot outright, but keep an accepted contact as
+      // cancellation-only state so a later CANCEL_ALL still releases it without
+      // refreshing it.
       for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
         if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
             raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId) {
@@ -1236,7 +1239,7 @@ namespace platf {
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
       if (!cancel_all_active_touches(raw)) {
-        restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId);
+        restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId, false);
         return false;
       }
       if (cancelled_all) {
@@ -1328,7 +1331,26 @@ namespace platf {
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
       // Restore the accepted state, removing a failed HOVER_LEAVE pointer
       // instead of letting a later refresh re-submit its stale hover.
-      restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId);
+      const bool previous_contact = std::any_of(
+        previousTouchInfo,
+        previousTouchInfo + ARRAYSIZE(raw->touchInfo),
+        [pointerId = touch.pointerId](const auto &info) {
+          return info.touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+                 info.touchInfo.pointerInfo.pointerId == pointerId &&
+                 (info.touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        }
+      );
+      const bool requested_contact = (touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool attempted_contact_release = previous_contact && !requested_contact;
+      restore_failed_touch_state(
+        raw,
+        previousTouchInfo,
+        previousTouchCancellationOnly,
+        previousActiveTouchSlots,
+        touch.eventType,
+        touch.pointerId,
+        attempted_contact_release
+      );
       return false;
     }
 
@@ -1349,10 +1371,13 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation, bool *attempted_contact_release) {
     auto raw = (client_input_raw_t *) input;
     if (completed_cancellation) {
       *completed_cancellation = false;
+    }
+    if (attempted_contact_release) {
+      *attempted_contact_release = false;
     }
 
     // No virtual device is possible without these APIs, so there is nothing to cancel.
@@ -1473,9 +1498,17 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
+      const bool previous_pen_contact =
+        (previous_pen_info.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool requested_pen_contact =
+        (raw->penInfo.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool pen_contact_release = previous_pen_contact && !requested_pen_contact;
+      if (pen_contact_release && attempted_contact_release) {
+        *attempted_contact_release = true;
+      }
       const bool pen_button_release =
         (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0 && pen.penButtons == 0;
-      if (pen_button_release) {
+      if (pen_button_release || pen_contact_release) {
         raw->penCancellationPending = true;
         raw->penCancellationOnly = true;
       }
@@ -1502,7 +1535,7 @@ namespace platf {
         // A failed hover-leave that released the barrel keeps cancellation-only
         // state (barrel cleared) rather than going idle before CANCEL_ALL runs.
         raw->penInfo = previous_pen_info;
-        raw->penCancellationOnly = previous_pen_cancellation_only || pen_button_release;
+        raw->penCancellationOnly = previous_pen_cancellation_only || pen_button_release || pen_contact_release;
         if (pen_button_release) {
           // Do not restore a previously pressed barrel button for a failed
           // release; the core recovers through CANCEL_ALL. Refresh also stays

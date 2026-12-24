@@ -436,6 +436,7 @@ namespace input {
     std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
     std::unordered_set<std::uint32_t> projected_touch_contacts;
     std::unordered_set<std::uint32_t> accepted_touch_contacts;
+    std::unordered_set<std::uint32_t> accepted_touch_active_contacts;
     bool projected_pen_contact {};
     std::uint8_t projected_pen_buttons {};
     bool accepted_pen_contact {};
@@ -1124,22 +1125,30 @@ namespace input {
   void record_accepted_touch_event_locked(input_t &input, std::uint8_t event_type, std::uint32_t pointer_id, bool backend_cancelled_all) {
     if (backend_cancelled_all) {
       input.accepted_touch_contacts.clear();
+      input.accepted_touch_active_contacts.clear();
     }
     switch (event_type) {
       case LI_TOUCH_EVENT_HOVER:
+        if (input.accepted_touch_contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
+          input.accepted_touch_contacts.insert(pointer_id);
+        }
+        break;
       case LI_TOUCH_EVENT_DOWN:
       case LI_TOUCH_EVENT_MOVE:
         if (input.accepted_touch_contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
           input.accepted_touch_contacts.insert(pointer_id);
         }
+        input.accepted_touch_active_contacts.insert(pointer_id);
         break;
       case LI_TOUCH_EVENT_UP:
       case LI_TOUCH_EVENT_CANCEL:
       case LI_TOUCH_EVENT_HOVER_LEAVE:
         input.accepted_touch_contacts.erase(pointer_id);
+        input.accepted_touch_active_contacts.erase(pointer_id);
         break;
       case LI_TOUCH_EVENT_CANCEL_ALL:
         input.accepted_touch_contacts.clear();
+        input.accepted_touch_active_contacts.clear();
         break;
     }
     if (backend_cancelled_all) {
@@ -1153,14 +1162,21 @@ namespace input {
       event_type == LI_TOUCH_EVENT_CANCEL_ALL;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE &&
-          input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end()) {
-        // The failed hover-leave kept an accepted contact as cancellation-only state.
+      const bool active_contact =
+        input->accepted_touch_active_contacts.find(pointer_id) != input->accepted_touch_active_contacts.end();
+      if ((event_type == LI_TOUCH_EVENT_HOVER_LEAVE || event_type == LI_TOUCH_EVENT_HOVER) &&
+          active_contact) {
+        // The failed hover transition attempted to release an actual contact.
         terminal_event = true;
       }
       if (terminal_event) {
         input->touch_cancel_pending = true;
         discard_queued_contact_input_locked(*input, true, false);
+      } else if (event_type == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        // A hover-only slot is removed by the backend without needing cancellation.
+        input->accepted_touch_contacts.erase(pointer_id);
+        input->accepted_touch_active_contacts.erase(pointer_id);
+        input->projected_touch_contacts.erase(pointer_id);
       } else if (!has_queued_touch_membership_transition_locked(*input, pointer_id)) {
         const bool accepted = input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end();
         if (accepted) {
@@ -1226,6 +1242,7 @@ namespace input {
         if (touch_ok) {
           input->projected_touch_contacts.clear();
           input->accepted_touch_contacts.clear();
+          input->accepted_touch_active_contacts.clear();
         }
       }
       if (attempt_pen) {
@@ -4159,6 +4176,7 @@ namespace input {
       if (backend_cancelled_all) {
         std::lock_guard<std::mutex> lg(input->input_queue_lock);
         input->accepted_touch_contacts.clear();
+        input->accepted_touch_active_contacts.clear();
         sync_projected_touch_after_backend_cancel_locked(*input, false, touch.eventType, touch.pointerId);
       }
       sync_failed_touch_delivery(input, touch.pointerId, touch.eventType);
@@ -4216,7 +4234,8 @@ namespace input {
 
     const std::uint8_t previously_accepted_pen_buttons = input->accepted_pen_buttons;
     bool completed_cancellation = false;
-    const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen, &completed_cancellation);
+    bool attempted_contact_release = false;
+    const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen, &completed_cancellation, &attempted_contact_release);
     const std::uint8_t effective_accepted_pen_buttons =
       completed_cancellation ? 0 : previously_accepted_pen_buttons;
     if (completed_cancellation) {
@@ -4240,7 +4259,8 @@ namespace input {
     const bool terminal_event = pen.eventType == LI_TOUCH_EVENT_UP ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL ||
       pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
-      pen_button_release;
+      pen_button_release ||
+      attempted_contact_release;
     if (!delivered && terminal_event) {
       // A failed UP, per-pointer CANCEL, or pen-button release is terminal just
       // like CANCEL_ALL: the host may still hold the old pen contact or pressed
@@ -5321,6 +5341,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
       input->projected_touch_contacts.clear();
       input->accepted_pen_contact = false;
       input->accepted_pen_buttons = 0;
@@ -5382,6 +5403,7 @@ namespace input {
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
       for (std::uint32_t pointer_id = 0; pointer_id < MAX_ACCEPTED_TOUCH_CONTACTS + 8; ++pointer_id) {
         record_accepted_touch_event_locked(*input, LI_TOUCH_EVENT_DOWN, pointer_id, false);
       }
@@ -5394,6 +5416,7 @@ namespace input {
       input->input_queue.clear();
       input->projected_touch_contacts.clear();
       input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
       for (std::uint32_t pointer_id = 0; pointer_id < MAX_PROJECTED_TOUCH_CONTACTS; ++pointer_id) {
         input->projected_touch_contacts.insert(pointer_id);
       }
@@ -5415,6 +5438,7 @@ namespace input {
         touch_packet_changes_hold_locked(*input, unknown_touch_release);
       input->projected_touch_contacts.clear();
       input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
       result.unknown_touch_release_noop =
         !touch_packet_changes_hold_locked(*input, unknown_touch_release);
     }
@@ -5422,6 +5446,7 @@ namespace input {
     input->input_queue.clear();
     input->projected_touch_contacts.clear();
     input->accepted_touch_contacts.clear();
+    input->accepted_touch_active_contacts.clear();
     input->drain_scheduled = false;
     passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
     passthrough(input, touch_packet(4, LI_TOUCH_EVENT_DOWN), crypto::PERM::_all_inputs);
@@ -6163,6 +6188,7 @@ namespace input {
       input->controller_touch_pressure_snapshot.fill(false);
       input->projected_touch_contacts.clear();
       input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
       input->projected_pen_contact = false;
       input->projected_pen_buttons = 0;
       input->accepted_pen_contact = false;
