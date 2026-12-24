@@ -3109,6 +3109,8 @@ namespace input {
         input.projected_pen_contact = false;
         input.projected_pen_buttons = packet->penButtons;
       } else if (packet->eventType == LI_TOUCH_EVENT_BUTTON_ONLY) {
+        input.projected_pen_contact =
+          input.projected_pen_contact && platf::pen_event_retains_contact(packet->eventType);
         input.projected_pen_buttons = packet->penButtons;
       } else {
         input.projected_pen_contact = platf::pen_event_retains_contact(packet->eventType);
@@ -3169,16 +3171,16 @@ namespace input {
     }
     if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
       return input.accepted_pen_contact ||
-        input.accepted_pen_buttons != 0 ||
+        !platf::pen_buttons_equal(input.accepted_pen_buttons, 0) ||
         input.projected_pen_contact ||
-        input.projected_pen_buttons != 0;
+        !platf::pen_buttons_equal(input.projected_pen_buttons, 0);
     }
     if (packet->eventType == LI_TOUCH_EVENT_UP || packet->eventType == LI_TOUCH_EVENT_CANCEL) {
-      if (packet->penButtons != 0 ||
+      if (!platf::pen_buttons_equal(packet->penButtons, 0) ||
           input.accepted_pen_contact ||
-          input.accepted_pen_buttons != 0 ||
+          !platf::pen_buttons_equal(input.accepted_pen_buttons, 0) ||
           input.projected_pen_contact ||
-          input.projected_pen_buttons != 0) {
+          !platf::pen_buttons_equal(input.projected_pen_buttons, 0)) {
         return true;
       }
       // A queued/in-flight pen transition may still leave contact or buttons active.
@@ -4264,7 +4266,10 @@ namespace input {
     }
     if (delivered) {
       input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
-      if (pen.eventType != LI_TOUCH_EVENT_BUTTON_ONLY) {
+      if (pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY) {
+        input->accepted_pen_contact =
+          input->accepted_pen_contact && platf::pen_event_retains_contact(pen.eventType);
+      } else {
         input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
       }
     } else {
