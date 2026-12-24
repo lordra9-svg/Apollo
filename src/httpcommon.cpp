@@ -2063,14 +2063,34 @@ namespace http {
         ::close(temp_fd);
       }
       ::close(probe_fd);
-      if (path_matches_stat(probe_path, probe_stat)) {
-        if (::unlink(probe_path.c_str()) != 0) {
-          const int err = errno;
-          BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
-          new_ok = false;
+      {
+        if (!path_matches_stat(probe_path, probe_stat)) {
+          BOOST_LOG(warning) << "Retaining unexpected probe replacement ["sv << probe_path << "]"sv;
+        } else {
+          const std::filesystem::path probe_target_path {probe_path};
+          const auto probe_parent = probe_target_path.parent_path();
+          const std::string cleanup_name = ".cleanup-" + uuid_util::uuid_t::generate().string();
+          const std::string cleanup_path = (probe_parent.empty() ? std::filesystem::path(cleanup_name) : (probe_parent / cleanup_name)).string();
+          std::error_code ec;
+          std::filesystem::rename(probe_target_path, cleanup_path, ec);
+          if (ec) {
+            BOOST_LOG(error) << "Couldn't isolate probe ["sv << probe_path << "] for cleanup: "sv << ec.message();
+            new_ok = false;
+          } else {
+            struct stat moved_probe_stat {};
+            if (::lstat(cleanup_path.c_str(), &moved_probe_stat) == 0 &&
+                moved_probe_stat.st_dev == probe_stat.st_dev &&
+                moved_probe_stat.st_ino == probe_stat.st_ino) {
+              if (::unlink(cleanup_path.c_str()) != 0) {
+                const int err = errno;
+                BOOST_LOG(error) << "Couldn't remove probe ["sv << probe_path << "]: "sv << std::strerror(err);
+                new_ok = false;
+              }
+            } else {
+              BOOST_LOG(warning) << "Retaining unexpected probe replacement ["sv << cleanup_path << "]"sv;
+            }
+          }
         }
-      } else {
-        BOOST_LOG(warning) << "Retaining unexpected probe replacement ["sv << probe_path << "]"sv;
       }
       if (!new_ok) {
         return false;

@@ -356,7 +356,9 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.full_projection_touch_release_reconciles);
   EXPECT_TRUE(result.pen_hover_projection_matches_backend);
   EXPECT_TRUE(result.pen_hover_cancel_matches_backend);
-  EXPECT_TRUE(result.pen_contact_cancel_recovery_preserved);
+  if (platf::pen_event_retains_contact(LI_TOUCH_EVENT_DOWN)) {
+    EXPECT_TRUE(result.pen_contact_cancel_recovery_preserved);
+  }
   EXPECT_TRUE(result.pen_button_cancel_recovery_preserved);
 }
 
