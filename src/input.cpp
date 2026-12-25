@@ -1169,13 +1169,22 @@ namespace input {
   }
 
   void sync_failed_touch_delivery(const std::shared_ptr<input_t> &input, std::uint32_t pointer_id, std::uint8_t event_type) {
-    bool terminal_event = event_type == LI_TOUCH_EVENT_UP ||
-      event_type == LI_TOUCH_EVENT_CANCEL ||
-      event_type == LI_TOUCH_EVENT_CANCEL_ALL;
+    // CANCEL_ALL always cancels every host contact, so it is unconditionally
+    // terminal. Per-pointer releases are terminal only when the pointer still
+    // has retained accepted state; a stray release for an absent pointer must
+    // not trigger a cancellation that also tears down other active contacts.
+    bool terminal_event = event_type == LI_TOUCH_EVENT_CANCEL_ALL;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       const bool active_contact =
         input->accepted_touch_active_contacts.find(pointer_id) != input->accepted_touch_active_contacts.end();
+      const bool retained_accepted =
+        input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end();
+      if ((event_type == LI_TOUCH_EVENT_UP || event_type == LI_TOUCH_EVENT_CANCEL) &&
+          retained_accepted) {
+        // A release of a contact we still own must be recovered.
+        terminal_event = true;
+      }
       if ((event_type == LI_TOUCH_EVENT_HOVER_LEAVE || event_type == LI_TOUCH_EVENT_HOVER) &&
           active_contact) {
         // The failed hover transition attempted to release an actual contact.
@@ -1190,15 +1199,17 @@ namespace input {
         input->accepted_touch_active_contacts.erase(pointer_id);
         input->projected_touch_contacts.erase(pointer_id);
       } else if (!has_queued_touch_membership_transition_locked(*input, pointer_id)) {
-        const bool accepted = input->accepted_touch_contacts.find(pointer_id) != input->accepted_touch_contacts.end();
-        if (accepted) {
+        if (retained_accepted) {
           // A failed motion or release attempt does not remove an already-accepted
           // host contact; keep it projected so later motion remains a no-op.
           insert_projected_touch_contact_locked(*input, pointer_id);
         } else if (event_type == LI_TOUCH_EVENT_HOVER ||
                    event_type == LI_TOUCH_EVENT_DOWN ||
-                   event_type == LI_TOUCH_EVENT_MOVE) {
-          // A rejected new contact must not remain in projected membership.
+                   event_type == LI_TOUCH_EVENT_MOVE ||
+                   event_type == LI_TOUCH_EVENT_UP ||
+                   event_type == LI_TOUCH_EVENT_CANCEL) {
+          // A rejected new contact or a stray release for an absent pointer must
+          // not remain in projected membership.
           input->projected_touch_contacts.erase(pointer_id);
         }
       }
@@ -5902,6 +5913,77 @@ namespace input {
         input->projected_touch_contacts.find(4) != input->projected_touch_contacts.end() &&
         input->projected_touch_contacts.find(5) != input->projected_touch_contacts.end() &&
         !input->input_queue.empty();
+    }
+
+    // A failed release for an absent pointer must not cancel an unrelated active
+    // contact or discard queued touch input.
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
+      input->touch_cancel_pending = false;
+      input->accepted_touch_contacts.insert(7);
+      input->accepted_touch_active_contacts.insert(7);
+      input->projected_touch_contacts.insert(7);
+      auto queued_touch = touch_packet(7, LI_TOUCH_EVENT_DOWN);
+      queued_input_t queued_entry {};
+      queued_entry.data = queued_touch;
+      input->input_queue.push_back(std::move(queued_entry));
+    }
+    sync_failed_touch_delivery(input, 8, LI_TOUCH_EVENT_UP);
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      result.failed_absent_pointer_release_not_terminal =
+        !input->touch_cancel_pending &&
+        !input->input_queue.empty() &&
+        input->accepted_touch_contacts.count(7) == 1 &&
+        input->accepted_touch_contacts.count(8) == 0;
+    }
+
+    // A failed release of a retained accepted pointer is terminal and discards
+    // queued contact input so the cancel recovery owns the queue.
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
+      input->touch_cancel_pending = false;
+      input->accepted_touch_contacts.insert(7);
+      input->accepted_touch_active_contacts.insert(7);
+      input->projected_touch_contacts.insert(7);
+      auto queued_touch = touch_packet(7, LI_TOUCH_EVENT_DOWN);
+      queued_input_t queued_entry {};
+      queued_entry.data = queued_touch;
+      input->input_queue.push_back(std::move(queued_entry));
+    }
+    sync_failed_touch_delivery(input, 7, LI_TOUCH_EVENT_UP);
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      result.failed_accepted_pointer_release_terminal =
+        input->touch_cancel_pending && input->input_queue.empty();
+    }
+
+    // CANCEL_ALL remains unconditionally terminal even without retained contacts.
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
+      input->touch_cancel_pending = false;
+    }
+    sync_failed_touch_delivery(input, 12345, LI_TOUCH_EVENT_CANCEL_ALL);
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      result.failed_cancel_all_terminal = input->touch_cancel_pending;
+      input->touch_cancel_pending = false;
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
     }
 
     config::input.mouse = old_mouse;

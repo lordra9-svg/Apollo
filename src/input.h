@@ -89,6 +89,9 @@ namespace input {
     bool queued_touch_release_resolves_cancel {};
     bool queued_touch_release_resolves_pointer {};
     bool queued_pen_release_resolves_cancel {};
+    bool failed_absent_pointer_release_not_terminal {};
+    bool failed_accepted_pointer_release_terminal {};
+    bool failed_cancel_all_terminal {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

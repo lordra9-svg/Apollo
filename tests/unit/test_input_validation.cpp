@@ -367,6 +367,9 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
   EXPECT_TRUE(result.queued_touch_release_resolves_cancel);
   EXPECT_TRUE(result.queued_touch_release_resolves_pointer);
   EXPECT_TRUE(result.queued_pen_release_resolves_cancel);
+  EXPECT_TRUE(result.failed_absent_pointer_release_not_terminal);
+  EXPECT_TRUE(result.failed_accepted_pointer_release_terminal);
+  EXPECT_TRUE(result.failed_cancel_all_terminal);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {
