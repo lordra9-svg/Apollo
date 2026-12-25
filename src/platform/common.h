@@ -6,9 +6,11 @@
 
 // standard includes
 #include <bitset>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 // lib includes
@@ -805,12 +807,54 @@ namespace platf {
    * @examples_end
    */
   util::point_t get_mouse_loc(input_t &input);
-  void move_mouse(input_t &input, int deltaX, int deltaY);
-  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y);
-  void button_mouse(input_t &input, int button, bool release);
+  bool move_mouse(input_t &input, int deltaX, int deltaY, std::uint64_t expected_desktop = 0);
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y, std::uint64_t expected_desktop = 0);
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop = 0, std::uint64_t *used_desktop = nullptr);
+
+  /**
+   * @brief Check whether the platform backend can inject a mouse button.
+   * @param button Moonlight mouse button id (BUTTON_LEFT through BUTTON_X2).
+   * @return True if button_mouse() can represent the button.
+   */
+  bool mouse_button_supported(int button);
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags);
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop = 0, std::uint64_t *used_desktop = nullptr);
+
+  /**
+   * @brief Identify the active input desktop for deferred-release retry safety.
+   * @return Opaque nonzero desktop identity on Windows, or zero where unsupported.
+   */
+  #ifdef _WIN32
+  std::uint64_t input_desktop_identity();
+  #else
+  inline std::uint64_t input_desktop_identity() {
+    return 0;
+  }
+  #endif
+
+  /**
+   * @brief Map a Windows VKEY to the platform backend's key event identity.
+   * @details Keys that inject the same backend key (for example macOS Right Windows
+   *          and Apps both mapping to kVK_RightCommand, or generic/Left Shift on
+   *          Linux and Windows) must return the same identity. Windows derives the
+   *          identity from the same virtual-key/scan-code event descriptor that
+   *          keyboard_update() injects, preserving the extended-key distinction.
+   * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags, which can affect the injected Windows event descriptor.
+   * @return Backend key identity, or nullopt when the key cannot be mapped by the backend.
+   */
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags = 0);
+
+  /**
+   * @brief Return packet flags that distinguish backend key events for ownership.
+   * @details Platform identities already include the emitted event descriptor, so
+   *          backends return 0 when no additional packet flags are ownership-relevant.
+   * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags.
+   * @return Ownership-relevant flags only.
+   */
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags);
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state);
   void unicode(input_t &input, char *utf8, int size);
 
@@ -828,16 +872,20 @@ namespace platf {
    * @param input The client-specific input context.
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
+   * @return False when a cancellation could not be injected and should be retried.
    */
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch);
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all = nullptr);
 
   /**
    * @brief Send a pen event to the OS.
    * @param input The client-specific input context.
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
+   * @param completed_cancellation Optional output set true when a pending
+   * cancellation completed before the requested event was attempted.
+   * @return False when a cancellation could not be injected and should be retried.
    */
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen);
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation = nullptr, bool *attempted_contact_release = nullptr);
 
   /**
    * @brief Send a gamepad touch event to the OS.
@@ -845,6 +893,61 @@ namespace platf {
    * @param touch The touch event.
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch);
+
+  /**
+   * @brief Whether the allocated gamepad backing a global index supports touch input.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return True when controller touch input is supported by that device.
+   */
+  bool controller_touch_supported(input_t &input, int global_index);
+
+  /**
+   * @brief Whether two pen-button masks map to the same backend button state.
+   * @param a Previous pen-button mask.
+   * @param b Current pen-button mask.
+   * @return True when the backend represents both masks identically.
+   */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b);
+
+  /**
+   * @brief Whether a pen-button transition releases a previously pressed button.
+   * @param previous Previous pen-button mask.
+   * @param current Current pen-button mask.
+   * @return True when the backend sees a button release.
+   */
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current);
+
+  /**
+   * @brief Whether a pen event leaves backend refreshable/contact state active.
+   * @param event_type LI_TOUCH_EVENT value from the client.
+   * @return True when the backend retains contact/hover state after the event.
+   */
+  bool pen_event_retains_contact(std::uint8_t event_type);
+
+  /**
+   * @brief Maximum supported controller-touch pointer ID for an allocated gamepad.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return Highest supported pointer ID, or -1 when controller touch is unsupported.
+   */
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index);
+
+  /**
+   * @brief Bitmask of controller-touch event types supported by an allocated gamepad.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return Bitmask keyed by LI_TOUCH_EVENT_* value; zero when unsupported.
+   */
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index);
+
+  /**
+   * @brief Whether controller touch contacts are driven by packet pressure.
+   * @param input The global input context.
+   * @param global_index The platform-global gamepad index.
+   * @return True when any supported pointer event applies pressure-driven contact changes.
+   */
+  bool controller_touch_uses_pressure(input_t &input, int global_index);
 
   /**
    * @brief Send a gamepad motion event to the OS.

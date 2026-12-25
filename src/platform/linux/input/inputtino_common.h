@@ -31,6 +31,7 @@ namespace platf {
     std::unique_ptr<joypads_t> joypad;
     gamepad_feedback_msg_t last_rumble;
     gamepad_feedback_msg_t last_rgb_led;
+    std::set<std::uint32_t> active_touch_pointers;
   };
 
   struct input_raw_t {
@@ -61,6 +62,8 @@ namespace platf {
     // All devices are wrapped in Result because it might be that we aren't able to create them (ex: udev permission denied)
     inputtino::Result<inputtino::Mouse> mouse;
     inputtino::Result<inputtino::Keyboard> keyboard;
+    /// Canonical key codes currently held through keyboard_update().
+    std::set<std::uint16_t> keyboard_pressed_keys;
 
     /**
      * A list of gamepads that are currently connected.
@@ -121,6 +124,16 @@ namespace platf {
     // Pointer IDs of the fingers currently placed on the touch screen, so they can all be
     // released on LI_TOUCH_EVENT_CANCEL_ALL.
     std::set<std::uint32_t> active_fingers;
+
+    // Last submitted pen state in desktop-normalized coordinates, used to lift an
+    // active contact at its current location on LI_TOUCH_EVENT_CANCEL_ALL.
+    bool pen_has_state {false};
+    bool pen_in_contact {false};
+    std::uint8_t pen_buttons {0};
+    float pen_last_x {0.0f};
+    float pen_last_y {0.0f};
+    float pen_last_tilt_x {0.0f};
+    float pen_last_tilt_y {0.0f};
   };
 
   /**

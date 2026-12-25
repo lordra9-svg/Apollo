@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 
@@ -38,6 +39,9 @@ namespace platf {
     // keyboard related stuff
     CGEventRef kb_event {};
     CGEventFlags kb_flags {};
+    // One bit per held modifier variant (left/right Shift, Control, Option, Command)
+    // so releasing one variant cannot clear a group flag still held by its sibling.
+    std::uint8_t held_modifiers {};
 
     // mouse related stuff
     CGEventRef mouse_event {};  // mouse event source
@@ -246,13 +250,38 @@ const KeyCodeMap kKeyCodesMap[] = {
     return temp_map->mac_keycode;
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
+    (void) flags;
+    auto key = keysym(modcode);
+    if (key < 0) {
+      return std::nullopt;
+    }
+    return static_cast<uint16_t>(key);
+  }
+
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
+    (void) modcode;
+    (void) flags;
+    return 0;
+  }
+
+  // Caps Lock isn't tracked in kb_flags; preserve its current system state so
+  // synthetic key events don't clear AlphaShift when event flags are replaced.
+  CGEventFlags keyboard_event_flags(const macos_input_t *macos_input) {
+    const auto caps_lock_flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift;
+    return macos_input->kb_flags | caps_lock_flags;
+  }
+
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     auto key = keysym(modcode);
 
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
 
     if (key < 0) {
-      return;
+      return false;
     }
 
     auto macos_input = ((macos_input_t *) input.get());
@@ -262,36 +291,74 @@ const KeyCodeMap kKeyCodesMap[] = {
         key == kVK_Command || key == kVK_RightCommand ||
         key == kVK_Option || key == kVK_RightOption ||
         key == kVK_Control || key == kVK_RightControl) {
-      CGEventFlags mask;
+      CGEventFlags mask {};
+      std::uint8_t variant {};
+      std::uint8_t group_mask {};
 
       switch (key) {
         case kVK_Shift:
+          mask = kCGEventFlagMaskShift;
+          variant = 1u << 0;
+          group_mask = (1u << 0) | (1u << 1);
+          break;
         case kVK_RightShift:
           mask = kCGEventFlagMaskShift;
+          variant = 1u << 1;
+          group_mask = (1u << 0) | (1u << 1);
           break;
         case kVK_Command:
+          mask = kCGEventFlagMaskCommand;
+          variant = 1u << 2;
+          group_mask = (1u << 2) | (1u << 3);
+          break;
         case kVK_RightCommand:
           mask = kCGEventFlagMaskCommand;
+          variant = 1u << 3;
+          group_mask = (1u << 2) | (1u << 3);
           break;
         case kVK_Option:
+          mask = kCGEventFlagMaskAlternate;
+          variant = 1u << 4;
+          group_mask = (1u << 4) | (1u << 5);
+          break;
         case kVK_RightOption:
           mask = kCGEventFlagMaskAlternate;
+          variant = 1u << 5;
+          group_mask = (1u << 4) | (1u << 5);
           break;
         case kVK_Control:
+          mask = kCGEventFlagMaskControl;
+          variant = 1u << 6;
+          group_mask = (1u << 6) | (1u << 7);
+          break;
         case kVK_RightControl:
           mask = kCGEventFlagMaskControl;
+          variant = 1u << 7;
+          group_mask = (1u << 6) | (1u << 7);
           break;
       }
 
-      macos_input->kb_flags = release ? macos_input->kb_flags & ~mask : macos_input->kb_flags | mask;
+      if (release) {
+        macos_input->held_modifiers &= static_cast<std::uint8_t>(~variant);
+        if ((macos_input->held_modifiers & group_mask) == 0) {
+          macos_input->kb_flags &= ~mask;
+        } else {
+          macos_input->kb_flags |= mask;
+        }
+      } else {
+        macos_input->held_modifiers |= variant;
+        macos_input->kb_flags |= mask;
+      }
       CGEventSetType(event, kCGEventFlagsChanged);
-      CGEventSetFlags(event, macos_input->kb_flags);
+      CGEventSetFlags(event, keyboard_event_flags(macos_input));
     } else {
       CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, key);
       CGEventSetType(event, release ? kCGEventKeyUp : kCGEventKeyDown);
+      CGEventSetFlags(event, keyboard_event_flags(macos_input));
     }
 
     CGEventPost(kCGHIDEventTap, event);
+    return true;
   }
 
   void unicode(input_t &input, char *utf8, int size) {
@@ -379,22 +446,25 @@ const KeyCodeMap kKeyCodesMap[] = {
     return kCGEventMouseMoved;
   }
 
-  void move_mouse(
+  bool move_mouse(
     input_t &input,
     const int deltaX,
-    const int deltaY
+    const int deltaY,
+    std::uint64_t /*expected_desktop*/
   ) {
     const auto current = get_mouse_loc(input);
 
     const auto location = util::point_t {current.x + deltaX, current.y + deltaY};
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, current, 0);
+    return true;
   }
 
-  void abs_mouse(
+  bool abs_mouse(
     input_t &input,
     const touch_port_t &touch_port,
     const float x,
-    const float y
+    const float y,
+    std::uint64_t /*expected_desktop*/
   ) {
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto scaling = macos_input->displayScaling;
@@ -407,9 +477,17 @@ const KeyCodeMap kKeyCodesMap[] = {
     location.y += display_bounds.origin.y;
 
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, get_mouse_loc(input), 0);
+    return true;
   }
 
-  void button_mouse(input_t &input, const int button, const bool release) {
+  bool mouse_button_supported(int button) {
+    return button >= 1 && button <= 3;
+  }
+
+  bool button_mouse(input_t &input, const int button, const bool release, std::uint64_t /*expected_desktop*/, std::uint64_t *used_desktop) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
     CGMouseButton mac_button;
     CGEventType event;
 
@@ -430,7 +508,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         break;
       default:
         BOOST_LOG(warning) << "Unsupported mouse button for MacOS: "sv << button;
-        return;
+        return false;
     }
 
     macos_input->mouse_down[mac_button] = !release;
@@ -446,6 +524,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     macos_input->last_mouse_event[mac_button][release] = now;
+    return true;
   }
 
   void scroll(input_t &input, const int high_res_distance) {
@@ -480,8 +559,12 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
    */
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all) {
     // Unimplemented feature - platform_caps::pen_touch
+    if (cancelled_all) {
+      *cancelled_all = false;
+    }
+    return true;
   }
 
   /**
@@ -490,8 +573,15 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation, bool *attempted_contact_release) {
     // Unimplemented feature - platform_caps::pen_touch
+    if (completed_cancellation) {
+      *completed_cancellation = false;
+    }
+    if (attempted_contact_release) {
+      *attempted_contact_release = false;
+    }
+    return true;
   }
 
   /**
@@ -499,6 +589,43 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
+    return a == b;
+  }
+
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
+    return (previous & static_cast<std::uint8_t>(~current)) != 0;
+  }
+
+  bool pen_event_retains_contact(std::uint8_t event_type) {
+    (void) event_type;
+    return false;
+  }
+
+  bool controller_touch_supported(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return false;
+  }
+
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return -1;
+  }
+
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return 0;
+  }
+
+  bool controller_touch_uses_pressure(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return false;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     // Unimplemented feature - platform_caps::controller_touch
   }
@@ -556,6 +683,7 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     macos_input->kb_event = CGEventCreate(macos_input->source);
     macos_input->kb_flags = 0;
+    macos_input->held_modifiers = 0;
 
     macos_input->mouse_event = CGEventCreate(macos_input->source);
     macos_input->mouse_down[0] = false;

@@ -8,6 +8,7 @@
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
 #include <cmath>
 #include <thread>
 
@@ -31,8 +32,6 @@ WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE dev
 
 namespace platf {
   using namespace std::literals;
-
-  thread_local HDESK _lastKnownInputDesktop = nullptr;
 
   constexpr touch_port_t target_touch_port {
     0,
@@ -70,6 +69,7 @@ namespace platf {
 
   struct gamepad_context_t {
     target_t gp;
+    bool touch_supported {};
     feedback_queue_t feedback_queue;
 
     union {
@@ -225,6 +225,7 @@ namespace platf {
       auto &gamepad = gamepads[id.globalIndex];
       assert(!gamepad.gp);
 
+      gamepad.touch_supported = gp_type != Xbox360Wired;
       gamepad.client_relative_index = id.clientRelativeIndex;
       gamepad.last_report_ts = std::chrono::steady_clock::now();
 
@@ -293,7 +294,7 @@ namespace platf {
 
       if (gamepad.repeat_task) {
         task_pool.cancel(gamepad.repeat_task);
-        gamepad.repeat_task = nullptr;
+        gamepad.repeat_task = 0;
       }
 
       if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
@@ -304,6 +305,7 @@ namespace platf {
       }
 
       gamepad.gp.reset();
+      gamepad.touch_supported = false;
 
       // Disconnect from ViGEm if we just removed the last gamepad
       bool disconnect = true;
@@ -470,21 +472,95 @@ namespace platf {
     return result;
   }
 
+  std::uint64_t desktop_identity_from_handle(HDESK desktop) {
+    if (!desktop) {
+      return 0;
+    }
+    WCHAR name[256] {};
+    DWORD needed = 0;
+    std::uint64_t identity = 0;
+    if (GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed)) {
+      identity = 14695981039346656037ULL;
+      const DWORD max_chars = sizeof(name) / sizeof(name[0]);
+      const DWORD chars = needed / sizeof(WCHAR);
+      for (DWORD i = 0; i < chars && i < max_chars && name[i] != 0; ++i) {
+        identity ^= static_cast<std::uint16_t>(name[i]);
+        identity *= 1099511628211ULL;
+      }
+      if (identity == 0) {
+        identity = 1;
+      }
+    }
+    return identity;
+  }
+
+  std::uint64_t input_desktop_identity() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) {
+      return 0;
+    }
+    const auto identity = desktop_identity_from_handle(desktop);
+    CloseDesktop(desktop);
+    return identity;
+  }
+
+  std::uint64_t thread_desktop_identity() {
+    return desktop_identity_from_handle(GetThreadDesktop(GetCurrentThreadId()));
+  }
+
   /**
    * @brief Calls SendInput() and switches input desktops if required.
    * @param i The `INPUT` struct to send.
+   * @param expected_desktop Expected desktop identity, or zero when no check applies.
    */
-  void send_input(INPUT &i) {
+  bool send_input(INPUT &i, std::uint64_t expected_desktop, std::uint64_t *used_desktop = nullptr) {
+    if (used_desktop) {
+      *used_desktop = 0;
+    }
+    bool retried = false;
   retry:
+    std::uint64_t attempt_desktop = 0;
+    if (expected_desktop != 0) {
+      syncThreadDesktop();
+      if (input_desktop_identity() != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: active desktop changed before injection"sv;
+        return false;
+      }
+      attempt_desktop = thread_desktop_identity();
+      if (attempt_desktop != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: thread desktop does not match expected desktop"sv;
+        return false;
+      }
+    }
+    if (used_desktop) {
+      if (attempt_desktop == 0) {
+        attempt_desktop = thread_desktop_identity();
+      }
+      if (attempt_desktop == 0) {
+        BOOST_LOG(error) << "Couldn't identify input desktop for injection"sv;
+        return false;
+      }
+    }
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
+      const auto previous_thread_desktop = thread_desktop_identity();
+      syncThreadDesktop();
+      const auto current_desktop = input_desktop_identity();
+      if (expected_desktop != 0 && current_desktop != expected_desktop) {
+        BOOST_LOG(warning) << "Couldn't send input: active desktop changed"sv;
+        return false;
+      }
+      if (!retried && previous_thread_desktop != current_desktop) {
+        retried = true;
         goto retry;
       }
       BOOST_LOG(error) << "Couldn't send input"sv;
+      return false;
     }
+    if (used_desktop) {
+      *used_desktop = attempt_desktop;
+    }
+    return true;
   }
 
   /**
@@ -497,11 +573,14 @@ namespace platf {
    * @return true if input was successfully injected.
    */
   bool inject_synthetic_pointer_input(input_raw_t *input, HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count) {
+    bool retried = false;
   retry:
     if (!input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
+      const auto previous_thread_desktop = thread_desktop_identity();
+      syncThreadDesktop();
+      const auto current_desktop = input_desktop_identity();
+      if (!retried && previous_thread_desktop != current_desktop) {
+        retried = true;
         goto retry;
       }
       return false;
@@ -509,7 +588,7 @@ namespace platf {
     return true;
   }
 
-  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+  bool abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y, std::uint64_t expected_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -528,10 +607,10 @@ namespace platf {
     mi.dx = scaled_x;
     mi.dy = scaled_y;
 
-    send_input(i);
+    return send_input(i, expected_desktop);
   }
 
-  void move_mouse(input_t &input, int deltaX, int deltaY) {
+  bool move_mouse(input_t &input, int deltaX, int deltaY, std::uint64_t expected_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -541,7 +620,7 @@ namespace platf {
     mi.dx = deltaX;
     mi.dy = deltaY;
 
-    send_input(i);
+    return send_input(i, expected_desktop);
   }
 
   util::point_t get_mouse_loc(input_t &input) {
@@ -558,7 +637,7 @@ namespace platf {
     };
   }
 
-  void button_mouse(input_t &input, int button, bool release) {
+  bool button_mouse(input_t &input, int button, bool release, std::uint64_t expected_desktop, std::uint64_t *used_desktop) {
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -578,7 +657,11 @@ namespace platf {
       mi.mouseData = XBUTTON2;
     }
 
-    send_input(i);
+    return send_input(i, expected_desktop, used_desktop);
+  }
+
+  bool mouse_button_supported(int button) {
+    return button >= 1 && button <= 5;
   }
 
   void scroll(input_t &input, int distance) {
@@ -590,7 +673,7 @@ namespace platf {
     mi.dwFlags = MOUSEEVENTF_WHEEL;
     mi.mouseData = distance;
 
-    send_input(i);
+    send_input(i, 0);
   }
 
   void hscroll(input_t &input, int distance) {
@@ -602,31 +685,41 @@ namespace platf {
     mi.dwFlags = MOUSEEVENTF_HWHEEL;
     mi.mouseData = distance;
 
-    send_input(i);
+    send_input(i, 0);
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
-    INPUT i {};
-    i.type = INPUT_KEYBOARD;
-    auto &ki = i.ki;
+  struct keyboard_event_descriptor_t {
+    uint16_t code;
+    bool scancode;
+    bool extended;
+  };
+
+  /**
+   * @brief Build the same event descriptor that keyboard_update() injects.
+   * @param modcode VKEY passed to keyboard_update().
+   * @param flags Packet flags.
+   * @return Descriptor identifying the emitted key event for ownership.
+   */
+  keyboard_event_descriptor_t keyboard_event_descriptor(uint16_t modcode, uint8_t flags) {
+    keyboard_event_descriptor_t event {0, false, false};
 
     // If the client did not normalize this VK code to a US English layout, we can't accurately convert it to a scancode.
     // If we're set to always send scancodes, we will use the current keyboard layout to convert to a scancode. This will
     // assume the client and host have the same keyboard layout, but it's probably better than always using US English.
     if (!(flags & SS_KBE_FLAG_NON_NORMALIZED)) {
       // Mask off the extended key byte
-      ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
+      event.code = VK_TO_SCANCODE_MAP[modcode & 0xFF];
     } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
       // For some reason, MapVirtualKey(VK_LWIN, MAPVK_VK_TO_VSC) doesn't seem to work :/
-      ki.wScan = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
+      event.code = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
     }
 
     // If we can map this to a scancode, send it as a scancode for maximum game compatibility.
-    if (ki.wScan) {
-      ki.dwFlags = KEYEVENTF_SCANCODE;
+    if (event.code) {
+      event.scancode = true;
     } else {
       // If there is no scancode mapping or it's non-normalized, send it as a regular VK event.
-      ki.wVk = modcode;
+      event.code = modcode;
     }
 
     // https://docs.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#keystroke-message-flags
@@ -647,17 +740,53 @@ namespace platf {
       case VK_RIGHT:
       case VK_DIVIDE:
       case VK_APPS:
-        ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        event.extended = true;
         break;
       default:
         break;
+    }
+
+    return event;
+  }
+
+  std::optional<uint16_t> keyboard_key_identity(uint16_t modcode, uint8_t flags) {
+    const auto event = keyboard_event_descriptor(modcode, flags);
+    if (event.scancode) {
+      // Keep scan-code and virtual-key events distinct, along with the extended flag.
+      return static_cast<uint16_t>(0x8000u | (event.extended ? 0x4000u : 0u) | (event.code & 0x3FFFu));
+    }
+    return static_cast<uint16_t>(event.code & 0x7FFFu);
+  }
+
+  uint8_t keyboard_ownership_flags(uint16_t modcode, uint8_t flags) {
+    (void) modcode;
+    (void) flags;
+    // keyboard_key_identity() already captures normalization-dependent event
+    // descriptors, so no extra ownership flags are needed.
+    return 0;
+  }
+
+  bool keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, std::uint64_t expected_desktop, std::uint64_t *used_desktop) {
+    INPUT i {};
+    i.type = INPUT_KEYBOARD;
+    auto &ki = i.ki;
+
+    const auto event = keyboard_event_descriptor(modcode, flags);
+    if (event.scancode) {
+      ki.wScan = event.code;
+      ki.dwFlags = KEYEVENTF_SCANCODE;
+    } else {
+      ki.wVk = modcode;
+    }
+    if (event.extended) {
+      ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
 
     if (release) {
       ki.dwFlags |= KEYEVENTF_KEYUP;
     }
 
-    send_input(i);
+    return send_input(i, expected_desktop, used_desktop);
   }
 
   struct client_input_raw_t: public client_input_t {
@@ -690,10 +819,13 @@ namespace platf {
 
     HSYNTHETICPOINTERDEVICE pen {};
     POINTER_TYPE_INFO penInfo {};
+    bool penCancellationPending {};
+    bool penCancellationOnly {};
     thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
 
     HSYNTHETICPOINTERDEVICE touch {};
     POINTER_TYPE_INFO touchInfo[10] {};
+    bool touchCancellationOnly[10] {};
     UINT32 activeTouchSlots {};
     thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};
   };
@@ -721,6 +853,7 @@ namespace platf {
         for (UINT32 j = i + 1; j < ARRAYSIZE(raw->touchInfo); j++) {
           if (raw->touchInfo[j].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
             std::swap(raw->touchInfo[i], raw->touchInfo[j]);
+            std::swap(raw->touchCancellationOnly[i], raw->touchCancellationOnly[j]);
             break;
           }
         }
@@ -767,6 +900,7 @@ namespace platf {
     for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
       if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
         raw->touchInfo[i].touchInfo.pointerInfo.pointerId = pointerId;
+        raw->touchCancellationOnly[i] = false;
         raw->activeTouchSlots = i + 1;
         return &raw->touchInfo[i];
       }
@@ -868,7 +1002,20 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void repeat_touch(client_input_raw_t *raw) {
-    if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+    POINTER_TYPE_INFO refreshInfo[ARRAYSIZE(raw->touchInfo)] {};
+    UINT32 refreshCount = 0;
+    for (UINT32 i = 0; i < raw->activeTouchSlots && i < ARRAYSIZE(raw->touchInfo); ++i) {
+      if (raw->touchCancellationOnly[i] ||
+          raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+        continue;
+      }
+      refreshInfo[refreshCount++] = raw->touchInfo[i];
+    }
+    if (refreshCount == 0) {
+      raw->touchRepeatTask = 0;
+      return;
+    }
+    if (!inject_synthetic_pointer_input(raw->global, raw->touch, refreshInfo, refreshCount)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual touch input: "sv << err;
     }
@@ -881,6 +1028,10 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void repeat_pen(client_input_raw_t *raw) {
+    if (raw->penCancellationOnly) {
+      raw->penRepeatTask = 0;
+      return;
+    }
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual pen input: "sv << err;
@@ -890,34 +1041,153 @@ namespace platf {
   }
 
   /**
-   * @brief Cancels all active touches.
+   * @brief Whether a pen/touch event must not restart periodic refresh after a failure.
+   * @param eventType The LI_TOUCH_EVENT value from the client.
+   * @return True for UP, per-pointer CANCEL, CANCEL_ALL, or HOVER_LEAVE events.
+   */
+  bool suppresses_refresh_restart(uint8_t eventType) {
+    return eventType == LI_TOUCH_EVENT_UP ||
+           eventType == LI_TOUCH_EVENT_CANCEL ||
+           eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+           eventType == LI_TOUCH_EVENT_HOVER_LEAVE;
+  }
+
+  /**
+   * @brief Restarts periodic touch refresh after restored active contacts.
    * @param raw The raw client-specific input context.
    */
-  void cancel_all_active_touches(client_input_raw_t *raw) {
+  void restart_touch_repeat_if_active(client_input_raw_t *raw) {
+    if (!raw->touch || raw->touchRepeatTask) {
+      return;
+    }
+    for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
+      if (!raw->touchCancellationOnly[i] &&
+          raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+        raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+        return;
+      }
+    }
+  }
+
+  /**
+   * @brief Restarts periodic pen refresh after a restored active pen state.
+   * @param raw The raw client-specific input context.
+   */
+  void restart_pen_repeat_if_active(client_input_raw_t *raw) {
+    if (!raw->pen || raw->penRepeatTask || raw->penCancellationOnly) {
+      return;
+    }
+    if (raw->penInfo.penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
+    }
+  }
+
+  /**
+   * @brief Restore the last accepted touch state after a failed update.
+   * @param raw The raw client-specific input context.
+   * @param previousTouchInfo The accepted touch state to restore.
+   * @param previousActiveTouchSlots The accepted active slot count.
+   * @param eventType The failed LI_TOUCH_EVENT value.
+   * @param pointerId The pointer ID targeted by the failed event.
+   */
+  void restore_failed_touch_state(
+    client_input_raw_t *raw,
+    const POINTER_TYPE_INFO *previousTouchInfo,
+    const bool *previousTouchCancellationOnly,
+    UINT32 previousActiveTouchSlots,
+    uint8_t eventType,
+    std::uint32_t pointerId,
+    bool attempted_contact_release
+  ) {
+    std::memcpy(raw->touchInfo, previousTouchInfo, sizeof(raw->touchInfo));
+    std::memcpy(raw->touchCancellationOnly, previousTouchCancellationOnly, sizeof(raw->touchCancellationOnly));
+    raw->activeTouchSlots = previousActiveTouchSlots;
+    if (eventType == LI_TOUCH_EVENT_HOVER_LEAVE || attempted_contact_release) {
+      // The client withdrew this pointer's hover or attempted a contact release.
+      // Remove a restored hover slot outright, but keep an accepted contact as
+      // cancellation-only state so a later CANCEL_ALL still releases it without
+      // refreshing it.
+      for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); ++i) {
+        if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+            raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId) {
+          const bool accepted_contact =
+            (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+          if (accepted_contact) {
+            raw->touchCancellationOnly[i] = true;
+          } else {
+            std::memset(&raw->touchInfo[i], 0, sizeof(raw->touchInfo[i]));
+            raw->touchCancellationOnly[i] = false;
+          }
+          break;
+        }
+      }
+      perform_touch_compaction(raw);
+      restart_touch_repeat_if_active(raw);
+    } else if (!suppresses_refresh_restart(eventType)) {
+      restart_touch_repeat_if_active(raw);
+    }
+  }
+
+  /**
+   * @brief Cancels all active touches.
+   * @param raw The raw client-specific input context.
+   * @return True if there were no active touches or cancellation was injected successfully.
+   */
+  bool cancel_all_active_touches(client_input_raw_t *raw) {
     // Cancel touch repeat callbacks
     if (raw->touchRepeatTask) {
       task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
+      raw->touchRepeatTask = 0;
     }
 
     // Compact touches to update activeTouchSlots
     perform_touch_compaction(raw);
 
-    // If we have active slots, cancel them all
+    // If we have active slots, cancel them all without mutating the saved state
+    // so a failed injection can be retried using the original active touches.
     if (raw->activeTouchSlots > 0) {
+      POINTER_TYPE_INFO cancelInfo[ARRAYSIZE(raw->touchInfo)] {};
       for (UINT32 i = 0; i < raw->activeTouchSlots; i++) {
-        populate_common_pointer_info(raw->touchInfo[i].touchInfo.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
-        raw->touchInfo[i].touchInfo.touchMask = TOUCH_MASK_NONE;
+        cancelInfo[i] = raw->touchInfo[i];
+        populate_common_pointer_info(cancelInfo[i].touchInfo.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
+        cancelInfo[i].touchInfo.touchMask = TOUCH_MASK_NONE;
       }
-      if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+      if (!inject_synthetic_pointer_input(raw->global, raw->touch, cancelInfo, raw->activeTouchSlots)) {
         auto err = GetLastError();
         BOOST_LOG(warning) << "Failed to cancel all virtual touch input: "sv << err;
+        return false;
       }
     }
 
-    // Zero all touch state
+    // Zero all touch state only after cancellation succeeds
     std::memset(raw->touchInfo, 0, sizeof(raw->touchInfo));
+    std::memset(raw->touchCancellationOnly, 0, sizeof(raw->touchCancellationOnly));
     raw->activeTouchSlots = 0;
+    return true;
+  }
+
+  bool complete_cancellation_only_pen(client_input_raw_t *raw) {
+    if (!raw->penCancellationOnly) {
+      return true;
+    }
+    POINTER_TYPE_INFO cancelInfo = raw->penInfo;
+    cancelInfo.type = PT_PEN;
+    auto &cancelPen = cancelInfo.penInfo;
+    cancelPen.pointerInfo.pointerType = PT_PEN;
+    cancelPen.pointerInfo.pointerId = 0;
+    populate_common_pointer_info(cancelPen.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
+    cancelPen.penMask = PEN_MASK_NONE;
+    if (!inject_synthetic_pointer_input(raw->global, raw->pen, &cancelInfo, 1)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to cancel pending virtual pen input: "sv << err;
+      return false;
+    }
+    const auto tool_flags = raw->penInfo.penInfo.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED);
+    raw->penInfo = POINTER_TYPE_INFO {};
+    raw->penInfo.penInfo.penFlags = tool_flags;
+    raw->penCancellationOnly = false;
+    raw->penCancellationPending = false;
+    return true;
   }
 
   // These are edge-triggered pointer state flags that should always be cleared next frame
@@ -929,15 +1199,18 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param touch The touch event.
    */
-  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+  bool touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all) {
     auto raw = (client_input_raw_t *) input;
+    if (cancelled_all) {
+      *cancelled_all = false;
+    }
 
-    // Bail if we're not running on an OS that supports virtual touch input
+    // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
         !raw->global->fnInjectSyntheticPointerInput ||
         !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Touch input requires Windows 10 1809 or later"sv;
-      return;
+      return true;
     }
 
     // If there's not already a virtual touch device, create one now
@@ -948,35 +1221,59 @@ namespace platf {
         if (!raw->touch) {
           auto err = GetLastError();
           BOOST_LOG(warning) << "Failed to create virtual touch device: "sv << err;
-          return;
+          return false;
         }
       } else {
         // No need to cancel anything if we had no touch input device
-        return;
+        return true;
       }
     }
 
     // Cancel touch repeat callbacks
     if (raw->touchRepeatTask) {
       task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
+      raw->touchRepeatTask = 0;
     }
 
     // If this is a special request to cancel all touches, do that and return
     if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      cancel_all_active_touches(raw);
-      return;
+      const bool cancelled = cancel_all_active_touches(raw);
+      if (cancelled && cancelled_all) {
+        *cancelled_all = true;
+      }
+      return cancelled;
     }
+
+    // Preserve the last successfully submitted touch state in case this update
+    // cannot be injected and cancellation later needs the accepted contacts.
+    POINTER_TYPE_INFO previousTouchInfo[ARRAYSIZE(raw->touchInfo)];
+    std::memcpy(previousTouchInfo, raw->touchInfo, sizeof(previousTouchInfo));
+    bool previousTouchCancellationOnly[ARRAYSIZE(raw->touchInfo)];
+    std::memcpy(previousTouchCancellationOnly, raw->touchCancellationOnly, sizeof(previousTouchCancellationOnly));
+    UINT32 previousActiveTouchSlots = raw->activeTouchSlots;
 
     // Find or allocate an entry for this touch pointer ID
     auto pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
     if (!pointer) {
       BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
-      cancel_all_active_touches(raw);
+      if (!cancel_all_active_touches(raw)) {
+        restore_failed_touch_state(raw, previousTouchInfo, previousTouchCancellationOnly, previousActiveTouchSlots, touch.eventType, touch.pointerId, false);
+        return false;
+      }
+      if (cancelled_all) {
+        *cancelled_all = true;
+      }
+      std::memset(previousTouchInfo, 0, sizeof(previousTouchInfo));
+      std::memset(previousTouchCancellationOnly, 0, sizeof(previousTouchCancellationOnly));
+      previousActiveTouchSlots = 0;
       pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
+      if (!pointer) {
+        return false;
+      }
     }
 
     pointer->type = PT_TOUCH;
+    const auto touch_slot_index = static_cast<UINT32>(pointer - raw->touchInfo);
 
     auto &touchInfo = pointer->touchInfo;
     touchInfo.pointerInfo.pointerType = PT_TOUCH;
@@ -1050,16 +1347,40 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
-      return;
+      // Restore the accepted state, removing a failed HOVER_LEAVE pointer
+      // instead of letting a later refresh re-submit its stale hover.
+      const bool previous_contact = std::any_of(
+        previousTouchInfo,
+        previousTouchInfo + ARRAYSIZE(raw->touchInfo),
+        [pointerId = touch.pointerId](const auto &info) {
+          return info.touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE &&
+                 info.touchInfo.pointerInfo.pointerId == pointerId &&
+                 (info.touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        }
+      );
+      const bool requested_contact = (touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool attempted_contact_release = previous_contact && !requested_contact;
+      restore_failed_touch_state(
+        raw,
+        previousTouchInfo,
+        previousTouchCancellationOnly,
+        previousActiveTouchSlots,
+        touch.eventType,
+        touch.pointerId,
+        attempted_contact_release
+      );
+      return false;
     }
 
     // Clear pointer flags that should only remain set for one frame
     touchInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+    raw->touchCancellationOnly[touch_slot_index] = false;
 
     // If we still have an active touch, refresh the touch state periodically
     if (raw->activeTouchSlots > 1 || touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
       raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
     }
+    return true;
   }
 
   /**
@@ -1068,15 +1389,21 @@ namespace platf {
    * @param touch_port The current viewport for translating to screen coordinates.
    * @param pen The pen event.
    */
-  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+  bool pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen, bool *completed_cancellation, bool *attempted_contact_release) {
     auto raw = (client_input_raw_t *) input;
+    if (completed_cancellation) {
+      *completed_cancellation = false;
+    }
+    if (attempted_contact_release) {
+      *attempted_contact_release = false;
+    }
 
-    // Bail if we're not running on an OS that supports virtual pen input
+    // No virtual device is possible without these APIs, so there is nothing to cancel.
     if (!raw->global->fnCreateSyntheticPointerDevice ||
         !raw->global->fnInjectSyntheticPointerInput ||
         !raw->global->fnDestroySyntheticPointerDevice) {
       BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
-      return;
+      return true;
     }
 
     // If there's not already a virtual pen device, create one now
@@ -1087,19 +1414,39 @@ namespace platf {
         if (!raw->pen) {
           auto err = GetLastError();
           BOOST_LOG(warning) << "Failed to create virtual pen device: "sv << err;
-          return;
+          return false;
         }
       } else {
         // No need to cancel anything if we had no pen input device
-        return;
+        return true;
       }
     }
 
     // Cancel pen repeat callbacks
     if (raw->penRepeatTask) {
       task_pool.cancel(raw->penRepeatTask);
-      raw->penRepeatTask = nullptr;
+      raw->penRepeatTask = 0;
     }
+
+    const bool cancel_all = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+    if (!cancel_all && raw->penCancellationOnly) {
+      if (!complete_cancellation_only_pen(raw)) {
+        return false;
+      }
+      if (completed_cancellation) {
+        *completed_cancellation = true;
+      }
+    }
+    if (cancel_all &&
+        !raw->penCancellationPending &&
+        !raw->penCancellationOnly &&
+        raw->penInfo.penInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE &&
+        (raw->penInfo.penInfo.penFlags & PEN_FLAG_BARREL) == 0) {
+      // Pen is already idle; no cancellation injection is needed.
+      return true;
+    }
+    const auto previous_pen_info = raw->penInfo;
+    const bool previous_pen_cancellation_only = raw->penCancellationOnly;
 
     raw->penInfo.type = PT_PEN;
 
@@ -1169,16 +1516,72 @@ namespace platf {
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
-      return;
+      const bool previous_pen_contact =
+        (previous_pen_info.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool requested_pen_contact =
+        (raw->penInfo.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+      const bool pen_contact_release = previous_pen_contact && !requested_pen_contact;
+      if (pen_contact_release && attempted_contact_release) {
+        *attempted_contact_release = true;
+      }
+      const bool pen_button_release =
+        (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0 && pen.penButtons == 0;
+      if (pen_button_release || pen_contact_release) {
+        raw->penCancellationPending = true;
+        raw->penCancellationOnly = true;
+      }
+      if (pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE && !pen_button_release) {
+        const bool previous_pen_accepted =
+          (previous_pen_info.penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0 ||
+          (previous_pen_info.penInfo.penFlags & PEN_FLAG_BARREL) != 0;
+        if (previous_pen_accepted) {
+          // Keep accepted contact as cancellation-only state so a later
+          // CANCEL_ALL releases it, but do not refresh the withdrawn hover.
+          raw->penInfo = previous_pen_info;
+          raw->penCancellationOnly = true;
+        } else {
+          // Drop the exited hover instead of restoring it so a later refresh
+          // cannot re-assert a hover the client already left, but retain
+          // tool-selection bits for a following unknown-tool down.
+          const auto tool_flags = previous_pen_info.penInfo.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED);
+          raw->penInfo = POINTER_TYPE_INFO {};
+          raw->penInfo.penInfo.penFlags = tool_flags;
+          raw->penCancellationOnly = false;
+        }
+      } else {
+        // Retain the last accepted pen state so later updates/cancellation are correct.
+        // A failed hover-leave that released the barrel keeps cancellation-only
+        // state (barrel cleared) rather than going idle before CANCEL_ALL runs.
+        raw->penInfo = previous_pen_info;
+        raw->penCancellationOnly = previous_pen_cancellation_only || pen_button_release || pen_contact_release;
+        if (pen_button_release) {
+          // Do not restore a previously pressed barrel button for a failed
+          // release; the core recovers through CANCEL_ALL. Refresh also stays
+          // stopped because this failure is terminal/release-suppressed.
+          raw->penInfo.penInfo.penFlags &= ~PEN_FLAG_BARREL;
+        }
+      }
+      if (!suppresses_refresh_restart(pen.eventType) && !pen_button_release && !raw->penCancellationOnly) {
+        // Refresh-suppressing failures keep refresh off for the restored state.
+        // A failed UP/CANCEL/button release is recovered by the core's CANCEL_ALL
+        // retry and refreshing the contact would re-assert the failed release.
+        restart_pen_repeat_if_active(raw);
+      }
+      return false;
     }
 
     // Clear pointer flags that should only remain set for one frame
     penInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+    raw->penCancellationOnly = false;
+    if (cancel_all) {
+      raw->penCancellationPending = false;
+    }
 
     // If we still have an active pen interaction, refresh the pen state periodically
     if (penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
       raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
     }
+    return true;
   }
 
   void unicode(input_t &input, char *utf8, int size) {
@@ -1196,7 +1599,7 @@ namespace platf {
       input.type = INPUT_KEYBOARD;
       input.ki.wScan = wide[i];
       input.ki.dwFlags = KEYEVENTF_UNICODE;
-      send_input(input);
+      send_input(input, 0);
     }
 
     // Send all key up events
@@ -1205,7 +1608,7 @@ namespace platf {
       input.type = INPUT_KEYBOARD;
       input.ki.wScan = wide[i];
       input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-      send_input(input);
+      send_input(input, 0);
     }
   }
 
@@ -1494,7 +1897,7 @@ namespace platf {
     // Cancel any pending updates. We will requeue one here when we're finished.
     if (gamepad.repeat_task) {
       task_pool.cancel(gamepad.repeat_task);
-      gamepad.repeat_task = nullptr;
+      gamepad.repeat_task = 0;
     }
 
     if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
@@ -1555,6 +1958,51 @@ namespace platf {
    * @param input The global input context.
    * @param touch The touch event.
    */
+  bool pen_buttons_equal(std::uint8_t a, std::uint8_t b) {
+    return (a != 0) == (b != 0);
+  }
+
+  bool pen_button_released(std::uint8_t previous, std::uint8_t current) {
+    return previous != 0 && current == 0;
+  }
+
+  bool pen_event_retains_contact(std::uint8_t event_type) {
+    return event_type != LI_TOUCH_EVENT_UP &&
+           event_type != LI_TOUCH_EVENT_CANCEL &&
+           event_type != LI_TOUCH_EVENT_CANCEL_ALL &&
+           event_type != LI_TOUCH_EVENT_HOVER_LEAVE;
+  }
+
+  bool controller_touch_supported(input_t &input, int global_index) {
+    auto raw = (input_raw_t *) input.get();
+    if (!raw || !raw->vigem || global_index < 0 || global_index >= MAX_GAMEPADS) {
+      return false;
+    }
+    const auto &gamepad = raw->vigem->gamepads[global_index];
+    return gamepad.gp && gamepad.touch_supported;
+  }
+
+  std::int64_t controller_touch_max_pointer(input_t &input, int global_index) {
+    return controller_touch_supported(input, global_index) ? 0xFFFFFFFFLL : -1;
+  }
+
+  std::uint32_t controller_touch_event_mask(input_t &input, int global_index) {
+    if (!controller_touch_supported(input, global_index)) {
+      return 0;
+    }
+    return (1u << LI_TOUCH_EVENT_DOWN) |
+           (1u << LI_TOUCH_EVENT_MOVE) |
+           (1u << LI_TOUCH_EVENT_UP) |
+           (1u << LI_TOUCH_EVENT_CANCEL) |
+           (1u << LI_TOUCH_EVENT_CANCEL_ALL);
+  }
+
+  bool controller_touch_uses_pressure(input_t &input, int global_index) {
+    (void) input;
+    (void) global_index;
+    return false;
+  }
+
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto vigem = ((input_raw_t *) input.get())->vigem;
 

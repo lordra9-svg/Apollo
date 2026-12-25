@@ -5,6 +5,7 @@
 // lib includes
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
+#include <inputtino/keyboard.hpp>
 #include <libevdev/libevdev.h>
 
 // local includes
@@ -148,12 +149,19 @@ namespace platf::keyboard {
     {KEY_102ND, 0xE2}
   };
 
+  bool key_supported(uint16_t modcode) {
+    return inputtino::keyboard::key_mappings.find(static_cast<short>(modcode)) !=
+           inputtino::keyboard::key_mappings.end();
+  }
+
   void update(input_raw_t *raw, uint16_t modcode, bool release, uint8_t flags) {
     if (raw->keyboard) {
       if (release) {
         (*raw->keyboard).release(modcode);
+        raw->keyboard_pressed_keys.erase(modcode);
       } else {
         (*raw->keyboard).press(modcode);
+        raw->keyboard_pressed_keys.insert(modcode);
       }
     }
   }
@@ -168,9 +176,20 @@ namespace platf::keyboard {
       auto hex_unicode = to_hex(utf32_str);
       BOOST_LOG(debug) << "Unicode, typing U+"sv << hex_unicode;
 
+      // inputtino::Keyboard::release() removes every matching entry from the
+      // backend repeat list and emits a key-up. Leave held modifiers (including
+      // generic modifiers canonicalized to these left VKEYs) untouched so
+      // Unicode injection preserves modifier ownership and backend repeat state.
+      const bool left_ctrl_held = raw->keyboard_pressed_keys.find(0xA2) != raw->keyboard_pressed_keys.end();
+      const bool left_shift_held = raw->keyboard_pressed_keys.find(0xA0) != raw->keyboard_pressed_keys.end();
+
       /* pressing <CTRL> + <SHIFT> + U */
-      (*raw->keyboard).press(0xA2);  // LEFTCTRL
-      (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+      if (!left_ctrl_held) {
+        (*raw->keyboard).press(0xA2);  // LEFTCTRL
+      }
+      if (!left_shift_held) {
+        (*raw->keyboard).press(0xA0);  // LEFTSHIFT
+      }
       (*raw->keyboard).press(0x55);  // U
       (*raw->keyboard).release(0x55);  // U
 
@@ -187,9 +206,40 @@ namespace platf::keyboard {
         }
       }
 
+      // GTK's simple IM context commits an active Ctrl+Shift+U sequence on a
+      // following non-hex key event; it accepts Space or Enter as the sequence
+      // terminator and consumes that key without inserting stray input. When
+      // the client already holds both modifiers, neither release below can
+      // provide that commit trigger, so choose an unheld terminator key rather
+      // than releasing a client-held key (which would also clear its backend
+      // repeat entry).
+      if (left_ctrl_held && left_shift_held) {
+        const std::uint16_t terminator_candidates[] = {0x0D, 0x20};  // ENTER, SPACE
+        std::uint16_t terminator = 0;
+        for (const auto candidate : terminator_candidates) {
+          if (raw->keyboard_pressed_keys.find(candidate) == raw->keyboard_pressed_keys.end()) {
+            terminator = candidate;
+            break;
+          }
+        }
+        if (terminator) {
+          (*raw->keyboard).press(terminator);
+          (*raw->keyboard).release(terminator);
+        } else {
+          // Both GTK-accepted terminators are client-held and inputtino's
+          // mapping has no other safe one, so skip to preserve held state and
+          // repeat ownership.
+          BOOST_LOG(debug) << "Unicode, both Enter and Space are held; skipping commit terminator to preserve client-held keys"sv;
+        }
+      }
+
       /* releasing <SHIFT> and <CTRL> */
-      (*raw->keyboard).release(0xA0);  // LEFTSHIFT
-      (*raw->keyboard).release(0xA2);  // LEFTCTRL
+      if (!left_shift_held) {
+        (*raw->keyboard).release(0xA0);  // LEFTSHIFT
+      }
+      if (!left_ctrl_held) {
+        (*raw->keyboard).release(0xA2);  // LEFTCTRL
+      }
     }
   }
 }  // namespace platf::keyboard

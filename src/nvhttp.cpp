@@ -6,8 +6,12 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <cstdint>
 #include <filesystem>
 #include <format>
+#include <istream>
+#include <limits>
+#include <streambuf>
 #include <string>
 #include <utility>
 #include <string>
@@ -173,6 +177,58 @@ namespace nvhttp {
       throw std::out_of_range(name);
     }
     return it->second;
+  }
+
+  bool parse_rikey(const std::string &rikey, crypto::aes_t &key) {
+    if (rikey.size() != 32) {
+      return false;
+    }
+
+    for (char ch : rikey) {
+      const bool is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+      if (!is_hex) {
+        return false;
+      }
+    }
+
+    auto decoded = util::from_hex_vec(rikey, true);
+    if (decoded.size() != 16) {
+      return false;
+    }
+    key.assign(decoded.begin(), decoded.end());
+    return true;
+  }
+
+  bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value) {
+    if (rikeyid.empty() || rikeyid.size() > 11) {
+      return false;
+    }
+
+    const bool negative = rikeyid.front() == '-';
+    const std::size_t start = negative ? 1 : 0;
+    if (start == rikeyid.size() || (!negative && rikeyid.size() > 10)) {
+      return false;
+    }
+
+    constexpr std::uint64_t SIGNED_MIN_MAGNITUDE = 2147483648ull;
+    const std::uint64_t limit = negative ? SIGNED_MIN_MAGNITUDE : std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t parsed = 0;
+    for (std::size_t i = start; i < rikeyid.size(); ++i) {
+      const char ch = rikeyid[i];
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      parsed = parsed * 10 + static_cast<std::uint64_t>(ch - '0');
+      if (parsed > limit) {
+        return false;
+      }
+    }
+
+    value = static_cast<std::uint32_t>(parsed);
+    if (negative) {
+      value = 0u - value;
+    }
+    return true;
   }
 
   // Helper function to extract command entries from a JSON object.
@@ -382,14 +438,24 @@ namespace nvhttp {
   }
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
+    const bool is_remote_client = named_cert_p->uuid != http::unique_id;
+    crypto::aes_t gcm_key;
+    std::uint32_t rikey_id = 0;
+    if (is_remote_client) {
+      if (!parse_rikey(get_arg(args, "rikey", ""), gcm_key) ||
+          !parse_rikeyid(get_arg(args, "rikeyid", ""), rikey_id)) {
+        BOOST_LOG(warning) << "Rejecting launch request with invalid rikey or rikeyid"sv;
+        return nullptr;
+      }
+    }
+
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
 
     // If launched from client
-    if (named_cert_p->uuid != http::unique_id) {
-      auto rikey = util::from_hex_vec(get_arg(args, "rikey"), true);
-      std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
+    if (is_remote_client) {
+      launch_session->gcm_key = std::move(gcm_key);
 
       launch_session->host_audio = host_audio;
 
@@ -410,7 +476,7 @@ namespace nvhttp {
       RAND_bytes((unsigned char *) &launch_session->control_connect_data, sizeof(launch_session->control_connect_data));
 
       launch_session->iv.resize(16);
-      uint32_t prepend_iv = util::endian::big<uint32_t>(util::from_view(get_arg(args, "rikeyid")));
+      uint32_t prepend_iv = util::endian::big<uint32_t>(rikey_id);
       auto prepend_iv_p = (uint8_t *) &prepend_iv;
       std::copy(prepend_iv_p, prepend_iv_p + sizeof(prepend_iv), std::begin(launch_session->iv));
     }
@@ -1272,8 +1338,15 @@ namespace nvhttp {
       }
     }
 
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
+    const bool requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+    auto launch_session = make_launch_session(requested_host_audio, is_input_only, args, named_cert_p);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid launch parameter");
+
+      return;
+    }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1285,6 +1358,19 @@ namespace nvhttp {
 
       return;
     }
+
+    auto launch_reservation = rtsp_stream::launch_session_reserve();
+    if (!launch_reservation) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+      tree.put("root.gamesession", 0);
+
+      return;
+    }
+    auto release_launch_reservation = util::fail_guard([&]() {
+      rtsp_stream::launch_session_release(*launch_reservation);
+    });
 
     bool no_active_sessions = rtsp_stream::session_count() == 0;
 
@@ -1365,6 +1451,18 @@ namespace nvhttp {
       tree.put("root.gamesession", 0);
     }
 
+    if (!rtsp_stream::launch_session_raise(*launch_reservation, launch_session)) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+      tree.put("root.gamesession", 0);
+
+      return;
+    }
+    release_launch_reservation.disable();
+
+    host_audio = requested_host_audio;
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1376,8 +1474,6 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
@@ -1428,10 +1524,18 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    bool requested_host_audio = host_audio;
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    auto launch_session = make_launch_session(requested_host_audio, false, args, named_cert_p);
+    if (!launch_session) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid resume parameter");
+
+      return;
+    }
 
     if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
       launch_session->client_do_cmds.clear();
@@ -1441,6 +1545,18 @@ namespace nvhttp {
     if (config::input.enable_input_only_mode && current_appid == proc::input_only_app_id) {
       launch_session->input_only = true;
     }
+
+    auto launch_reservation = rtsp_stream::launch_session_reserve();
+    if (!launch_reservation) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+
+      return;
+    }
+    auto release_launch_reservation = util::fail_guard([&]() {
+      rtsp_stream::launch_session_release(*launch_reservation);
+    });
 
     if (no_active_sessions && !proc::proc.virtual_display) {
       // We want to prepare display only if there are no active sessions
@@ -1472,6 +1588,17 @@ namespace nvhttp {
       return;
     }
 
+    if (!rtsp_stream::launch_session_raise(*launch_reservation, launch_session)) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another session launch is already pending");
+
+      return;
+    }
+    release_launch_reservation.disable();
+
+    host_audio = requested_host_audio;
+
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
@@ -1483,8 +1610,6 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
-
-    rtsp_stream::launch_session_raise(launch_session);
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     system_tray::update_tray_client_connected(named_cert_p->name);
@@ -1527,6 +1652,105 @@ namespace nvhttp {
     display_device::revert_configuration();
   }
 
+#ifdef _WIN32
+  class shared_delete_filebuf_t: public std::streambuf {
+  public:
+    explicit shared_delete_filebuf_t(const std::string &path) {
+      handle = CreateFileW(
+        std::filesystem::path {path}.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+      );
+      if (handle == INVALID_HANDLE_VALUE) {
+        return;
+      }
+      LARGE_INTEGER size {};
+      if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0 ||
+          size.QuadPart > static_cast<LONGLONG>((std::numeric_limits<std::streamsize>::max)())) {
+        close();
+        return;
+      }
+      file_size = static_cast<std::uint64_t>(size.QuadPart);
+      setg(buffer, buffer, buffer);
+    }
+
+    ~shared_delete_filebuf_t() override {
+      close();
+    }
+
+    shared_delete_filebuf_t(const shared_delete_filebuf_t &) = delete;
+    shared_delete_filebuf_t &operator=(const shared_delete_filebuf_t &) = delete;
+
+  protected:
+    int_type underflow() override {
+      if (gptr() < egptr()) {
+        return traits_type::to_int_type(*gptr());
+      }
+      if (handle == INVALID_HANDLE_VALUE || position >= file_size) {
+        return traits_type::eof();
+      }
+      const std::uint64_t remaining = file_size - position;
+      const DWORD to_read = static_cast<DWORD>(remaining < sizeof(buffer) ? remaining : sizeof(buffer));
+      DWORD read = 0;
+      if (!ReadFile(handle, buffer, to_read, &read, nullptr) || read == 0) {
+        return traits_type::eof();
+      }
+      position += read;
+      setg(buffer, buffer, buffer + read);
+      return traits_type::to_int_type(*gptr());
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override {
+      if (!(which & std::ios_base::in) || handle == INVALID_HANDLE_VALUE) {
+        return pos_type(off_type(-1));
+      }
+      std::int64_t base = 0;
+      if (dir == std::ios_base::beg) {
+        base = 0;
+      } else if (dir == std::ios_base::cur) {
+        base = static_cast<std::int64_t>(position) - static_cast<std::int64_t>(egptr() - gptr());
+      } else if (dir == std::ios_base::end) {
+        base = static_cast<std::int64_t>(file_size);
+      } else {
+        return pos_type(off_type(-1));
+      }
+      const std::int64_t target = base + off;
+      if (target < 0 || static_cast<std::uint64_t>(target) > file_size) {
+        return pos_type(off_type(-1));
+      }
+      LARGE_INTEGER position_arg {};
+      position_arg.QuadPart = target;
+      if (!SetFilePointerEx(handle, position_arg, nullptr, FILE_BEGIN)) {
+        return pos_type(off_type(-1));
+      }
+      position = static_cast<std::uint64_t>(target);
+      setg(buffer, buffer, buffer);
+      return pos_type(target);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
+      return seekoff(static_cast<off_type>(pos), std::ios_base::beg, which);
+    }
+
+  private:
+    void close() {
+      if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+      }
+    }
+
+    HANDLE handle {INVALID_HANDLE_VALUE};
+    std::uint64_t file_size {};
+    std::uint64_t position {};
+    char buffer[4096] {};
+  };
+#endif
+
   void appasset(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1551,7 +1775,12 @@ namespace nvhttp {
 
     fg.disable();
 
+#ifdef _WIN32
+    shared_delete_filebuf_t filebuf(app_image);
+    std::istream in(&filebuf);
+#else
     std::ifstream in(app_image, std::ios::binary);
+#endif
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     response->write(SimpleWeb::StatusCode::success_ok, in, headers);

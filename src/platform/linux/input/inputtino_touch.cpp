@@ -21,8 +21,20 @@ namespace platf::touch {
   // inputtino's touchscreen advertises 16 multi-touch slots.
   static constexpr std::size_t MAX_TOUCH_FINGERS = 16;
 
-  void update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch) {
-    if (raw->touch) {
+  bool update(client_input_raw_t *raw, const touch_port_t &touch_port, const touch_input_t &touch, bool *cancelled_all) {
+    if (cancelled_all) {
+      *cancelled_all = false;
+    }
+    if (!raw->touch) {
+      if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+        if (cancelled_all) {
+          *cancelled_all = true;
+        }
+        return true;
+      }
+      return false;
+    }
+    {
       switch (touch.eventType) {
         case LI_TOUCH_EVENT_HOVER:
         case LI_TOUCH_EVENT_DOWN:
@@ -33,7 +45,7 @@ namespace platf::touch {
             if (raw->active_fingers.find(touch.pointerId) == raw->active_fingers.end() &&
                 raw->active_fingers.size() >= MAX_TOUCH_FINGERS) {
               BOOST_LOG(verbose) << "Ignoring touch pointer "sv << touch.pointerId << ": all "sv << MAX_TOUCH_FINGERS << " slots are in use"sv;
-              break;
+              return false;
             }
             // Convert our 0..360 range to -90..90 relative to Y axis
             int adjusted_angle = touch.rotation;
@@ -69,9 +81,13 @@ namespace platf::touch {
               (*raw->touch).release_finger(pointer_id);
             }
             raw->active_fingers.clear();
+            if (cancelled_all) {
+              *cancelled_all = true;
+            }
             break;
           }
       }
     }
+    return true;
   }
 }  // namespace platf::touch

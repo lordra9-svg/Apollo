@@ -7,14 +7,15 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <thread>
-#include <numeric>
-#include <algorithm>
 
 // lib includes
 #include <boost/algorithm/string.hpp>
@@ -1151,8 +1152,49 @@ namespace confighttp {
         }
       } else {
         auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
-        std::ofstream imgfile(path);
-        imgfile.write(data.data(), static_cast<int>(data.size()));
+        http::cover_target_snapshot_t target_snapshot {};
+        if (!http::capture_cover_target_snapshot(path, target_snapshot)) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't inspect ["sv << path << ']';
+          bad_request(response, request, "Failed to save cover");
+          return;
+        }
+        const std::string temp_path = http::make_temp_file_path(target_snapshot.resolved_path);
+        bool staging_created = false;
+        bool retained_temp_path = false;
+        http::staging_file_identity_t staging_identity {};
+        auto cleanup_temp = util::fail_guard([&]() {
+          if (staging_created && !retained_temp_path) {
+            http::cleanup_staging_file(temp_path, staging_identity);
+          }
+        });
+        {
+          std::FILE *imgfile = http::open_staging_file(temp_path);
+          if (!imgfile) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't open ["sv << temp_path << ']';
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+          staging_created = true;
+          staging_identity = http::get_staging_file_identity(imgfile);
+          if (std::fwrite(data.data(), 1, data.size(), imgfile) != data.size() ||
+              std::fflush(imgfile) != 0) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't write ["sv << temp_path << ']';
+            std::fclose(imgfile);
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+          if (std::fclose(imgfile) != 0) {
+            BOOST_LOG(warning) << "UploadCover: Couldn't close ["sv << temp_path << ']';
+            bad_request(response, request, "Failed to save cover");
+            return;
+          }
+        }
+        if (!http::replace_file(temp_path, path, &retained_temp_path, &staging_identity, &target_snapshot)) {
+          BOOST_LOG(warning) << "UploadCover: Couldn't replace ["sv << path << ']';
+          bad_request(response, request, "Failed to save cover");
+          return;
+        }
+        cleanup_temp.disable();
       }
       output_tree["status"] = true;
       output_tree["path"] = path;

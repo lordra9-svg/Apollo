@@ -6,8 +6,12 @@
 
 // standard includes
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <list>
+#include <optional>
+#include <string_view>
 
 // local includes
 #include "crypto.h"
@@ -24,6 +28,32 @@ namespace stream {
 
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
+
+  /**
+   * @brief Strictly parse a non-negative decimal integer, rejecting trailing data.
+   * @param value Input text containing only decimal digits.
+   * @param out Parsed value, set only on success.
+   * @return True if the full input is a non-negative int.
+   */
+  inline bool parse_decimal_int(std::string_view value, int &out) {
+    if (value.empty()) {
+      return false;
+    }
+
+    int parsed = 0;
+    for (char ch : value) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      const int digit = ch - '0';
+      if (parsed > (std::numeric_limits<int>::max() - digit) / 10) {
+        return false;
+      }
+      parsed = parsed * 10 + digit;
+    }
+    out = parsed;
+    return true;
+  }
 
   struct launch_session_t {
     uint32_t id;
@@ -64,7 +94,31 @@ namespace rtsp_stream {
   #endif
   };
 
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  /**
+   * @brief Reserve pending-session admission before launch/resume setup.
+   * @return Reservation token, or nullopt when a session is already pending or being prepared.
+   */
+  std::optional<uint64_t> launch_session_reserve();
+
+  /**
+   * @brief Release a pending-session reservation after setup failure.
+   * @param reservation Reservation token returned by launch_session_reserve().
+   */
+  void launch_session_release(uint64_t reservation);
+
+  /**
+   * @brief Publish a prepared streaming session using a prior reservation.
+   * @param reservation Reservation token returned by launch_session_reserve().
+   * @param launch_session Streaming session information.
+   * @return True if the session was published for the RTSP handshake.
+   */
+  bool launch_session_raise(uint64_t reservation, std::shared_ptr<launch_session_t> launch_session);
+
+  /**
+   * @brief Reserve and publish a streaming session in one step.
+   * @deprecated Prefer reserving before setup with launch_session_reserve().
+   */
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**
    * @brief Clear state for the specified launch session.

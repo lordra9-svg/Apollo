@@ -6,6 +6,7 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <string>
 #include <chrono>
 #include <list>
@@ -71,6 +72,25 @@ namespace nvhttp {
 
   std::shared_ptr<rtsp_stream::launch_session_t>
   make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p);
+
+  /**
+   * @brief Decode a client's AES-GCM key from its launch/resume rikey parameter.
+   * @param rikey Hex string; must contain exactly 32 hex characters.
+   * @param key Output key populated only on success.
+   * @return True if rikey was valid and key contains 16 bytes.
+   */
+  bool parse_rikey(const std::string &rikey, crypto::aes_t &key);
+
+  /**
+   * @brief Parse a client's launch/resume rikeyid parameter as a base-10 integer.
+   * @details Accepts signed 32-bit values in [-2147483648, -1] and unsigned
+   *          uint32 values in [0, 4294967295], converting signed negatives via
+   *          two's complement to the uint32 initialization-vector value.
+   * @param rikeyid Decimal string, optionally with a leading '-' for negatives.
+   * @param value Output uint32 value populated only on success.
+   * @return True if rikeyid was valid.
+   */
+  bool parse_rikeyid(const std::string &rikeyid, std::uint32_t &value);
 
   /**
    * @brief Setup the nvhttp server.

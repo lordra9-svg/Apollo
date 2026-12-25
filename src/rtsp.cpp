@@ -12,7 +12,10 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -508,30 +511,95 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Launch a new streaming session.
+     * @brief Reserve the pending session slot before launch/resume setup.
+     * @return Reservation token, or nullopt if another session is pending or being prepared.
+     */
+    std::optional<std::uint64_t> session_reserve() {
+      std::lock_guard lg(_launch_mutex);
+      if (_launch_reservation || launch_event.view(0s)) {
+        return std::nullopt;
+      }
+
+      const auto reservation = ++_next_launch_reservation_id;
+      _launch_reservation = reservation;
+      return reservation;
+    }
+
+    /**
+     * @brief Release a pending session reservation after setup failure.
+     * @param reservation Reservation token returned by session_reserve().
+     */
+    void session_release(std::uint64_t reservation) {
+      std::lock_guard lg(_launch_mutex);
+      if (_launch_reservation && *_launch_reservation == reservation) {
+        _launch_reservation.reset();
+      }
+    }
+
+    /**
+     * @brief Publish a prepared streaming session using a prior reservation.
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
+     * @param reservation Reservation token returned by session_reserve().
      * @param launch_session Streaming session information.
+     * @return True if the session was admitted for the RTSP handshake.
      */
-    void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::uint64_t reservation, std::shared_ptr<launch_session_t> launch_session) {
+      if (!launch_session) {
+        return false;
+      }
+
+      std::lock_guard lg(_launch_mutex);
+      if (!_launch_reservation || *_launch_reservation != reservation) {
+        return false;
+      }
+
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
-        return;
+        return false;
       }
+
+      _launch_reservation.reset();
+      const auto raised_id = launch_session->id;
 
       // Raise the new launch session to prepare for the RTSP handshake
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
-        if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
-          }
+      raised_timer.async_wait([this, raised_id](const boost::system::error_code &ec) {
+        if (ec) {
+          return;
+        }
+
+        std::lock_guard lg(_launch_mutex);
+        auto pending = launch_event.view(0s);
+        if (!pending || pending->id != raised_id) {
+          return;
+        }
+        auto discarded = launch_event.pop(0s);
+        if (discarded) {
+          BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
         }
       });
+      return true;
+    }
+
+    /**
+     * @brief Launch a new streaming session without a prior reservation.
+     * @param launch_session Streaming session information.
+     * @return True if the session was admitted for the RTSP handshake.
+     */
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      auto reservation = session_reserve();
+      if (!reservation) {
+        return false;
+      }
+      if (!session_raise(*reservation, std::move(launch_session))) {
+        session_release(*reservation);
+        return false;
+      }
+      return true;
     }
 
     /**
@@ -539,6 +607,8 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::lock_guard lg(_launch_mutex);
+
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -662,12 +732,28 @@ namespace rtsp_stream {
     boost::asio::steady_timer raised_timer {io_context};
 
     std::shared_ptr<socket_t> next_socket;
+
+    std::mutex _launch_mutex;
+    std::optional<std::uint64_t> _launch_reservation;
+    std::uint64_t _next_launch_reservation_id {0};
   };
 
   rtsp_server_t server {};
 
-  void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    server.session_raise(std::move(launch_session));
+  std::optional<uint64_t> launch_session_reserve() {
+    return server.session_reserve();
+  }
+
+  void launch_session_release(uint64_t reservation) {
+    server.session_release(reservation);
+  }
+
+  bool launch_session_raise(uint64_t reservation, std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(reservation, std::move(launch_session));
+  }
+
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    return server.session_raise(std::move(launch_session));
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
@@ -1004,14 +1090,19 @@ namespace rtsp_stream {
         client = line.substr(2);
       } else if (type == "a=") {
         auto pos = line.find(':');
+        if (pos == std::string_view::npos) {
+          continue;
+        }
 
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
-          val = val.substr(0, val.size() - 1);
+        if (!val.empty() && val.back() == ' ') {
+          val.remove_suffix(1);
         }
-        args.emplace(name, val);
+        if (!name.empty()) {
+          args.emplace(name, val);
+        }
       }
     }
 
@@ -1036,12 +1127,41 @@ namespace rtsp_stream {
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
     try {
-      config.audio.channels = util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
-      config.audio.mask = util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
-      config.audio.packetDuration = util::from_view(args.at("x-nv-aqos.packetDuration"sv));
+      int channels = 0;
+      int channel_mask = 0;
+      int packet_duration = 5;
+      int audio_quality = 0;
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.numChannels"sv), channels) ||
+          !audio::valid_channel_count(channels)) {
+        BOOST_LOG(warning) << "Client requested invalid audio channel count ["sv
+                           << args.at("x-nv-audio.surround.numChannels"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.channelMask"sv), channel_mask)) {
+        BOOST_LOG(warning) << "Client requested invalid audio channel mask ["sv
+                           << args.at("x-nv-audio.surround.channelMask"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-aqos.packetDuration"sv), packet_duration) ||
+          !audio::valid_packet_duration(packet_duration)) {
+        BOOST_LOG(warning) << "Client requested invalid audio packet duration ["sv
+                           << args.at("x-nv-aqos.packetDuration"sv) << " ms]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
+      if (!parse_decimal_int(args.at("x-nv-audio.surround.AudioQuality"sv), audio_quality)) {
+        BOOST_LOG(warning) << "Client requested invalid audio quality ["sv
+                           << args.at("x-nv-audio.surround.AudioQuality"sv) << "]; rejecting the ANNOUNCE"sv;
+        respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+        return;
+      }
 
-      config.audio.flags[audio::config_t::HIGH_QUALITY] =
-        util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));
+      config.audio.channels = channels;
+      config.audio.mask = channel_mask;
+      config.audio.packetDuration = packet_duration;
+      config.audio.flags[audio::config_t::HIGH_QUALITY] = audio_quality != 0;
 
       config.controlProtocolType = util::from_view(args.at("x-nv-general.useReliableUdp"sv));
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));
