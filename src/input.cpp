@@ -3690,6 +3690,12 @@ namespace input {
       }
       const auto *packet = reinterpret_cast<const NV_KEYBOARD_PACKET *>(queued.data.data());
       const auto keyCode = packet->keyCode & 0x00FF;
+      if (magic == KEY_DOWN_EVENT_MAGIC &&
+          flags == input_t::SHORTCUT &&
+          is_shortcut_key(static_cast<short>(keyCode))) {
+        // Keyboard dispatch consumes client shortcuts before creating host holds.
+        continue;
+      }
       const auto host_key = static_cast<uint16_t>(map_keycode(static_cast<short>(keyCode)));
       const int index = modifier_index(shortcut_flag_for_key(host_key));
       if (index < 0) {
