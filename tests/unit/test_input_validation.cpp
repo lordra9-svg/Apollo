@@ -360,6 +360,9 @@ TEST(InputOverflowPriorityTest, TouchRejectionProjectionPreservesQueuedDown) {
     EXPECT_TRUE(result.pen_contact_cancel_recovery_preserved);
   }
   EXPECT_TRUE(result.pen_button_cancel_recovery_preserved);
+  EXPECT_TRUE(result.queued_touch_release_resolves_cancel);
+  EXPECT_TRUE(result.queued_touch_release_resolves_pointer);
+  EXPECT_TRUE(result.queued_pen_release_resolves_cancel);
 }
 
 TEST(InputOverflowPriorityTest, ClassifiesOnlyContinuousMotionAsReplaceable) {

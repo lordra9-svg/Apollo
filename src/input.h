@@ -82,6 +82,9 @@ namespace input {
     bool pen_hover_cancel_matches_backend {};
     bool pen_contact_cancel_recovery_preserved {};
     bool pen_button_cancel_recovery_preserved {};
+    bool queued_touch_release_resolves_cancel {};
+    bool queued_touch_release_resolves_pointer {};
+    bool queued_pen_release_resolves_cancel {};
   };
 
   touch_projection_regression_result_t run_touch_projection_regression();

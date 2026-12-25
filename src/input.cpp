@@ -480,6 +480,12 @@ namespace input {
     bool reconcile_after_drain;
     bool reconcile_task_pending {};
     bool right_button_down_in_flight {};
+    bool has_in_flight_touch_packet {};
+    std::uint8_t in_flight_touch_event_type {};
+    std::uint32_t in_flight_touch_pointer_id {};
+    bool has_in_flight_pen_packet {};
+    std::uint8_t in_flight_pen_event_type {};
+    std::uint8_t in_flight_pen_buttons {};
     std::array<pending_controller_t, MAX_GAMEPADS> pending_controller {};
     std::array<pending_controller_t, MAX_GAMEPADS> deferred_controller {};
     std::uint64_t next_pointer_motion_sequence {};
@@ -3170,32 +3176,143 @@ namespace input {
     }
   }
 
+  void apply_effective_touch_accepted_transition(
+    std::unordered_set<std::uint32_t> &contacts,
+    std::uint8_t event_type,
+    std::uint32_t pointer_id
+  ) {
+    switch (event_type) {
+      case LI_TOUCH_EVENT_HOVER:
+      case LI_TOUCH_EVENT_DOWN:
+      case LI_TOUCH_EVENT_MOVE:
+        if (contacts.size() < MAX_ACCEPTED_TOUCH_CONTACTS) {
+          contacts.insert(pointer_id);
+        }
+        break;
+      case LI_TOUCH_EVENT_UP:
+      case LI_TOUCH_EVENT_CANCEL:
+      case LI_TOUCH_EVENT_HOVER_LEAVE:
+        contacts.erase(pointer_id);
+        break;
+      case LI_TOUCH_EVENT_CANCEL_ALL:
+        contacts.clear();
+        break;
+      default:
+        break;
+    }
+  }
+
+  void effective_touch_accepted_contacts_locked(
+    const input_t &input,
+    std::unordered_set<std::uint32_t> &contacts
+  ) {
+    contacts = input.accepted_touch_contacts;
+    if (input.has_in_flight_touch_packet) {
+      apply_effective_touch_accepted_transition(
+        contacts,
+        input.in_flight_touch_event_type,
+        input.in_flight_touch_pointer_id
+      );
+    }
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(NV_INPUT_HEADER)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) != SS_TOUCH_MAGIC ||
+          queued.data.size() < sizeof(SS_TOUCH_PACKET)) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(queued.data.data());
+      apply_effective_touch_accepted_transition(
+        contacts,
+        packet->eventType,
+        util::endian::little(packet->pointerId)
+      );
+    }
+  }
+
+  void apply_effective_pen_accepted_transition(
+    bool &contact,
+    std::uint8_t &buttons,
+    std::uint8_t event_type,
+    std::uint8_t pen_buttons
+  ) {
+    if (event_type == LI_TOUCH_EVENT_CANCEL_ALL) {
+      contact = false;
+      buttons = 0;
+      return;
+    }
+    if (event_type == LI_TOUCH_EVENT_BUTTON_ONLY) {
+      contact = contact && platf::pen_event_retains_contact(event_type);
+    } else {
+      contact = platf::pen_event_retains_contact(event_type);
+    }
+    buttons = pen_buttons;
+  }
+
+  void effective_pen_accepted_state_locked(
+    const input_t &input,
+    bool &contact,
+    std::uint8_t &buttons
+  ) {
+    contact = input.accepted_pen_contact;
+    buttons = input.accepted_pen_buttons;
+    if (input.has_in_flight_pen_packet) {
+      apply_effective_pen_accepted_transition(
+        contact,
+        buttons,
+        input.in_flight_pen_event_type,
+        input.in_flight_pen_buttons
+      );
+    }
+    for (const auto &queued : input.input_queue) {
+      if (queued.data.size() < sizeof(NV_INPUT_HEADER)) {
+        continue;
+      }
+      const auto *header = reinterpret_cast<const NV_INPUT_HEADER *>(queued.data.data());
+      if (util::endian::little(header->magic) != SS_PEN_MAGIC ||
+          queued.data.size() < sizeof(SS_PEN_PACKET)) {
+        continue;
+      }
+      const auto *packet = reinterpret_cast<const SS_PEN_PACKET *>(queued.data.data());
+      apply_effective_pen_accepted_transition(
+        contact,
+        buttons,
+        packet->eventType,
+        packet->penButtons
+      );
+    }
+  }
+
   bool touch_packet_changes_hold_locked(const input_t &input, const std::vector<std::uint8_t> &input_data) {
     if (input_data.size() < sizeof(SS_TOUCH_PACKET)) {
       return true;
     }
     const auto *packet = reinterpret_cast<const SS_TOUCH_PACKET *>(input_data.data());
+    std::unordered_set<std::uint32_t> effective_accepted;
+    effective_touch_accepted_contacts_locked(input, effective_accepted);
     if (packet->eventType == LI_TOUCH_EVENT_MOVE) {
       const auto pointer_id = util::endian::little(packet->pointerId);
       const bool projected = input.projected_touch_contacts.find(pointer_id) != input.projected_touch_contacts.end();
-      const bool accepted = input.accepted_touch_contacts.find(pointer_id) != input.accepted_touch_contacts.end();
+      const bool accepted = effective_accepted.find(pointer_id) != effective_accepted.end();
       return !(projected || accepted);
     }
     if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      return !input.projected_touch_contacts.empty() || !input.accepted_touch_contacts.empty();
+      return !input.projected_touch_contacts.empty() || !effective_accepted.empty();
     }
     if (packet->eventType == LI_TOUCH_EVENT_UP ||
         packet->eventType == LI_TOUCH_EVENT_CANCEL ||
         packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
       const auto pointer_id = util::endian::little(packet->pointerId);
       const bool projected = input.projected_touch_contacts.find(pointer_id) != input.projected_touch_contacts.end();
-      const bool accepted = input.accepted_touch_contacts.find(pointer_id) != input.accepted_touch_contacts.end();
+      const bool accepted = effective_accepted.find(pointer_id) != effective_accepted.end();
       if (projected || accepted) {
         return true;
       }
-      // A full projection may have omitted an active contact, so retain reconciliation.
+      // A full state set may have omitted an active contact, so retain reconciliation.
       return input.projected_touch_contacts.size() >= MAX_PROJECTED_TOUCH_CONTACTS ||
-             input.accepted_touch_contacts.size() >= MAX_ACCEPTED_TOUCH_CONTACTS;
+             effective_accepted.size() >= MAX_ACCEPTED_TOUCH_CONTACTS;
     }
     return true;
   }
@@ -3205,26 +3322,25 @@ namespace input {
       return true;
     }
     const auto *packet = reinterpret_cast<const SS_PEN_PACKET *>(input_data.data());
+    bool effective_contact = false;
+    std::uint8_t effective_buttons = 0;
+    effective_pen_accepted_state_locked(input, effective_contact, effective_buttons);
     if (packet->eventType == LI_TOUCH_EVENT_MOVE &&
         platf::pen_buttons_equal(packet->penButtons, input.projected_pen_buttons)) {
       return false;
     }
     if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      return input.accepted_pen_contact ||
-        !platf::pen_buttons_equal(input.accepted_pen_buttons, 0) ||
+      return effective_contact ||
+        !platf::pen_buttons_equal(effective_buttons, 0) ||
         input.projected_pen_contact ||
         !platf::pen_buttons_equal(input.projected_pen_buttons, 0);
     }
     if (packet->eventType == LI_TOUCH_EVENT_UP || packet->eventType == LI_TOUCH_EVENT_CANCEL) {
-      if (!platf::pen_buttons_equal(packet->penButtons, 0) ||
-          input.accepted_pen_contact ||
-          !platf::pen_buttons_equal(input.accepted_pen_buttons, 0) ||
-          input.projected_pen_contact ||
-          !platf::pen_buttons_equal(input.projected_pen_buttons, 0)) {
-        return true;
-      }
-      // A queued/in-flight pen transition may still leave contact or buttons active.
-      return has_queued_pen_packet_locked(input);
+      return !platf::pen_buttons_equal(packet->penButtons, 0) ||
+        effective_contact ||
+        !platf::pen_buttons_equal(effective_buttons, 0) ||
+        input.projected_pen_contact ||
+        !platf::pen_buttons_equal(input.projected_pen_buttons, 0);
     }
     return true;
   }
@@ -5469,6 +5585,49 @@ namespace input {
       input->accepted_pen_buttons = 0;
       input->projected_pen_contact = false;
       input->projected_pen_buttons = 0;
+
+      input->input_queue.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_contacts.insert(10);
+      input->accepted_touch_contacts.insert(11);
+      auto queued_touch_cancel = touch_packet(0, LI_TOUCH_EVENT_CANCEL_ALL);
+      queued_input_t touch_cancel_entry {};
+      touch_cancel_entry.data = queued_touch_cancel;
+      input->input_queue.push_back(std::move(touch_cancel_entry));
+      auto touch_cancel = touch_packet(0, LI_TOUCH_EVENT_CANCEL_ALL);
+      result.queued_touch_release_resolves_cancel =
+        !touch_packet_changes_hold_locked(*input, touch_cancel);
+      input->input_queue.clear();
+      input->accepted_touch_contacts.insert(10);
+      input->accepted_touch_contacts.insert(11);
+      auto queued_touch_up = touch_packet(11, LI_TOUCH_EVENT_UP);
+      queued_input_t touch_up_entry {};
+      touch_up_entry.data = queued_touch_up;
+      input->input_queue.push_back(std::move(touch_up_entry));
+      auto touch_up = touch_packet(11, LI_TOUCH_EVENT_UP);
+      result.queued_touch_release_resolves_pointer =
+        !touch_packet_changes_hold_locked(*input, touch_up);
+
+      input->input_queue.clear();
+      input->accepted_pen_contact = true;
+      input->accepted_pen_buttons = LI_PEN_BUTTON_PRIMARY;
+      input->projected_pen_contact = false;
+      input->projected_pen_buttons = 0;
+      auto queued_pen_cancel = pen_packet(LI_TOUCH_EVENT_CANCEL_ALL, 0);
+      queued_input_t pen_cancel_entry {};
+      pen_cancel_entry.data = queued_pen_cancel;
+      input->input_queue.push_back(std::move(pen_cancel_entry));
+      auto pen_cancel = pen_packet(LI_TOUCH_EVENT_CANCEL_ALL, 0);
+      result.queued_pen_release_resolves_cancel =
+        !pen_packet_changes_hold_locked(*input, pen_cancel);
+
+      input->input_queue.clear();
+      input->accepted_touch_contacts.clear();
+      input->accepted_touch_active_contacts.clear();
+      input->projected_touch_contacts.clear();
+      input->accepted_pen_contact = false;
+      input->accepted_pen_buttons = 0;
     }
 
     auto controller_touch_invalid = make_packet(SS_CONTROLLER_TOUCH_MAGIC, sizeof(SS_CONTROLLER_TOUCH_PACKET));
@@ -5568,6 +5727,8 @@ namespace input {
     bool start_deferred_reconcile = false;
     bool deferred_reconcile_after_dispatch = false;
     bool right_button_down_in_flight = false;
+    bool touch_packet_in_flight = false;
+    bool pen_packet_in_flight = false;
 
     // Lock the input queue while batching, but release it before sending
     // the input to the OS. This avoids potentially lengthy lock contention
@@ -5636,6 +5797,22 @@ namespace input {
           // The matching contact domain is awaiting cancellation; never dispatch
           // queued contacts ahead of the retried CANCEL_ALL.
           skip_contact = true;
+        }
+
+        if (has_entry && !reject_button_down && !skip_contact) {
+          if (payload_magic == SS_TOUCH_MAGIC && entry.data.size() >= sizeof(SS_TOUCH_PACKET)) {
+            const auto *touch_packet = reinterpret_cast<const SS_TOUCH_PACKET *>(payload);
+            input->has_in_flight_touch_packet = true;
+            input->in_flight_touch_event_type = touch_packet->eventType;
+            input->in_flight_touch_pointer_id = util::endian::little(touch_packet->pointerId);
+            touch_packet_in_flight = true;
+          } else if (payload_magic == SS_PEN_MAGIC && entry.data.size() >= sizeof(SS_PEN_PACKET)) {
+            const auto *pen_packet = reinterpret_cast<const SS_PEN_PACKET *>(payload);
+            input->has_in_flight_pen_packet = true;
+            input->in_flight_pen_event_type = pen_packet->eventType;
+            input->in_flight_pen_buttons = pen_packet->penButtons;
+            pen_packet_in_flight = true;
+          }
         }
 
         more = !input->input_queue.empty();
@@ -5713,9 +5890,17 @@ namespace input {
       }
     }
 
-    if (right_button_down_in_flight) {
+    if (right_button_down_in_flight || touch_packet_in_flight || pen_packet_in_flight) {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      input->right_button_down_in_flight = false;
+      if (right_button_down_in_flight) {
+        input->right_button_down_in_flight = false;
+      }
+      if (touch_packet_in_flight) {
+        input->has_in_flight_touch_packet = false;
+      }
+      if (pen_packet_in_flight) {
+        input->has_in_flight_pen_packet = false;
+      }
     }
 
     if (!more) {
@@ -6255,6 +6440,8 @@ namespace input {
         deferred = pending_controller_t {};
       }
       input->right_button_down_in_flight = false;
+      input->has_in_flight_touch_packet = false;
+      input->has_in_flight_pen_packet = false;
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();
       input->projected_held_keys.clear();
