@@ -1800,10 +1800,18 @@ namespace input {
             decrement_desktop_active(state.desktop_active_counts, desktop);
             if (desktop_active_count(state.desktop_active_counts, desktop) == 0) {
               const auto key = button_release_key(x, desktop);
+              const auto epoch = mouse_epoch_for(state, desktop);
               auto existing = input->pending_button_releases.find(key);
+              if (existing != input->pending_button_releases.end() && existing->second.epoch != epoch) {
+                input->pending_button_releases.erase(existing);
+                if (state.pending_release_count > 0) {
+                  --state.pending_release_count;
+                }
+                existing = input->pending_button_releases.end();
+              }
               if (existing == input->pending_button_releases.end()) {
                 ++state.pending_release_count;
-                input->pending_button_releases[key] = pending_button_release_t {desktop, mouse_epoch_for(state, desktop), false};
+                input->pending_button_releases[key] = pending_button_release_t {desktop, epoch, false};
               }
             }
           }
@@ -1838,12 +1846,19 @@ namespace input {
         decrement_desktop_active(sit->second.desktop_active_counts, hold.desktop_identity);
         if (desktop_active_count(sit->second.desktop_active_counts, hold.desktop_identity) == 0) {
           const auto key = key_release_key(client_kpid, hold.desktop_identity);
+          const auto epoch = key_epoch_for(sit->second, hold.desktop_identity);
           auto existing = input->pending_key_releases.find(key);
+          if (existing != input->pending_key_releases.end() && existing->second.epoch != epoch) {
+            const auto obsolete = existing->second;
+            input->pending_key_releases.erase(existing);
+            remove_key_pending_ownership(sit->second, obsolete);
+            existing = input->pending_key_releases.end();
+          }
           if (existing == input->pending_key_releases.end()) {
             pending_key_release_t pending {
               hold.host_kpid,
               hold.backend_kpid,
-              key_epoch_for(sit->second, hold.desktop_identity),
+              epoch,
               hold.desktop_identity,
             };
             add_key_pending_ownership(sit->second, pending);
@@ -2635,10 +2650,18 @@ namespace input {
         decrement_desktop_active(state.desktop_active_counts, released_desktop);
         if (desktop_active_count(state.desktop_active_counts, released_desktop) == 0) {
           const auto key = button_release_key(button, released_desktop);
+          const auto epoch = mouse_epoch_for(state, released_desktop);
           auto existing = input->pending_button_releases.find(key);
+          if (existing != input->pending_button_releases.end() && existing->second.epoch != epoch) {
+            input->pending_button_releases.erase(existing);
+            if (state.pending_release_count > 0) {
+              --state.pending_release_count;
+            }
+            existing = input->pending_button_releases.end();
+          }
           if (existing == input->pending_button_releases.end()) {
             ++state.pending_release_count;
-            input->pending_button_releases[key] = pending_button_release_t {released_desktop, mouse_epoch_for(state, released_desktop), false};
+            input->pending_button_releases[key] = pending_button_release_t {released_desktop, epoch, false};
           }
           attempt_release = true;
           release_desktop = released_desktop;
@@ -3988,12 +4011,19 @@ namespace input {
           decrement_desktop_active(sit->second.desktop_active_counts, released.desktop_identity);
           if (desktop_active_count(sit->second.desktop_active_counts, released.desktop_identity) == 0) {
             const auto key = key_release_key(client_kpid, released.desktop_identity);
+            const auto epoch = key_epoch_for(sit->second, released.desktop_identity);
             auto existing = input->pending_key_releases.find(key);
+            if (existing != input->pending_key_releases.end() && existing->second.epoch != epoch) {
+              const auto obsolete = existing->second;
+              input->pending_key_releases.erase(existing);
+              remove_key_pending_ownership(sit->second, obsolete);
+              existing = input->pending_key_releases.end();
+            }
             if (existing == input->pending_key_releases.end()) {
               pending_key_release_t pending {
                 released.host_kpid,
                 released.backend_kpid,
-                key_epoch_for(sit->second, released.desktop_identity),
+                epoch,
                 released.desktop_identity,
               };
               add_key_pending_ownership(sit->second, pending);
