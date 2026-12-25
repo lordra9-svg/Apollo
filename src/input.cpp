@@ -1841,8 +1841,10 @@ namespace input {
   void release_owned_keys(const std::shared_ptr<input_t> &input) {
     std::vector<std::pair<key_press_id_t, std::uint64_t>> release_attempts;
     bool cancel_repeat = false;
+    bool teardown = false;
     {
       std::scoped_lock lg(key_press_mutex, input->input_queue_lock);
+      teardown = input->teardown;
       for (const auto &[client_kpid, hold] : input->held_keys) {
         auto sit = key_press.find(hold.backend_kpid);
         if (sit == key_press.end() || sit->second.active_count == 0) {
@@ -1893,6 +1895,30 @@ namespace input {
     }
     for (const auto &[client_kpid, desktop] : release_attempts) {
       attempt_key_release(input, client_kpid, desktop);
+    }
+    if (teardown) {
+      // On teardown, finish all unattempted batches now so process exit cannot
+      // drop a delayed continuation and leave host keys pressed.
+      while (true) {
+        std::vector<std::pair<key_press_id_t, std::uint64_t>> more_releases;
+        {
+          std::lock_guard<std::mutex> lg(input->input_queue_lock);
+          for (const auto &[key, pending] : input->pending_key_releases) {
+            if (!pending.attempted) {
+              more_releases.push_back(key);
+              if (more_releases.size() >= RELEASE_RETRY_BATCH_LIMIT) {
+                break;
+              }
+            }
+          }
+        }
+        if (more_releases.empty()) {
+          break;
+        }
+        for (const auto &[client_kpid, desktop] : more_releases) {
+          attempt_key_release(input, client_kpid, desktop);
+        }
+      }
     }
     schedule_release_retry(input);
   }
