@@ -50,6 +50,7 @@ namespace input {
     bool detach_rebuild_preserved_queued_controller_touch {};
     bool shortcut_key_drop_noop {};
     bool unsupported_controller_touch_event_dropped {};
+    bool shortcut_consumed_not_modifier_hold {};
     bool unmapped_controller_touch_release_noop {};
     bool projected_controller_touch_release_reconciles {};
     bool pressure_driven_controller_touch_classified {};

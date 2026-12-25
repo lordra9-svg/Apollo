@@ -5444,6 +5444,36 @@ namespace input {
       auto shortcut_down = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
       reinterpret_cast<NV_KEYBOARD_PACKET *>(shortcut_down.data())->keyCode = 0x4E;  // N
       result.shortcut_key_drop_noop = !dropped_packet_changes_hold_locked(*input, shortcut_down);
+
+      auto binding_it = config::input.keybindings.find(0x4E);
+      const bool had_binding = binding_it != config::input.keybindings.end();
+      const int old_binding = had_binding ? binding_it->second : 0;
+      config::input.keybindings[0x4E] = 0x10;
+      auto queue_key = [&](std::uint32_t magic, std::uint8_t key_code) {
+        auto data = header_bytes(magic, sizeof(NV_KEYBOARD_PACKET));
+        reinterpret_cast<NV_KEYBOARD_PACKET *>(data.data())->keyCode = key_code;
+        queued_input_t entry {};
+        entry.data = std::move(data);
+        classify_queued_input(entry);
+        input->input_queue.push_back(std::move(entry));
+      };
+      queue_key(KEY_DOWN_EVENT_MAGIC, 0x4E);  // N mapped to Shift, consumed as shortcut
+      queue_key(KEY_UP_EVENT_MAGIC, 0x10);    // release real Shift
+      auto f1_down = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+      reinterpret_cast<NV_KEYBOARD_PACKET *>(f1_down.data())->keyCode = 0x70;  // F1
+      queued_input_t f1_entry {};
+      f1_entry.data = std::move(f1_down);
+      classify_queued_input(f1_entry);
+      record_projected_hold_transition(*input, f1_entry);
+      result.shortcut_consumed_not_modifier_hold =
+        input->projected_held_keys.find(f1_entry.hold_key_kpid) != input->projected_held_keys.end();
+      input->input_queue.clear();
+      input->projected_held_keys.clear();
+      if (had_binding) {
+        config::input.keybindings[0x4E] = old_binding;
+      } else {
+        config::input.keybindings.erase(0x4E);
+      }
     }
 
     result.reconciliation_requested = input->reconcile_pending || input->reconcile_after_drain;
