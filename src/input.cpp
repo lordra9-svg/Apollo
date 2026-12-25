@@ -432,6 +432,9 @@ namespace input {
     std::unordered_map<key_press_id_t, std::uint8_t> held_key_synthetic_modifiers;
     std::unordered_set<key_press_id_t> projected_held_keys;
     std::unordered_map<key_press_id_t, std::uint64_t> projected_key_latest_seq;
+    // Predicted-consumed shortcut key-downs whose release may still be owed if
+    // dispatch injects an ordinary hold because a modifier injection failed.
+    std::unordered_set<key_press_id_t> projected_conditional_shortcut_keys;
     std::array<bool, BUTTON_X2 + 1> projected_held_buttons {};
     std::array<std::uint64_t, BUTTON_X2 + 1> projected_button_latest_seq {};
     std::unordered_set<std::uint32_t> projected_touch_contacts;
@@ -1880,6 +1883,7 @@ namespace input {
       input->held_keys.clear();
       input->held_key_synthetic_modifiers.clear();
       input->projected_held_keys.clear();
+      input->projected_conditional_shortcut_keys.clear();
       input->projected_key_latest_seq.clear();
       release_attempts.reserve(std::min(input->pending_key_releases.size(), RELEASE_RETRY_BATCH_LIMIT));
       for (const auto &[key, pending] : input->pending_key_releases) {
@@ -3112,13 +3116,20 @@ namespace input {
       case hold_transition_e::KEY_DOWN:
         if (is_shortcut_key(static_cast<short>(vk_from_kpid(entry.hold_key_kpid))) &&
             pending_shortcut_flags_locked(input) == input_t::SHORTCUT) {
-          // Dispatch consumes client shortcut keys before creating a host hold.
+          // Dispatch consumes client shortcut keys before creating a host hold,
+          // but that prediction assumes the preceding modifier injections
+          // succeed. Keep a conditional release obligation until dispatch
+          // confirms consumption so a dropped key-up can still reconcile.
+          input.projected_conditional_shortcut_keys.insert(entry.hold_key_kpid);
+          input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
           break;
         }
+        input.projected_conditional_shortcut_keys.erase(entry.hold_key_kpid);
         input.projected_held_keys.insert(entry.hold_key_kpid);
         input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
         break;
       case hold_transition_e::KEY_UP:
+        input.projected_conditional_shortcut_keys.erase(entry.hold_key_kpid);
         input.projected_held_keys.erase(entry.hold_key_kpid);
         input.projected_key_latest_seq[entry.hold_key_kpid] = entry.hold_transition_seq;
         break;
@@ -3474,6 +3485,7 @@ namespace input {
           return;
         }
         input->projected_key_latest_seq.erase(latest);
+        input->projected_conditional_shortcut_keys.erase(entry.hold_key_kpid);
         if (input->held_keys.find(entry.hold_key_kpid) != input->held_keys.end()) {
           input->projected_held_keys.insert(entry.hold_key_kpid);
         } else {
@@ -3524,6 +3536,14 @@ namespace input {
           return false;
         }
         const auto client_kpid = make_kpid(keyCode, packet->flags);
+        if (magic == KEY_UP_EVENT_MAGIC &&
+            input.projected_conditional_shortcut_keys.find(client_kpid) !=
+              input.projected_conditional_shortcut_keys.end()) {
+          // The predicted-consumed shortcut down may have been dispatched as an
+          // ordinary hold if its modifier injection failed; reconcile instead
+          // of treating the release as a no-op.
+          return true;
+        }
         const bool projected_held = input.projected_held_keys.find(client_kpid) != input.projected_held_keys.end();
         return magic == KEY_DOWN_EVENT_MAGIC ? !projected_held : projected_held;
       }
@@ -5455,6 +5475,7 @@ namespace input {
       input->drain_scheduled = false;
       input->shortcutFlags = 0;
       input->projected_held_keys.clear();
+      input->projected_conditional_shortcut_keys.clear();
       auto modifier_down = [&](std::uint8_t key_code) {
         auto data = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
         auto *keyboard = reinterpret_cast<NV_KEYBOARD_PACKET *>(data.data());
@@ -5495,10 +5516,108 @@ namespace input {
         input->projected_held_keys.find(f1_entry.hold_key_kpid) != input->projected_held_keys.end();
       input->input_queue.clear();
       input->projected_held_keys.clear();
+      input->projected_conditional_shortcut_keys.clear();
       if (had_binding) {
         config::input.keybindings[0x4E] = old_binding;
       } else {
         config::input.keybindings.erase(0x4E);
+      }
+    }
+
+    // Conditional shortcut obligation: predicted consumption is not a host hold,
+    // but a dropped release must reconcile until dispatch confirms that the
+    // preceding modifier injections actually took effect.
+    {
+      auto make_key_entry = [&](std::uint32_t magic, std::uint8_t key_code) {
+        auto data = header_bytes(magic, sizeof(NV_KEYBOARD_PACKET));
+        reinterpret_cast<NV_KEYBOARD_PACKET *>(data.data())->keyCode = key_code;
+        queued_input_t entry {};
+        entry.data = std::move(data);
+        classify_queued_input(entry);
+        if (entry.hold_transition != hold_transition_e::NONE) {
+          entry.hold_transition_seq = ++input->next_hold_transition_seq;
+        }
+        return entry;
+      };
+      auto queue_modifier = [&](std::uint8_t key_code) {
+        auto data = header_bytes(KEY_DOWN_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+        reinterpret_cast<NV_KEYBOARD_PACKET *>(data.data())->keyCode = key_code;
+        queued_input_t entry {};
+        entry.data = std::move(data);
+        classify_queued_input(entry);
+        input->input_queue.push_back(std::move(entry));
+      };
+
+      queued_input_t conditional_down {};
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->input_queue.clear();
+        input->projected_held_keys.clear();
+        input->projected_key_latest_seq.clear();
+        input->projected_conditional_shortcut_keys.clear();
+        input->shortcutFlags = 0;
+        queue_modifier(0x10);  // Shift
+        queue_modifier(0x11);  // Control
+        queue_modifier(0x12);  // Alt
+        conditional_down = make_key_entry(KEY_DOWN_EVENT_MAGIC, 0x4E);  // N
+        record_projected_hold_transition(*input, conditional_down);
+        input->input_queue.push_back(conditional_down);
+        auto conditional_up = header_bytes(KEY_UP_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+        reinterpret_cast<NV_KEYBOARD_PACKET *>(conditional_up.data())->keyCode = 0x4E;
+        result.shortcut_conditional_release_reconciles =
+          input->projected_conditional_shortcut_keys.count(conditional_down.hold_key_kpid) == 1 &&
+          input->projected_held_keys.count(conditional_down.hold_key_kpid) == 0 &&
+          dropped_packet_changes_hold_locked(*input, conditional_up);
+      }
+
+      // Dispatch consumed the shortcut, so completion clears the conditional
+      // obligation and a later dropped key-up is a no-op.
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->input_queue.clear();
+        input->held_keys.erase(conditional_down.hold_key_kpid);
+      }
+      complete_projected_hold_transition(input, conditional_down);
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        auto later_up = header_bytes(KEY_UP_EVENT_MAGIC, sizeof(NV_KEYBOARD_PACKET));
+        reinterpret_cast<NV_KEYBOARD_PACKET *>(later_up.data())->keyCode = 0x4E;
+        result.shortcut_consumed_conditional_cleared =
+          input->projected_conditional_shortcut_keys.count(conditional_down.hold_key_kpid) == 0 &&
+          input->projected_held_keys.count(conditional_down.hold_key_kpid) == 0 &&
+          !dropped_packet_changes_hold_locked(*input, later_up);
+      }
+
+      // Dispatch injected an ordinary hold because a modifier injection failed;
+      // completion must project the key held and drop the obligation.
+      queued_input_t ordinary_down {};
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        input->input_queue.clear();
+        input->projected_held_keys.clear();
+        input->projected_key_latest_seq.clear();
+        input->projected_conditional_shortcut_keys.clear();
+        input->shortcutFlags = 0;
+        queue_modifier(0x10);
+        queue_modifier(0x11);
+        queue_modifier(0x12);
+        ordinary_down = make_key_entry(KEY_DOWN_EVENT_MAGIC, 0x4E);
+        record_projected_hold_transition(*input, ordinary_down);
+        input->held_keys[ordinary_down.hold_key_kpid] =
+          key_hold_t {ordinary_down.hold_key_kpid, ordinary_down.hold_key_kpid};
+      }
+      complete_projected_hold_transition(input, ordinary_down);
+      {
+        std::lock_guard<std::mutex> lg(input->input_queue_lock);
+        result.shortcut_conditional_ordinary_hold_projected =
+          input->projected_held_keys.count(ordinary_down.hold_key_kpid) == 1 &&
+          input->projected_conditional_shortcut_keys.count(ordinary_down.hold_key_kpid) == 0;
+        input->held_keys.erase(ordinary_down.hold_key_kpid);
+        input->projected_held_keys.clear();
+        input->projected_key_latest_seq.clear();
+        input->projected_conditional_shortcut_keys.clear();
+        input->input_queue.clear();
+        input->shortcutFlags = 0;
       }
     }
 
@@ -6516,6 +6635,7 @@ namespace input {
       mark_discarded_pointer_motion(input, input->input_queue);
       input->input_queue.clear();
       input->projected_held_keys.clear();
+      input->projected_conditional_shortcut_keys.clear();
       input->projected_key_latest_seq.clear();
       input->projected_held_buttons.fill(false);
       input->projected_button_latest_seq.fill(0);

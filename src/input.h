@@ -51,6 +51,9 @@ namespace input {
     bool shortcut_key_drop_noop {};
     bool unsupported_controller_touch_event_dropped {};
     bool shortcut_consumed_not_modifier_hold {};
+    bool shortcut_conditional_release_reconciles {};
+    bool shortcut_consumed_conditional_cleared {};
+    bool shortcut_conditional_ordinary_hold_projected {};
     bool unmapped_controller_touch_release_noop {};
     bool projected_controller_touch_release_reconciles {};
     bool pressure_driven_controller_touch_classified {};
