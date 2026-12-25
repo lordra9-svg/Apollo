@@ -1736,7 +1736,8 @@ namespace input {
 
   bool complete_delayed_left_release(
     const std::shared_ptr<input_t> &input,
-    std::optional<std::uint64_t> expected_generation = std::nullopt
+    std::optional<std::uint64_t> expected_generation = std::nullopt,
+    std::optional<std::uint64_t> *handled_desktop = nullptr
   ) {
     bool attempt_release = false;
     std::uint64_t attempt_desktop = 0;
@@ -1783,6 +1784,11 @@ namespace input {
       const auto pending_it = input->pending_button_releases.find(button_release_key(BUTTON_LEFT, attempt_desktop));
       if (pending_it != input->pending_button_releases.end()) {
         attempt_release = true;
+        if (handled_desktop) {
+          // Report the desktop whose left release this call actually attempts so
+          // callers skip only that pending pair, not every left release.
+          *handled_desktop = attempt_desktop;
+        }
       }
     }
     if (inject_right_click) {
@@ -1795,7 +1801,8 @@ namespace input {
   }
 
   void release_owned_mouse(const std::shared_ptr<input_t> &input) {
-    const bool completed_left_release = complete_delayed_left_release(input);
+    std::optional<std::uint64_t> handled_left_desktop;
+    const bool completed_left_release = complete_delayed_left_release(input, std::nullopt, &handled_left_desktop);
     std::vector<std::pair<std::size_t, std::uint64_t>> pending;
     {
       std::scoped_lock lg(mouse_press_mutex, input->input_queue_lock);
@@ -1833,7 +1840,8 @@ namespace input {
       }
     }
     for (const auto &[button, desktop] : pending) {
-      if (completed_left_release && button == BUTTON_LEFT) {
+      if (completed_left_release && handled_left_desktop &&
+          button == BUTTON_LEFT && desktop == *handled_left_desktop) {
         continue;
       }
       attempt_button_release(input, button, desktop);
