@@ -4404,10 +4404,15 @@ namespace input {
       }
     };
 
+    auto accepted_pen_buttons_snapshot = [&]() {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      return input->accepted_pen_buttons;
+    };
+
     // Convert the client normalized coordinates to touchport coordinates
     auto coords = client_to_touchport(input, from_clamped_netfloat(packet->x, 0.0f, 1.0f), from_clamped_netfloat(packet->y, 0.0f, 1.0f));
     if (!coords) {
-      sync_failed_pen_delivery(packet->eventType, packet->penButtons, input->accepted_pen_buttons, false);
+      sync_failed_pen_delivery(packet->eventType, packet->penButtons, accepted_pen_buttons_snapshot(), false);
       return;
     }
 
@@ -4444,25 +4449,29 @@ namespace input {
       contact_area.second,
     };
 
-    const std::uint8_t previously_accepted_pen_buttons = input->accepted_pen_buttons;
+    const std::uint8_t previously_accepted_pen_buttons = accepted_pen_buttons_snapshot();
     bool completed_cancellation = false;
     bool attempted_contact_release = false;
     const bool delivered = platf::pen_update(input->client_context.get(), abs_port, pen, &completed_cancellation, &attempted_contact_release);
     const std::uint8_t effective_accepted_pen_buttons =
       completed_cancellation ? 0 : previously_accepted_pen_buttons;
-    if (completed_cancellation) {
-      input->accepted_pen_buttons = 0;
-      input->accepted_pen_contact = false;
-    }
-    if (delivered) {
-      input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
-      if (pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY) {
-        input->accepted_pen_contact =
-          input->accepted_pen_contact && platf::pen_event_retains_contact(pen.eventType);
-      } else {
-        input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
+    if (completed_cancellation || delivered) {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      if (completed_cancellation) {
+        input->accepted_pen_buttons = 0;
+        input->accepted_pen_contact = false;
       }
-    } else {
+      if (delivered) {
+        input->accepted_pen_buttons = pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL ? 0 : pen.penButtons;
+        if (pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY) {
+          input->accepted_pen_contact =
+            input->accepted_pen_contact && platf::pen_event_retains_contact(pen.eventType);
+        } else {
+          input->accepted_pen_contact = platf::pen_event_retains_contact(pen.eventType);
+        }
+      }
+    }
+    if (!delivered) {
       sync_failed_pen_delivery(
         pen.eventType,
         pen.penButtons,
